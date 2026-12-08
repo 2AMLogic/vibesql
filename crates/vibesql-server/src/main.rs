@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -17,12 +18,12 @@ use vibesql_server::{
     connection::{ConnectionHandler, TableMutationNotification},
     http::{create_http_router, DEFAULT_DATABASE_NAME},
     observability::ObservabilityProvider,
+    persistence::PersistentStore,
     protocol::BackendMessage,
     registry::DatabaseRegistry,
     replication::ReplicationHandle,
     subscription::SubscriptionManager,
 };
-use vibesql_storage::Database;
 
 /// Worker-thread stack size for the server's tokio runtime.
 ///
@@ -42,21 +43,60 @@ use vibesql_storage::Database;
 /// worker (pages are committed lazily on use). See #5479 and #5533.
 const SERVER_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// How long a graceful shutdown waits for in-flight HTTP requests before it
+/// checkpoints anyway (long-lived SSE subscriptions never finish on their
+/// own). Safe to cut short: the final checkpoint takes each database's write
+/// lock, so it never races a statement, and every acknowledged write has
+/// already passed its WAL barrier.
+const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(SERVER_WORKER_STACK_SIZE)
         .build()?;
-    runtime.block_on(async_main())
+    let result = runtime.block_on(async_main());
+    // After a durable shutdown, connection tasks may still be parked on the
+    // database locks the final checkpoint keeps; do not wait for them.
+    runtime.shutdown_background();
+    result
+}
+
+/// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            },
+            Err(e) => {
+                warn!(
+                    "Cannot install SIGTERM handler ({e}); only SIGINT triggers a clean shutdown"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
 }
 
 async fn async_main() -> Result<()> {
-    // Load configuration first (needed for observability setup)
-    let config = Config::load().unwrap_or_else(|e| {
-        eprintln!("Warning: Could not load config file: {}", e);
-        eprintln!("Using default configuration");
-        Config::default()
-    });
+    // Load configuration first (needed for observability setup). A config
+    // file that exists but is invalid is fatal: falling back to defaults
+    // would, e.g., silently turn a durable deployment into an in-memory one.
+    let (config, from_file) = Config::load_or_default()?;
+    if !from_file {
+        eprintln!("Warning: no configuration file found; using default configuration");
+    }
+    config.validate()?;
 
     // Initialize observability (this sets up tracing subscriber if configured)
     let observability = ObservabilityProvider::init(&config.observability)?;
@@ -87,6 +127,26 @@ async fn async_main() -> Result<()> {
     info!("  Auth method: {}", config.auth.method);
     info!("  Observability enabled: {}", config.observability.enabled);
     info!("  Replication enabled: {}", config.replication.enabled);
+    match &config.storage.data_dir {
+        Some(dir) => info!(
+            "  Storage: durable ({}), data_dir {}, checkpoint every {}s",
+            config.storage.durability,
+            dir.display(),
+            config.storage.checkpoint_interval_secs
+        ),
+        None if config.replication.enabled => {
+            info!("  Storage: replicated (see [replication] data_dir)")
+        }
+        None => info!("  Storage: in-memory (set [storage] data_dir to persist across restarts)"),
+    }
+
+    // Durable standalone storage (#6773): prepare the data directory now so
+    // a misconfiguration fails startup before anything binds.
+    let persistent_store = if config.storage.is_durable() {
+        Some(PersistentStore::new(&config.storage)?)
+    } else {
+        None
+    };
 
     // Boot the consensus voter when replicated mode is configured
     // (#5383). Sessions then route writes through it; standalone mode
@@ -130,6 +190,35 @@ async fn async_main() -> Result<()> {
         None
     };
 
+    // Create a shared database registry for wire protocol connections
+    // Each database name maps to a shared Database instance. In durable mode
+    // every database is file-backed under `[storage] data_dir`.
+    let database_registry = match &persistent_store {
+        Some(store) => DatabaseRegistry::with_persistence(Arc::clone(store)),
+        None => DatabaseRegistry::new(),
+    };
+
+    // Create the shared database for the standalone HTTP API and
+    // subscriptions by registering it in the database registry under
+    // `DEFAULT_DATABASE_NAME` (#6448). This is what makes `HttpState.db`
+    // (`/api/tables`, subscriptions) the **same** instance
+    // `registry.get_or_create(DEFAULT_DATABASE_NAME)` resolves for `/api/query`,
+    // GraphQL, and the standalone blob storage router — a write through any of
+    // those surfaces is immediately visible through any of the others.
+    //
+    // In durable mode this recovers the database (checkpoint + WAL replay)
+    // before any listener binds, as it does every allow-listed database.
+    let (db, change_rx) = database_registry
+        .get_or_create_with(DEFAULT_DATABASE_NAME, |db| db.enable_change_events(1024))
+        .await?;
+    let change_rx = change_rx.expect("the default database is created at startup");
+    if let Some(store) = &persistent_store {
+        for name in store.startup_databases() {
+            database_registry.get_or_create(&name).await?;
+        }
+    }
+    let checkpoint_task = persistent_store.as_ref().and_then(|s| s.spawn_periodic_checkpoints());
+
     // Bind to address
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
         .parse()
@@ -145,28 +234,12 @@ async fn async_main() -> Result<()> {
     // Track active connections
     let active_connections = Arc::new(AtomicUsize::new(0));
 
-    // Create a shared database registry for wire protocol connections
-    // Each database name maps to a shared Database instance
-    let database_registry = DatabaseRegistry::new();
-
     // Create a broadcast channel for cross-connection subscription notifications
     // When one connection mutates data, other connections with subscriptions on
     // the affected tables need to be notified. The channel capacity should be
     // large enough to handle bursts of mutations without dropping messages.
     let (mutation_broadcast_tx, _mutation_broadcast_rx) =
         broadcast::channel::<TableMutationNotification>(1024);
-
-    // Create the shared database for the standalone HTTP API and
-    // subscriptions by registering it in the database registry under
-    // `DEFAULT_DATABASE_NAME` (#6448). This is what makes `HttpState.db`
-    // (`/api/tables`, subscriptions) the **same** instance
-    // `registry.get_or_create(DEFAULT_DATABASE_NAME)` resolves for `/api/query`,
-    // GraphQL, and the standalone blob storage router — a write through any of
-    // those surfaces is immediately visible through any of the others.
-    let mut initial_http_db = Database::new();
-    let change_rx = initial_http_db.enable_change_events(1024);
-    database_registry.register_database(DEFAULT_DATABASE_NAME, initial_http_db).await;
-    let db = database_registry.get_or_create(DEFAULT_DATABASE_NAME).await;
 
     // Create the global subscription manager
     let subscription_manager = Arc::new(SubscriptionManager::new());
@@ -220,6 +293,8 @@ async fn async_main() -> Result<()> {
     });
 
     // Spawn HTTP server if enabled
+    let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut http_task = None;
     if config.http.enabled {
         let http_addr: SocketAddr = format!("{}:{}", config.http.host, config.http.port)
             .parse()
@@ -232,7 +307,8 @@ async fn async_main() -> Result<()> {
         let metrics_for_http = observability.metrics().cloned();
         let replication_for_http = replication.clone();
         let graphql_allow_raw_where = config.server.graphql_allow_raw_where;
-        tokio::spawn(async move {
+        let mut http_shutdown_rx = http_shutdown_rx;
+        http_task = Some(tokio::spawn(async move {
             let app = create_http_router(
                 db_for_http,
                 registry_for_http,
@@ -247,13 +323,34 @@ async fn async_main() -> Result<()> {
 
             info!("HTTP REST API listening on http://{}", http_addr);
 
-            axum::serve(listener, app).await.expect("HTTP server error");
-        });
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = http_shutdown_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+                .expect("HTTP server error");
+        }));
     }
 
-    loop {
-        // Accept new connections
-        match listener.accept().await {
+    // Graceful shutdown on SIGTERM/SIGINT in durable mode (#6773). In-memory
+    // mode keeps the default signal behavior: there is nothing to save.
+    let durable = persistent_store.is_some();
+    let shutdown = async move {
+        if durable {
+            shutdown_signal().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(shutdown);
+
+    let shutdown_reason = loop {
+        // Accept new connections (until a shutdown signal arrives)
+        let accepted = tokio::select! {
+            reason = &mut shutdown => break reason,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
             Ok((mut stream, peer_addr)) => {
                 info!("New connection from {}", peer_addr);
 
@@ -356,5 +453,32 @@ async fn async_main() -> Result<()> {
                 error!("Failed to accept connection: {}", e);
             }
         }
+    };
+
+    // Durable shutdown: stop accepting, drain HTTP briefly, then checkpoint
+    // every database under its write lock (which also waits for in-flight
+    // statements) and keep those locks until the process exits.
+    info!("Received {shutdown_reason}: shutting down");
+    drop(listener);
+    let _ = http_shutdown_tx.send(true);
+    if let Some(task) = http_task {
+        if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, task).await.is_err() {
+            warn!("HTTP requests still open after {:?}; checkpointing anyway", HTTP_SHUTDOWN_GRACE);
+        }
     }
+    if let Some(task) = checkpoint_task {
+        task.abort();
+    }
+    let Some(store) = persistent_store else {
+        return Ok(());
+    };
+    let (result, guards) = store.shutdown().await;
+    // Hold every database's write lock until the process exits, so no
+    // statement can apply after its final checkpoint.
+    std::mem::forget(guards);
+    match &result {
+        Ok(()) => info!("Shutdown complete; all databases checkpointed"),
+        Err(e) => error!("Shutdown finished with errors: {e:#}"),
+    }
+    result
 }

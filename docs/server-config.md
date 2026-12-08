@@ -10,7 +10,12 @@ The server looks for configuration in the following locations (in order):
 2. `~/.config/vibesql/vibesql-server.toml`
 3. `/etc/vibesql/vibesql-server.toml`
 
-If no configuration file is found, the server will fail to start.
+If no configuration file is found, the server starts with the built-in
+defaults (environment variable overrides still apply). A configuration file
+that exists but cannot be read or parsed is a **startup error**, as is an
+invalid combination of options (see `Config::validate`): the server never
+silently falls back to defaults, which could turn a durable deployment into an
+in-memory one.
 
 ## Environment Variable Overrides
 
@@ -48,6 +53,12 @@ Configuration values are resolved in this order (highest to lowest priority):
 | `VIBESQL_HTTP_AUTH_JWT_ISSUER` | `http.auth.jwt.issuer` | `vibesql` |
 | `VIBESQL_HTTP_AUTH_JWT_AUDIENCE` | `http.auth.jwt.audience` | `vibesql-api` |
 | `VIBESQL_HTTP_AUTH_JWT_EXPIRATION` | `http.auth.jwt.expiration_secs` | `3600` |
+| `VIBESQL_STORAGE_DATA_DIR` | `storage.data_dir` (empty value unsets it) | `/var/lib/vibesql` |
+| `VIBESQL_STORAGE_DURABILITY` | `storage.durability` | `durable` |
+| `VIBESQL_STORAGE_CHECKPOINT_INTERVAL_SECS` | `storage.checkpoint_interval_secs` | `60` |
+| `VIBESQL_STORAGE_KEEP_CHECKPOINTS` | `storage.keep_checkpoints` | `2` |
+| `VIBESQL_STORAGE_RECOVER_FALLBACK` | `storage.recover_fallback` | `false` |
+| `VIBESQL_STORAGE_DATABASES` | `storage.databases` (comma-separated) | `app,audit` |
 
 ### Boolean Values
 
@@ -186,6 +197,17 @@ slow_consumer_threshold_percent = 80
 enabled = true
 min_changed_columns = 1
 max_changed_columns_ratio = 0.5
+
+[storage]
+# Unset (the default): every database is in memory and lost on restart.
+# Set: every database is WAL-backed under this directory (see "Durable
+# Single-Node Deployment" below). Mutually exclusive with [replication].
+# data_dir = "/var/lib/vibesql"
+durability = "durable"          # or "lazy"
+checkpoint_interval_secs = 60   # 0 = only at graceful shutdown
+keep_checkpoints = 2
+recover_fallback = false
+databases = []                  # empty = any valid name, created on first use
 ```
 
 ## Configuration Sections
@@ -299,6 +321,133 @@ enabled = true
 min_changed_columns = 2
 max_changed_columns_ratio = 0.7
 ```
+
+### Storage (`[storage]`)
+
+Durable single-node storage for standalone mode (#6773). With `data_dir`
+unset the server is in-memory, exactly as before.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `data_dir` | path | unset | Directory for every database's WAL and checkpoints. Created if missing; must be writable. Unset = in-memory. |
+| `durability` | string | `"durable"` | `"durable"`: each acknowledged write is fsynced. `"lazy"`: each acknowledged write is written to the WAL file but fsynced only at checkpoints/shutdown. |
+| `checkpoint_interval_secs` | integer | `60` | Seconds between periodic checkpoints. Skipped when nothing changed, deferred while a transaction is open. `0` disables (a checkpoint is still written at graceful shutdown). |
+| `keep_checkpoints` | integer | `2` | Checkpoint files kept per database (minimum 1). |
+| `recover_fallback` | bool | `false` | Recover from an older checkpoint when the newest is unreadable (logged loudly). Off: an unreadable newest checkpoint fails startup. |
+| `databases` | list | `[]` | Allow-list of database names. Empty: any valid name is served and persisted on first use. Non-empty: only these names plus `default` are served, all recovered at startup. |
+
+Startup fails if `data_dir` is set together with `[replication] enabled = true`
+(replicated mode persists through `[replication] data_dir` instead), if
+`durability` is not `durable`/`lazy`, if `databases` names are invalid, or if
+`databases` is set without `data_dir`.
+
+## Durable Single-Node Deployment
+
+A single `vibesql-server` process can keep its data across restarts and crashes
+without running a Raft cluster.
+
+```toml
+# /etc/vibesql/vibesql-server.toml
+[server]
+host = "0.0.0.0"
+port = 5432
+max_connections = 100
+ssl_enabled = false
+
+[auth]
+method = "trust"
+
+[logging]
+level = "info"
+
+[http]
+enabled = true
+host = "0.0.0.0"
+port = 8080
+
+[storage]
+data_dir = "/var/lib/vibesql"
+durability = "durable"
+checkpoint_interval_secs = 60
+```
+
+```bash
+vibesql-server                                  # reads /etc/vibesql/vibesql-server.toml
+# or, without a config file:
+VIBESQL_STORAGE_DATA_DIR=/var/lib/vibesql vibesql-server
+```
+
+Stop it with `SIGTERM` (or Ctrl-C). The server stops accepting connections,
+gives in-flight HTTP requests up to 5 s, then writes a final checkpoint of every
+database and exits 0.
+
+### Which databases are persisted
+
+All of them. The HTTP `default` database and every name selected by a pgwire
+client (the startup `database` parameter, which defaults to the user name) or by
+the `X-Database-Name` header is file-backed. Each database `<name>` uses the same
+on-disk layout as the `vibesql` CLI's `<data_dir>/<name>.vbsql`, so a stopped
+server's database can be inspected with `vibesql /var/lib/vibesql/default.vbsql`:
+
+```text
+<data_dir>/<name>.lock          exclusive owner lock
+<data_dir>/<name>.wal           write-ahead log
+<data_dir>/<name>-checkpoints/  checkpoint archive (checkpoint_*.vchk)
+```
+
+Names must match `[a-z0-9_][a-z0-9_-]{0,62}` because they become file names.
+Upper case is rejected because `App` and `app` would share files on a
+case-insensitive filesystem. With `databases` set, only the listed names plus
+`default` are served. A request for any other or invalid name is refused (HTTP
+400, pgwire FATAL `3D000`). A database that fails to open is also refused (HTTP
+503, pgwire FATAL `58030`). Neither case falls back to a volatile database.
+
+### Guarantees
+
+- **Recovery before service.** `default` and every allow-listed database are recovered (newest
+  checkpoint plus WAL replay) before the listeners bind. Other names are recovered on first use,
+  before the first request against them runs.
+- **Acknowledged means logged.** A write (an autocommit statement, `COMMIT`, or the outermost
+  `RELEASE`) is acknowledged only after a WAL barrier covering it succeeds. In `durable` mode the
+  barrier is an fsync (`sync_data`). In `lazy` mode it is a write to the OS. If the barrier fails,
+  the client gets an error (HTTP 500, SQLSTATE `58030`) rather than a success. The change was
+  applied in memory, but whether it is durable is unknown.
+- **Process crash (`kill -9`).** Every acknowledged write survives in both modes, including the WAL
+  tail not yet checkpointed. This is tested by restarting the real binary after `SIGKILL`, with
+  INSERT, UPDATE and DELETE effects checked through a table scan and an indexed lookup.
+- **Power loss.** Only `durable` mode fsyncs each acknowledged write, and only as far as the device
+  honors fsync. The tests kill the process. They do not simulate power loss, so treat power-loss
+  safety as designed for but not tested.
+- **Single owner.** Each database is locked with an OS advisory lock (`<name>.lock`). A second
+  server, or a CLI session, on the same files fails instead of interleaving WAL writes. The kernel
+  releases the lock when the process dies. Advisory locks are unreliable on NFS.
+
+### Checkpoints and concurrency
+
+Every statement applies its change and emits its WAL entries while it holds the
+database's write lock, so WAL order matches apply order. A checkpoint takes the
+same write lock for its whole duration, so no write can land between the
+checkpoint's LSN and its snapshot. Checkpoints are deferred while an explicit
+transaction is open, because the snapshot would capture uncommitted rows. A
+checkpoint truncates the WAL only after the checkpoint file is durably written.
+If a checkpoint fails, it is logged and the WAL is left intact. LSNs resume past
+the recovered state on every start, so checkpoints never regress.
+
+### Known limitations
+
+- **Checkpoint after deleted rows ([#6905](https://github.com/2AMLogic/vibesql/issues/6905)).** If
+  a table had deleted rows when a checkpoint was taken, an UPDATE or DELETE logged after that
+  checkpoint can replay against the wrong row on crash recovery. A graceful restart is not affected,
+  because it ends with a fresh checkpoint. This is a storage-engine bug and is tracked separately.
+- **Shared transaction context (pre-existing standalone behavior).** Each database has one
+  storage-level transaction context. While one session holds an explicit `BEGIN` open, autocommit
+  writes from other sessions are applied inside that transaction. That session's `ROLLBACK`
+  discards them even though they were acknowledged, and crash recovery discards them if the
+  transaction never commits. Periodic checkpoints of that database are deferred until it ends.
+- **Visible before durable.** Another session can read a write after it is applied and before its
+  barrier completes.
+- **Recovery time and memory.** The whole database is held in memory. Recovery time grows with the
+  WAL written since the last checkpoint.
 
 ## Minimal Configuration
 

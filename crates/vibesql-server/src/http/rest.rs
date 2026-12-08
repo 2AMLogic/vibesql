@@ -170,6 +170,19 @@ impl HttpState {
     }
 }
 
+/// HTTP response for a database the registry could not provide (#6773): an
+/// invalid or disallowed name is the client's error (400); a durable
+/// database that cannot be opened is 503. Never a silent volatile fallback.
+pub(crate) fn registry_error_response(
+    err: &crate::registry::RegistryError,
+) -> axum::response::Response {
+    let status = match err {
+        crate::registry::RegistryError::InvalidName(_) => StatusCode::BAD_REQUEST,
+        crate::registry::RegistryError::Open { .. } => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (status, Json(ErrorResponse::new(err.to_string()))).into_response()
+}
+
 /// Map an execution error to an HTTP response, translating a structured
 /// consensus [`SqlError`] (the replicated-write path's NOT_LEADER / staleness
 /// / FATAL surface) onto idiomatic HTTP semantics (#5410). The mapping mirrors
@@ -380,7 +393,10 @@ async fn graphql_handler(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Resolve the schema map (table → TableSchema) used for both introspection
     // and relationship resolution. In replicated mode it comes from the applied
@@ -792,7 +808,10 @@ async fn execute_query(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Create a session — replicated when the server is in replicated mode.
     let mut session = state.session(&db_name, shared_db);
@@ -1002,7 +1021,10 @@ async fn subscribe_stream(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Parse optional parameters
     let params_vec = if let Some(params_str) = params.params {
@@ -1156,7 +1178,10 @@ async fn subscribe_stream(
         let pk_detection = if let Some(handle) = &state.replication {
             handle.with_applied_db(|db| detect_pk_columns_from_stmt(&stmt, db))
         } else {
-            let db_for_pk = state.registry.get_or_create(&db_name).await;
+            let db_for_pk = match state.registry.get_or_create(&db_name).await {
+                Ok(db) => db,
+                Err(e) => return registry_error_response(&e),
+            };
             let db_guard_pk = db_for_pk.read().await;
             let detection = detect_pk_columns_from_stmt(&stmt, &db_guard_pk);
             drop(db_guard_pk);
@@ -1194,7 +1219,10 @@ async fn subscribe_stream(
         // `ExecutionResult::Select` rows are already `crate::Row`.
         state.subscription_manager.prime_initial_result(subscription_id, initial_rows).await
     } else {
-        let db_for_initial = state.registry.get_or_create(&db_name).await;
+        let db_for_initial = match state.registry.get_or_create(&db_name).await {
+            Ok(db) => db,
+            Err(e) => return registry_error_response(&e),
+        };
         let db_guard = db_for_initial.read().await;
         let res = state.subscription_manager.send_initial_results(subscription_id, &db_guard).await;
         drop(db_guard);

@@ -162,6 +162,7 @@ async fn start_vibesql_server_with_db(
         observability: Default::default(),
         subscriptions: Default::default(),
         replication: Default::default(),
+        storage: Default::default(),
     };
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;

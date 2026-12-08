@@ -1,0 +1,470 @@
+//! Real-process restart and crash tests for durable standalone mode (#6773).
+//!
+//! Each test launches the actual `vibesql-server` binary with a temporary
+//! `[storage] data_dir` and ephemeral ports, writes through `POST /api/query`,
+//! stops the process (SIGTERM or SIGKILL), restarts it on the same data
+//! directory, and reads the rows back.
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A test deployment: a config directory (the server's cwd) and a data dir.
+struct Deployment {
+    dir: TempDir,
+    storage: String,
+    replication: String,
+}
+
+impl Deployment {
+    fn new(storage_extra: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let storage = format!("[storage]\ndata_dir = {:?}\n{storage_extra}\n", data_dir);
+        Self { dir, storage, replication: String::new() }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    /// Start the server and wait until `/health` answers.
+    async fn start(&self) -> Server {
+        let mut server = self.spawn();
+        server.wait_ready().await;
+        server
+    }
+
+    /// Spawn the server process without waiting for readiness.
+    fn spawn(&self) -> Server {
+        let pg_port = free_port();
+        let http_port = free_port();
+        let config = format!(
+            "[server]\nhost = \"127.0.0.1\"\nport = {pg_port}\nmax_connections = 50\n\
+             ssl_enabled = false\n\n[auth]\nmethod = \"trust\"\n\n[logging]\nlevel = \"info\"\n\n\
+             [http]\nenabled = true\nhost = \"127.0.0.1\"\nport = {http_port}\n\n{}\n{}",
+            self.storage, self.replication
+        );
+        fs::write(self.dir.path().join("vibesql-server.toml"), config).unwrap();
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.path().join("server.log"))
+            .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_vibesql-server"))
+            .current_dir(self.dir.path())
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("spawn vibesql-server");
+        Server {
+            child: Some(child),
+            pg_port,
+            http_port,
+            log_path: self.dir.path().join("server.log"),
+        }
+    }
+}
+
+struct Server {
+    child: Option<Child>,
+    pg_port: u16,
+    http_port: u16,
+    log_path: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Server {
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("server already stopped")
+    }
+
+    async fn wait_ready(&mut self) {
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/health", self.http_port);
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if let Some(status) = self.child().try_wait().unwrap() {
+                panic!("server exited during startup ({status}):\n{}", self.log());
+            }
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "server not ready:\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `POST /api/query`; panics unless the response is a success.
+    async fn query(&self, sql: &str) -> Value {
+        let (status, body) = self.query_raw(sql, None).await;
+        assert!(status.is_success(), "{sql} -> {status}: {body}\n{}", self.log());
+        body
+    }
+
+    async fn query_raw(&self, sql: &str, database: Option<&str>) -> (reqwest::StatusCode, Value) {
+        let mut request = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/api/query", self.http_port))
+            .header("content-type", "application/json")
+            .body(json!({ "sql": sql }).to_string());
+        if let Some(name) = database {
+            request = request.header("X-Database-Name", name);
+        }
+        let resp = request.send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    async fn rows(&self, sql: &str) -> Vec<Value> {
+        self.query(sql).await["rows"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// SIGTERM and wait for a clean exit.
+    fn stop_gracefully(mut self) -> String {
+        let pid = self.child().id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let status = wait_with_timeout(self.child(), Duration::from_secs(30));
+        let log = self.log();
+        assert!(status.success(), "graceful stop failed ({status}):\n{log}");
+        self.child = None;
+        log
+    }
+
+    /// SIGKILL: no shutdown hook, no final checkpoint.
+    fn crash(mut self) {
+        let child = self.child();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        self.child = None;
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("process did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn checkpoint_files(data_dir: &Path, name: &str) -> Vec<PathBuf> {
+    fs::read_dir(data_dir.join(format!("{name}-checkpoints")))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "vchk"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn latest_checkpoint_lsn(data_dir: &Path) -> u64 {
+    vibesql_storage::wal::CheckpointWriter::new(data_dir.join("default-checkpoints"))
+        .unwrap()
+        .latest_checkpoint()
+        .unwrap()
+        .map(|info| info.lsn)
+        .unwrap_or(0)
+}
+
+/// The workload every test writes: DDL, an index, INSERT, UPDATE, DELETE.
+async fn write_workload(server: &Server) {
+    server.query("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, score INTEGER)").await;
+    server.query("CREATE INDEX idx_users_email ON users (email)").await;
+    server.query("INSERT INTO users VALUES (1, 'a@x.io', 10), (2, 'b@x.io', 20)").await;
+    server.query("INSERT INTO users VALUES (3, 'c@x.io', 30)").await;
+    server.query("UPDATE users SET score = 21, email = 'b2@x.io' WHERE id = 2").await;
+    server.query("DELETE FROM users WHERE id = 1").await;
+}
+
+/// The exact state `write_workload` leaves, via a table scan and an
+/// indexed lookup.
+async fn assert_workload(server: &Server) {
+    let rows = server.rows("SELECT id, email, score FROM users ORDER BY id").await;
+    assert_eq!(rows, vec![json!([2, "b2@x.io", 21]), json!([3, "c@x.io", 30])], "{}", server.log());
+    let by_index = server.rows("SELECT id FROM users WHERE email = 'b2@x.io'").await;
+    assert_eq!(by_index, vec![json!([2])]);
+    assert!(server.rows("SELECT id FROM users WHERE email = 'b@x.io'").await.is_empty());
+    assert!(server.rows("SELECT id FROM users WHERE email = 'a@x.io'").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_restart_preserves_rows() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    write_workload(&server).await;
+    let log = server.stop_gracefully();
+    assert!(log.contains("final checkpoint written"), "{log}");
+    assert!(!checkpoint_files(&deployment.data_dir(), "default").is_empty());
+
+    let server = deployment.start().await;
+    assert_workload(&server).await;
+    // Still writable after a recovered restart.
+    server.query("INSERT INTO users VALUES (4, 'd@x.io', 40)").await;
+    assert_eq!(server.rows("SELECT COUNT(*) FROM users").await, vec![json!([3])]);
+}
+
+async fn kill9_before_any_checkpoint(durability: &str) {
+    let deployment =
+        Deployment::new(&format!("durability = \"{durability}\"\ncheckpoint_interval_secs = 0"));
+    let server = deployment.start().await;
+    write_workload(&server).await;
+    server.crash();
+    assert!(
+        checkpoint_files(&deployment.data_dir(), "default").is_empty(),
+        "no checkpoint may exist: the rows must come from the WAL tail alone"
+    );
+
+    let server = deployment.start().await;
+    assert_workload(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill9_recovers_acknowledged_writes_from_wal_durable() {
+    kill9_before_any_checkpoint("durable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill9_recovers_acknowledged_writes_from_wal_lazy() {
+    kill9_before_any_checkpoint("lazy").await;
+}
+
+async fn wait_for_checkpoint_past(server: &Server, data_dir: &Path, lsn: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let latest = latest_checkpoint_lsn(data_dir);
+        if latest > lsn {
+            return latest;
+        }
+        assert!(Instant::now() < deadline, "no checkpoint past LSN {lsn}:\n{}", server.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Checkpoint → INSERT/UPDATE/DELETE → crash → recover; then checkpoint →
+/// more writes → crash → recover again. LSNs must keep advancing across
+/// restarts.
+///
+/// The table has no deleted rows when the first checkpoint is taken: with
+/// deleted rows, post-checkpoint UPDATE/DELETE replay hits the wrong rows
+/// (#6905, a storage bug — see the ignored test below).
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_then_writes_then_crash() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 1");
+    let data_dir = deployment.data_dir();
+
+    let server = deployment.start().await;
+    server.query("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, score INTEGER)").await;
+    server.query("CREATE INDEX idx_users_email ON users (email)").await;
+    server.query("INSERT INTO users VALUES (1, 'a@x.io', 10), (2, 'b@x.io', 20)").await;
+    server.query("INSERT INTO users VALUES (3, 'c@x.io', 30)").await;
+    server.query("UPDATE users SET score = 21 WHERE id = 2").await;
+    let first_lsn = wait_for_checkpoint_past(&server, &data_dir, 0).await;
+    // Writes after the checkpoint live only in the WAL tail.
+    server.query("INSERT INTO users VALUES (5, 'e@x.io', 50)").await;
+    server.query("UPDATE users SET score = 31, email = 'c2@x.io' WHERE id = 3").await;
+    server.query("DELETE FROM users WHERE id = 2").await;
+    server.crash();
+
+    let server = deployment.start().await;
+    let expect =
+        vec![json!([1, "a@x.io", 10]), json!([3, "c2@x.io", 31]), json!([5, "e@x.io", 50])];
+    assert_eq!(server.rows("SELECT id, email, score FROM users ORDER BY id").await, expect);
+    assert_eq!(server.rows("SELECT id FROM users WHERE email = 'c2@x.io'").await, vec![json!([3])]);
+    assert!(server.rows("SELECT id FROM users WHERE email = 'c@x.io'").await.is_empty());
+
+    // The recovered state is checkpointed again (replayed entries force it).
+    let second_lsn = wait_for_checkpoint_past(&server, &data_dir, first_lsn).await;
+    server.query("INSERT INTO users VALUES (6, 'f@x.io', 60)").await;
+    server.crash();
+
+    let server = deployment.start().await;
+    assert_eq!(
+        server.rows("SELECT id FROM users ORDER BY id").await,
+        vec![json!([1]), json!([3]), json!([5]), json!([6])]
+    );
+    server.query("INSERT INTO users VALUES (7, 'g@x.io', 70)").await;
+    let log = server.stop_gracefully();
+    assert!(
+        latest_checkpoint_lsn(&data_dir) > second_lsn,
+        "checkpoint LSNs must keep advancing across restarts:\n{log}"
+    );
+}
+
+/// Reproducer for #6905 (storage): a checkpoint image drops deleted rows, so
+/// post-checkpoint UPDATE/DELETE WAL entries replay against renumbered rows.
+/// Un-ignore once #6905 is fixed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "#6905: post-checkpoint UPDATE/DELETE replay uses stale row ids"]
+async fn checkpoint_after_delete_then_crash_replays_by_stale_row_id() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 1");
+    let data_dir = deployment.data_dir();
+
+    let server = deployment.start().await;
+    write_workload(&server).await; // ends with a DELETE: a tombstone at checkpoint time
+    wait_for_checkpoint_past(&server, &data_dir, 0).await;
+    server.query("INSERT INTO users VALUES (5, 'e@x.io', 50)").await;
+    server.query("UPDATE users SET score = 31 WHERE id = 3").await;
+    server.query("DELETE FROM users WHERE id = 2").await;
+    server.crash();
+
+    let server = deployment.start().await;
+    assert_eq!(
+        server.rows("SELECT id, email, score FROM users ORDER BY id").await,
+        vec![json!([3, "c@x.io", 31]), json!([5, "e@x.io", 50])]
+    );
+}
+
+/// Writes over the PostgreSQL wire protocol, from several concurrent
+/// connections, are acknowledged only once durable: they survive `kill -9`.
+/// An invalid database name is refused at startup with FATAL 3D000.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgwire_writes_survive_kill9() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE events (id INTEGER PRIMARY KEY, conn INTEGER)").await;
+
+    let connect =
+        |dbname: &str| format!("host=127.0.0.1 port={} user=app dbname={dbname}", server.pg_port);
+    let mut tasks = Vec::new();
+    for conn in 0..4i64 {
+        let (client, connection) =
+            tokio_postgres::connect(&connect("default"), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        tasks.push(tokio::spawn(async move {
+            for i in 0..10i64 {
+                let id = conn * 100 + i;
+                client
+                    .simple_query(&format!("INSERT INTO events VALUES ({id}, {conn})"))
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let err = tokio_postgres::connect(&connect("Bad.Name"), tokio_postgres::NoTls)
+        .await
+        .err()
+        .expect("an invalid database name must be refused");
+    assert_eq!(err.code().map(|c| c.code()), Some("3D000"), "{err}");
+
+    server.crash();
+    let server = deployment.start().await;
+    assert_eq!(server.rows("SELECT COUNT(*) FROM events").await, vec![json!([40])]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_storage_and_replication_are_rejected_together() {
+    let mut deployment = Deployment::new("");
+    deployment.replication = "[replication]\nenabled = true\nnode_id = 1\n".to_string();
+    let mut server = deployment.spawn();
+    let status = wait_with_timeout(server.child(), Duration::from_secs(30));
+    server.child = None;
+    assert!(!status.success());
+    assert!(server.log().contains("mutually exclusive"), "{}", server.log());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_server_on_same_data_dir_fails() {
+    let deployment = Deployment::new("");
+    let first = deployment.start().await;
+    first.query("CREATE TABLE t (id INTEGER)").await;
+
+    let second = Deployment {
+        dir: TempDir::new().unwrap(),
+        storage: deployment.storage.clone(),
+        replication: String::new(),
+    };
+    let mut second = second.spawn();
+    let status = wait_with_timeout(second.child(), Duration::from_secs(30));
+    second.child = None;
+    assert!(!status.success());
+    assert!(second.log().contains("locked by another process"), "{}", second.log());
+
+    // The first server is unaffected.
+    first.query("INSERT INTO t VALUES (1)").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn database_names_are_policed_and_persisted() {
+    let deployment = Deployment::new("databases = [\"app\"]");
+    let server = deployment.start().await;
+
+    // An allow-listed database is durable and independent of `default`.
+    let (status, body) = server.query_raw("CREATE TABLE a (id INTEGER)", Some("app")).await;
+    assert!(status.is_success(), "{body}");
+    let (status, _) = server.query_raw("INSERT INTO a VALUES (7)", Some("app")).await;
+    assert!(status.is_success());
+
+    // Unknown and invalid names are refused — never a volatile database.
+    let (status, body) = server.query_raw("SELECT 1", Some("other")).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = server.query_raw("SELECT 1", Some("../etc")).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    assert!(!deployment.data_dir().join("other.wal").exists());
+
+    server.crash();
+    let server = deployment.start().await;
+    let (status, body) = server.query_raw("SELECT id FROM a", Some("app")).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["rows"], json!([[7]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unwritable_data_dir_fails_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let deployment = Deployment::new("");
+    let data_dir = deployment.data_dir();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(data_dir.join("probe"), b"").is_ok() {
+        eprintln!("skipping: running as root");
+        return;
+    }
+    let mut server = deployment.spawn();
+    let status = wait_with_timeout(server.child(), Duration::from_secs(30));
+    server.child = None;
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!status.success());
+    assert!(server.log().contains("not writable"), "{}", server.log());
+}

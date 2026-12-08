@@ -55,6 +55,25 @@ The server searches for configuration files in:
 2. `~/.config/vibesql/vibesql-server.toml`
 3. `/etc/vibesql/vibesql-server.toml`
 
+### Durable storage
+
+By default every database is in memory and a restart loses all data. To persist
+data on a single node, without a Raft cluster, set a data directory:
+
+```toml
+[storage]
+data_dir = "/var/lib/vibesql"   # or VIBESQL_STORAGE_DATA_DIR
+durability = "durable"          # fsync each acknowledged write; "lazy" = process-crash safe only
+checkpoint_interval_secs = 60
+```
+
+Every database is then WAL-backed under `data_dir`, with the same files and
+lifecycle as the `vibesql` CLI. Each database is recovered before it is served,
+an acknowledged write survives `kill -9`, and `SIGTERM`/Ctrl-C writes a final
+checkpoint. This mode cannot be combined with `[replication] enabled = true`.
+See [Durable Single-Node Deployment](../../docs/server-config.md#durable-single-node-deployment)
+for the exact guarantees and known limitations.
+
 ## Connecting with PostgreSQL Clients
 
 ### psql

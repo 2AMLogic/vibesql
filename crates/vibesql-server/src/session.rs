@@ -131,6 +131,10 @@ pub struct Session {
     /// Replicated-mode state (#5383): `Some` when this session routes
     /// statements through consensus instead of the local executor.
     replication: Option<ReplicatedSessionState>,
+    /// Cached WAL engine of `db` for the per-statement durability barrier
+    /// (#6773): `None` until first looked up, then `Some(None)` for an
+    /// in-memory database. A database's engine never changes once shared.
+    wal_engine: Option<Option<Arc<vibesql_storage::wal::PersistenceEngine>>>,
 }
 
 /// Simplified execution result for wire protocol
@@ -279,6 +283,7 @@ impl Session {
             cursors: CursorStore::new(),
             txn_manager: SessionTransactionManager::new(),
             replication: None,
+            wal_engine: None,
         }
     }
 
@@ -350,6 +355,7 @@ impl Session {
             cursors: CursorStore::new(),
             txn_manager: SessionTransactionManager::new(),
             replication: None,
+            wal_engine: None,
         }
     }
 
@@ -1080,11 +1086,61 @@ impl Session {
         }
     }
 
+    /// Execute a parsed statement, then make it durable before it is
+    /// acknowledged.
+    ///
+    /// For a durable (WAL-backed) database (#6773), a statement that may have
+    /// written and leaves the session outside an explicit transaction
+    /// (autocommit statements, `COMMIT`, the outermost `RELEASE`) is not
+    /// reported as successful until a WAL durability barrier covering it has
+    /// succeeded. The barrier runs after the database lock is released — it
+    /// is queued behind this statement's WAL entries, so it still covers them
+    /// — letting concurrent writers share one fsync. For an in-memory
+    /// database the barrier is a no-op.
+    async fn execute_statement(
+        &mut self,
+        statement: &vibesql_ast::Statement,
+    ) -> Result<ExecutionResult> {
+        let result = self.execute_statement_inner(statement).await?;
+        if statement_may_write(statement) && !self.txn_manager.in_transaction() {
+            self.durability_barrier().await?;
+        }
+        Ok(result)
+    }
+
+    /// Wait until every WAL entry emitted so far is durable per the
+    /// database's durability mode (no-op without a WAL).
+    async fn durability_barrier(&mut self) -> Result<()> {
+        let engine = match &self.wal_engine {
+            Some(engine) => engine.clone(),
+            None => {
+                let engine = self.db.read().await.persistence_engine_handle();
+                self.wal_engine = Some(engine.clone());
+                engine
+            }
+        };
+        if let Some(engine) = engine {
+            // SQLSTATE 58030 (io_error): HTTP maps a structured error to 500
+            // and pgwire carries the code, so a client never mistakes this
+            // for a rejected statement — it was applied in memory, but its
+            // durability is unknown.
+            crate::persistence::durability_barrier(engine).await.map_err(|e| {
+                SqlError::new(
+                    crate::persistence::SQLSTATE_IO_ERROR,
+                    format!(
+                        "the statement was applied but could not be made durable in the WAL: {e}"
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Execute a parsed statement
     ///
     /// This method uses read locks for SELECT queries to enable concurrent execution,
     /// and write locks for mutations (INSERT/UPDATE/DELETE/DDL) to ensure data integrity.
-    async fn execute_statement(
+    async fn execute_statement_inner(
         &mut self,
         statement: &vibesql_ast::Statement,
     ) -> Result<ExecutionResult> {
@@ -1499,6 +1555,25 @@ impl Session {
 }
 
 /// Extract a string value from a `SET` statement's value expression.
+/// Whether `statement` may emit WAL entries and therefore needs a durability
+/// barrier before it is acknowledged (#6773). Conservative: anything that is
+/// not a known read-only or session-local statement counts as a write.
+fn statement_may_write(statement: &vibesql_ast::Statement) -> bool {
+    use vibesql_ast::Statement;
+    !matches!(
+        statement,
+        Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::Prepare(_)
+            | Statement::Deallocate(_)
+            | Statement::DeclareCursor(_)
+            | Statement::OpenCursor(_)
+            | Statement::Fetch(_)
+            | Statement::CloseCursor(_)
+            | Statement::Pragma(_)
+    )
+}
+
 fn set_value_string(expr: &vibesql_ast::Expression) -> Result<String> {
     match evaluate_expression(expr)? {
         SqlValue::Varchar(s) | SqlValue::Character(s) => Ok(s.to_string()),

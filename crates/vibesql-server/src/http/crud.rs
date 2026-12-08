@@ -48,7 +48,7 @@ use serde_json::{json, Value as JsonValue};
 use tracing::{debug, error};
 
 use super::{
-    rest::{execution_error_response, get_database_name, HttpState},
+    rest::{execution_error_response, get_database_name, registry_error_response, HttpState},
     types::*,
 };
 use crate::registry::SharedDatabase;
@@ -424,7 +424,10 @@ pub async fn list_rows(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Table-existence pre-check reads the local registry schema, which is only
     // populated in standalone mode. In replicated mode the schema lives in the
@@ -485,7 +488,10 @@ pub async fn get_row(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Resolve the primary key column. In replicated mode this reads the
     // schema from the consensus state machine (the local registry DB is
@@ -563,7 +569,10 @@ pub async fn create_row(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // The table-existence pre-check reads the local registry schema (only
     // populated in standalone mode). In replicated mode the schema lives in
@@ -627,7 +636,10 @@ pub async fn update_row(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Resolve the primary key column (replicated catalog in replicated mode,
     // local registry schema otherwise) (#5420).
@@ -699,7 +711,10 @@ pub async fn patch_row(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Resolve the primary key column (replicated catalog in replicated mode,
     // local registry schema otherwise) (#5420).
@@ -762,7 +777,10 @@ pub async fn delete_row(
     let db_name = get_database_name(&headers);
 
     // Get or create the shared database from the registry
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
 
     // Resolve the primary key column (replicated catalog in replicated mode,
     // local registry schema otherwise) (#5420).

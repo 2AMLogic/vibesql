@@ -39,7 +39,7 @@ use tracing::{debug, error};
 use vibesql_storage::{BlobId, BlobMetadata, BlobStorageConfig, BlobStorageService};
 
 use super::{
-    rest::{execution_error_response, get_database_name, HttpState},
+    rest::{execution_error_response, get_database_name, registry_error_response, HttpState},
     types::*,
 };
 use crate::registry::{DatabaseRegistry, SharedDatabase};
@@ -191,6 +191,16 @@ async fn upload_blob(
                 .into_response();
         }
     }
+    // Durable standalone mode (#6773): acknowledge only once the metadata
+    // row's WAL entry is durable. No-op for an in-memory database.
+    if let Err(e) = crate::persistence::sync_shared_database(&state.db).await {
+        error!("Failed to persist metadata for blob {}: {}", blob_id, e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::new(format!("Failed to persist blob metadata: {}", e))),
+        )
+            .into_response();
+    }
 
     let url = state.blob_service.get_url(&blob_id);
     let response = BlobUploadResponse { id: blob_id.to_string(), size, content_type, url };
@@ -338,6 +348,14 @@ async fn delete_blob(
         let mut db = state.db.write().await;
         state.blob_service.delete_metadata(&mut db, &id);
     }
+    if let Err(e) = crate::persistence::sync_shared_database(&state.db).await {
+        error!("Failed to persist deletion of blob {}: {}", id, e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::new(format!("Failed to persist blob deletion: {}", e))),
+        )
+            .into_response();
+    }
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -368,7 +386,7 @@ fn sql_string_literal(value: &str) -> String {
 /// consensus on first use. `CREATE TABLE IF NOT EXISTS` is idempotent and
 /// deterministic, so it is safe to propose on every upload.
 async fn ensure_blob_table(state: &HttpState, db_name: &str) -> Result<(), anyhow::Error> {
-    let shared_db = state.registry.get_or_create(db_name).await;
+    let shared_db = state.registry.get_or_create(db_name).await?;
     let mut session = state.session(db_name, shared_db);
     let ddl = format!(
         "CREATE TABLE IF NOT EXISTS {BLOB_TABLE} (\
@@ -430,7 +448,10 @@ async fn replicated_upload_blob(
         blob_literal(&body),
     );
 
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
     let mut session = state.session(&db_name, shared_db);
     match session.execute(&sql).await {
         Ok(_) => {
@@ -461,7 +482,7 @@ async fn fetch_replicated_blob(
         "SELECT content_type, size, created_at, data FROM {BLOB_TABLE} WHERE id = {}",
         sql_string_literal(&id.to_string()),
     );
-    let shared_db = state.registry.get_or_create(db_name).await;
+    let shared_db = state.registry.get_or_create(db_name).await?;
     let mut session = state.session(db_name, shared_db);
     let result = match session.execute(&sql).await {
         Ok(r) => r,
@@ -615,7 +636,10 @@ async fn replicated_delete_blob(
     let sql =
         format!("DELETE FROM {BLOB_TABLE} WHERE id = {}", sql_string_literal(&id.to_string()),);
 
-    let shared_db = state.registry.get_or_create(&db_name).await;
+    let shared_db = match state.registry.get_or_create(&db_name).await {
+        Ok(db) => db,
+        Err(e) => return registry_error_response(&e),
+    };
     let mut session = state.session(&db_name, shared_db);
     match session.execute(&sql).await {
         // Delete is idempotent — deleting a non-existent blob still succeeds.
@@ -867,7 +891,7 @@ mod tests {
         let _change_rx = owned_db.enable_change_events(1024);
         let registry = DatabaseRegistry::new();
         registry.register_database(crate::http::DEFAULT_DATABASE_NAME, owned_db).await;
-        let db = registry.get_or_create(crate::http::DEFAULT_DATABASE_NAME).await;
+        let db = registry.get_or_create(crate::http::DEFAULT_DATABASE_NAME).await.unwrap();
         let subscription_manager = Arc::new(SubscriptionManager::new());
         // In-memory backend (see `create_http_router_with_storage_config`'s docs):
         // the default `create_http_router` filesystem backend roots at

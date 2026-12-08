@@ -125,7 +125,10 @@ pub async fn start_test_server_with_config(mut config: Config) -> TestServer {
         database_registry
             .register_database(vibesql_server::http::DEFAULT_DATABASE_NAME, initial_http_db)
             .await;
-        let db = database_registry.get_or_create(vibesql_server::http::DEFAULT_DATABASE_NAME).await;
+        let db = database_registry
+            .get_or_create(vibesql_server::http::DEFAULT_DATABASE_NAME)
+            .await
+            .unwrap();
 
         // Clone subscription manager for HTTP
         let subscription_manager_for_http = Arc::clone(&subscription_manager);
@@ -227,6 +230,7 @@ pub fn test_config() -> Config {
         observability: ObservabilityConfig::default(),
         subscriptions: SubscriptionConfig::default(),
         replication: vibesql_server::config::ReplicationConfig::default(),
+        storage: vibesql_server::config::StorageConfig::default(),
     }
 }
 
@@ -335,7 +339,10 @@ pub async fn start_test_server_with_metrics(mut config: Config) -> TestServerWit
         database_registry
             .register_database(vibesql_server::http::DEFAULT_DATABASE_NAME, initial_http_db)
             .await;
-        let db = database_registry.get_or_create(vibesql_server::http::DEFAULT_DATABASE_NAME).await;
+        let db = database_registry
+            .get_or_create(vibesql_server::http::DEFAULT_DATABASE_NAME)
+            .await
+            .unwrap();
 
         // Clone subscription manager for HTTP
         let subscription_manager_for_http = Arc::clone(&subscription_manager);
