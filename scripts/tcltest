@@ -53,7 +53,22 @@ RESULTS_DB="$RESULTS_DIR/tcl_test_results.vbsql"
 # silently corrupt the canonical pass-rate baseline. Keeping single-file
 # forensics in their own sibling DB guarantees zero perturbation.
 SINGLE_FILE_RESULTS_DB="$RESULTS_DIR/tcl_single_file_results.vbsql"
-VIBESQL_BIN="./target/release/vibesql"
+# Locate the release binary. Honour an explicit VIBESQL_BIN; otherwise ask cargo
+# for its target directory, so hosts with a shared `target-dir` override (e.g.
+# in ~/.cargo/config.toml) or CARGO_TARGET_DIR work, and fall back to
+# ./target. Exported (absolute) so tester_vibesql.tcl, run under tclsh by
+# tcl_runner.py, uses the same binary.
+if [ -z "${VIBESQL_BIN:-}" ]; then
+    _target_dir="$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])' 2>/dev/null)"
+    VIBESQL_BIN="${_target_dir:-./target}/release/vibesql"
+    unset _target_dir
+fi
+case "$VIBESQL_BIN" in
+    /*) ;;
+    *) VIBESQL_BIN="$(pwd)/$VIBESQL_BIN" ;;
+esac
+export VIBESQL_BIN
 
 # Check if VibeSQL is built
 check_vibesql() {

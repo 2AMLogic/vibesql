@@ -19,7 +19,13 @@ set tcl_precision 15
 # Configuration
 # Compute vibesql path relative to shim location, not CWD
 set ::script_dir [file dirname [file normalize [info script]]]
-set ::vibesql_path [file normalize [file join $::script_dir ".." "target" "release" "vibesql"]]
+# scripts/tcltest exports VIBESQL_BIN (resolved via `cargo metadata`, so a
+# shared cargo target-dir works); fall back to the in-repo ./target path.
+if {[info exists ::env(VIBESQL_BIN)] && $::env(VIBESQL_BIN) ne ""} {
+    set ::vibesql_path [file normalize $::env(VIBESQL_BIN)]
+} else {
+    set ::vibesql_path [file normalize [file join $::script_dir ".." "target" "release" "vibesql"]]
+}
 # Use temp file for persistence - :memory: won't work across process invocations
 set ::db_file [file normalize "/tmp/vibesql_test_[pid].vbsql"]
 set ::verbose 0
