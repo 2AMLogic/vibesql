@@ -104,6 +104,7 @@ pub use scheduler::{
     DEFAULT_WAL_SIZE_THRESHOLD,
 };
 pub use truncate::{
-    repair_wal_tail, truncate_wal, upgrade_wal_to_current_version, TruncateResult, WalTailRepair,
+    list_torn_wal_tails, prune_torn_wal_tails, repair_wal_tail, truncate_wal,
+    upgrade_wal_to_current_version, TornTailFile, TruncateResult, WalTailRepair,
 };
 pub use writer::{verify_checksum, WalSink, WalWriter};

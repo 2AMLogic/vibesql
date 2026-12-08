@@ -1073,8 +1073,28 @@ fn test_spatial_and_vector_indexes_survive_crash_replay() {
             "CREATE INDEX v_hnsw ON v USING hnsw (e) WITH (m = 8, ef_construction = 32);\n",
         ),
     ];
-    for (create, recreate) in probes {
+    // `sqlite_master.sql` after replay keeps the kind and parameters (#6890);
+    // omitted parameters come back as the parser defaults.
+    let expected_sql = [
+        "CREATE SPATIAL INDEX g_geo ON g(geom)",
+        "CREATE INDEX v_ivf ON v USING ivfflat (e vector_cosine_ops) WITH (lists = 2)",
+        "CREATE INDEX v_hnsw ON v USING hnsw (e vector_cosine_ops) \
+         WITH (m = 8, ef_construction = 32)",
+    ];
+    for ((create, recreate), expected_sql) in probes.into_iter().zip(expected_sql) {
         let Some((home, db_path)) = crash_state(create) else { return };
+
+        let sql = query_raw(
+            bin,
+            &db_path,
+            home.path(),
+            "SELECT sql FROM sqlite_master WHERE type = 'index'",
+        );
+        assert!(
+            sql.contains(expected_sql),
+            "sqlite_master.sql after crash replay of `{create}` must be `{expected_sql}`; \
+             got:\n{sql:?}"
+        );
 
         // Recovery rebuilt the index: a duplicate create is rejected with
         // "already exists" (not some unrelated open/recovery failure).
@@ -1146,9 +1166,9 @@ fn test_spatial_and_vector_indexes_survive_clean_checkpoint_reopen() {
     );
     assert!(checkpoint_dir.is_dir(), "the clean exit must have written a checkpoint");
 
-    // In-process view of the persisted state (the CLI's `SHOW INDEX` reports
-    // every index as BTREE regardless of kind, so it cannot prove the type):
-    // recover exactly as the CLI open does and inspect the catalog + bodies.
+    // In-process view of the persisted state: recover exactly as the CLI open
+    // does and inspect the catalog + bodies. (The CLI-visible kind is checked
+    // through `SHOW INDEX` and `sqlite_master.sql` in the loop below.)
     let assert_persisted_indexes = |round: u32, spatial_rows: usize| {
         use vibesql_catalog::{IndexType, VectorDistanceMetric as M};
         let (db, _) = RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
@@ -1222,6 +1242,32 @@ fn test_spatial_and_vector_indexes_survive_clean_checkpoint_reopen() {
         assert_eq!(ids, expected, "round {round}: spatial predicate; got:\n{out:?}");
 
         assert_persisted_indexes(round, if round == 1 { 2 } else { 3 });
+
+        // The CLI reports the real kind and parameters (#6889) and
+        // `sqlite_master.sql` keeps the original DDL shape (#6890).
+        let show = query_raw(bin, &db_path, home.path(), "SHOW INDEX FROM v");
+        assert!(show.contains("IVFFLAT") && show.contains("metric=cosine, lists=2"), "{show:?}");
+        assert!(
+            show.contains("HNSW") && show.contains("metric=inner_product, m=8, ef_construction=32"),
+            "{show:?}"
+        );
+        assert!(!show.contains("BTREE"), "no vector index is a B-tree: {show:?}");
+        let show = query_raw(bin, &db_path, home.path(), "SHOW INDEX FROM g");
+        assert!(show.contains("SPATIAL") && show.contains("g_geo"), "{show:?}");
+        let sql = query_raw(
+            bin,
+            &db_path,
+            home.path(),
+            "SELECT sql FROM sqlite_master WHERE type = 'index' ORDER BY name",
+        );
+        for expected in [
+            "CREATE SPATIAL INDEX g_geo ON g(geom)",
+            "CREATE INDEX v_ivf ON v USING ivfflat (e vector_cosine_ops) WITH (lists = 2)",
+            "CREATE INDEX v_hnsw ON v USING hnsw (e vector_ip_ops) \
+             WITH (m = 8, ef_construction = 32)",
+        ] {
+            assert!(sql.contains(expected), "round {round}: missing `{expected}` in {sql:?}");
+        }
 
         if round == 1 {
             assert!(script_succeeds(

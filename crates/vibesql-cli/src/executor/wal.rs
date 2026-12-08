@@ -50,8 +50,9 @@ use std::path::{Path, PathBuf};
 
 use vibesql_storage::{
     wal::{
-        truncate_wal, CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryConfig,
-        RecoveryManager, DEFAULT_KEEP_CHECKPOINTS,
+        list_torn_wal_tails, prune_torn_wal_tails, truncate_wal, CheckpointWriter,
+        PersistenceConfig, PersistenceEngine, RecoveryConfig, RecoveryManager,
+        DEFAULT_KEEP_CHECKPOINTS,
     },
     Database, StorageError,
 };
@@ -262,6 +263,23 @@ impl WalState {
         // knob in `.vibesqlrc.example` and `DatabaseConfig::keep_checkpoints`.
         let keep_checkpoints = keep_checkpoints.max(1);
 
+        // Surface torn-tail forensic files (#6901) so they are not left to
+        // pile up unseen. Each checkpoint prunes them to the newest
+        // `keep_checkpoints` (see `checkpoint`), so this stays bounded.
+        let torn = list_torn_wal_tails(&paths.wal_path).unwrap_or_default();
+        if !torn.is_empty() {
+            eprintln!(
+                "NOTE: {} torn WAL tail file(s) ({} bytes) next to {} ({}.torn-*), kept for \
+                 forensics; recovery never replays them. The newest {} are kept across \
+                 checkpoints; delete them once inspected.",
+                torn.len(),
+                torn.iter().map(|f| f.size).sum::<u64>(),
+                paths.wal_path.display(),
+                paths.wal_path.file_name().unwrap_or_default().to_string_lossy(),
+                keep_checkpoints
+            );
+        }
+
         Ok((db, WalState { paths, checkpoint_writer, keep_checkpoints }))
     }
 
@@ -279,7 +297,8 @@ impl WalState {
     ///   5. Prunes old checkpoints, keeping the `keep_checkpoints` most recent (issue #6023) so the
     ///      archive does not grow unboundedly. This runs only after steps 1–4 succeed; a pruning
     ///      failure is logged, not propagated, so a successful checkpoint is never reported as
-    ///      failed.
+    ///      failed. Torn-tail forensic files (`<wal>.torn-<lsn>[.N]`, #6901) are pruned to the same
+    ///      count, under the same best-effort policy.
     ///
     /// **Fail-safe invariant (issue #5832):** the WAL is truncated in step 4
     /// only after steps 1–3 all succeed. Any failure — serialization error,
@@ -361,6 +380,11 @@ impl WalState {
                     e
                 );
             }
+        }
+        // Torn-tail forensic files (#6901) share the same retention count. Same
+        // best-effort policy as checkpoint pruning.
+        if let Err(e) = prune_torn_wal_tails(&self.paths.wal_path, self.keep_checkpoints) {
+            eprintln!("WARNING: failed to prune torn WAL tail files: {e}");
         }
 
         Ok(())
@@ -710,6 +734,26 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("torn.wal.torn-"))
             .collect();
         assert_eq!(torn.len(), 1, "the discarded tail is preserved for forensics");
+    }
+
+    /// #6901: torn-tail forensic files are pruned to `keep_checkpoints` at each
+    /// checkpoint, newest kept.
+    #[test]
+    fn test_checkpoint_prunes_torn_wal_tail_files() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("prune.vbsql");
+        let db_path_str = db_path.to_string_lossy().to_string();
+        let wal_path = WalPaths::derive(&db_path_str).wal_path;
+        for name in ["prune.wal.torn-1", "prune.wal.torn-1.1", "prune.wal.torn-5"] {
+            std::fs::write(temp_dir.path().join(name), b"junk").unwrap();
+        }
+
+        let (db, mut wal_state) = WalState::open_with_base(&db_path_str, None, false, 2).unwrap();
+        assert_eq!(list_torn_wal_tails(&wal_path).unwrap().len(), 3, "open only reports");
+        wal_state.checkpoint(&db).unwrap();
+        let left: Vec<_> =
+            list_torn_wal_tails(&wal_path).unwrap().into_iter().map(|f| (f.lsn, f.seq)).collect();
+        assert_eq!(left, vec![(1, 1), (5, 0)]);
     }
 
     /// Attaching the very file `main` uses must not rename `main`'s live WAL

@@ -93,6 +93,82 @@ pub enum VectorDistanceMetric {
     InnerProduct,
 }
 
+impl VectorDistanceMetric {
+    /// The operator class that selects this metric in `CREATE INDEX ... USING
+    /// ivfflat|hnsw (col <opclass>)`.
+    pub fn opclass(self) -> &'static str {
+        match self {
+            VectorDistanceMetric::L2 => "vector_l2_ops",
+            VectorDistanceMetric::Cosine => "vector_cosine_ops",
+            VectorDistanceMetric::InnerProduct => "vector_ip_ops",
+        }
+    }
+
+    /// Short human-readable name (`l2`, `cosine`, `inner_product`).
+    pub fn name(self) -> &'static str {
+        match self {
+            VectorDistanceMetric::L2 => "l2",
+            VectorDistanceMetric::Cosine => "cosine",
+            VectorDistanceMetric::InnerProduct => "inner_product",
+        }
+    }
+}
+
+impl IndexType {
+    /// MySQL-style `Index_type` label reported by `SHOW INDEX` (issue #6889).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            IndexType::BTree => "BTREE",
+            IndexType::Hash => "HASH",
+            IndexType::RTree => "SPATIAL",
+            IndexType::Fulltext => "FULLTEXT",
+            IndexType::IVFFlat { .. } => "IVFFLAT",
+            IndexType::Hnsw { .. } => "HNSW",
+        }
+    }
+
+    /// Build parameters of a vector index, e.g. `metric=cosine, lists=100`
+    /// (issue #6889). `None` for kinds without parameters.
+    pub fn parameters_summary(&self) -> Option<String> {
+        match self {
+            IndexType::IVFFlat { metric, lists } => {
+                Some(format!("metric={}, lists={}", metric.name(), lists))
+            }
+            IndexType::Hnsw { metric, m, ef_construction } => Some(format!(
+                "metric={}, m={}, ef_construction={}",
+                metric.name(),
+                m,
+                ef_construction
+            )),
+            _ => None,
+        }
+    }
+
+    /// The `CREATE ... INDEX` statement for kinds whose DDL is not the plain
+    /// B-tree shape: `CREATE SPATIAL INDEX` and `USING ivfflat|hnsw ... WITH
+    /// (...)`. Returns `None` for B-tree-shaped kinds.
+    ///
+    /// The identifiers are inserted verbatim, so callers quote them as they
+    /// need. The output parses back to the same kind and parameters, which
+    /// keeps `sqlite_master.sql` and SQL dumps from turning these indexes into
+    /// B-trees on reload (issue #6890).
+    pub fn special_create_sql(&self, index: &str, table: &str, column: &str) -> Option<String> {
+        match self {
+            IndexType::RTree => Some(format!("CREATE SPATIAL INDEX {index} ON {table}({column})")),
+            IndexType::IVFFlat { metric, lists } => Some(format!(
+                "CREATE INDEX {index} ON {table} USING ivfflat ({column} {}) WITH (lists = {lists})",
+                metric.opclass()
+            )),
+            IndexType::Hnsw { metric, m, ef_construction } => Some(format!(
+                "CREATE INDEX {index} ON {table} USING hnsw ({column} {}) \
+                 WITH (m = {m}, ef_construction = {ef_construction})",
+                metric.opclass()
+            )),
+            IndexType::BTree | IndexType::Hash | IndexType::Fulltext => None,
+        }
+    }
+}
+
 /// Column specification within an index - can be either a simple column or an expression
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexedColumn {
