@@ -1325,7 +1325,9 @@ impl Operations {
             Some(total_rows),
         );
         for (row_idx, row) in rows.iter().enumerate() {
-            if col_idx < row.values.len() {
+            // Bitmap-deleted (uncompacted) rows get no index entry; WAL
+            // recovery leaves replayed DELETEs as tombstones (#6787).
+            if col_idx < row.values.len() && !table.is_row_deleted(row_idx) {
                 if let vibesql_types::SqlValue::Vector(vec_data) = &row.values[col_idx] {
                     // Convert f32 vector to f64 for IVFFlat processing
                     let vec_f64: Vec<f64> = vec_data.iter().map(|&v| v as f64).collect();
@@ -1466,7 +1468,9 @@ impl Operations {
         let mut progress =
             ProgressTracker::new(format!("Creating HNSW index '{}'", index_name), Some(total_rows));
         for (row_idx, row) in rows.iter().enumerate() {
-            if col_idx < row.values.len() {
+            // Bitmap-deleted (uncompacted) rows get no index entry; WAL
+            // recovery leaves replayed DELETEs as tombstones (#6787).
+            if col_idx < row.values.len() && !table.is_row_deleted(row_idx) {
                 if let vibesql_types::SqlValue::Vector(vec_data) = &row.values[col_idx] {
                     // Convert f32 vector to f64 for HNSW processing
                     let vec_f64: Vec<f64> = vec_data.iter().map(|&v| v as f64).collect();

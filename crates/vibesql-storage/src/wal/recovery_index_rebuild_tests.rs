@@ -260,3 +260,112 @@ fn test_mark_expression_and_partial_indexes_pending() {
     assert!(index_rows(&db, "people_lower", "ann").is_empty(), "stale body must be cleared");
     assert!(!db.is_index_pending_rebuild("people_id"), "plain index is rebuilt by storage");
 }
+
+/// Spatial / vector bodies on a table touched by replayed DML (follow-up to
+/// #6786, which persists these indexes in checkpoints and builds their bodies
+/// after replay): the index is in the checkpoint, and an INSERT plus a DELETE
+/// land only in the WAL tail. Every body must reflect the final live rows.
+#[test]
+fn test_replayed_dml_spatial_and_vector_bodies_match_final_rows() {
+    use vibesql_ast::VectorDistanceMetric as M;
+
+    let temp_dir = TempDir::new().unwrap();
+    let checkpoint_dir = temp_dir.path().join("checkpoints");
+    let wal_path = temp_dir.path().join("test.wal");
+
+    let schema = TableSchema::new(
+        "docs".to_string(),
+        vec![
+            ColumnSchema::new("id".to_string(), DataType::Integer, false),
+            ColumnSchema::new("emb".to_string(), DataType::Vector { dimensions: 2 }, true),
+            ColumnSchema::new(
+                "geom".to_string(),
+                DataType::Varchar { max_length: Some(100) },
+                true,
+            ),
+        ],
+    );
+    let insert = |i: u64| WalOp::Insert {
+        table_id: 0,
+        table_name: "main.docs".into(),
+        row_id: i,
+        values: vec![
+            SqlValue::Integer(i as i64),
+            SqlValue::Vector(vec![i as f32, 1.0]),
+            text(&format!("POINT({i} {i})")),
+        ],
+        rowid: Some(i + 1),
+    };
+    let index = |name: &str, col: &str, kind: crate::wal::WalIndexKind| WalOp::CreateIndex {
+        index_id: 0,
+        index_name: name.to_string(),
+        table_id: 0,
+        column_indices: vec![],
+        is_unique: false,
+        definition: Some(WalIndexDefinition {
+            table_name: "docs".to_string(),
+            qualified_table_name: "main.docs".to_string(),
+            schema: "main".to_string(),
+            columns: vec![vibesql_ast::IndexColumn::new_column(
+                col.to_string(),
+                vibesql_ast::OrderDirection::Asc,
+            )],
+            where_clause: None,
+            sql_source: None,
+            kind,
+        }),
+    };
+
+    let mut ops = vec![
+        WalOp::CreateTable {
+            table_id: 0,
+            table_name: "main.docs".into(),
+            schema_data: crate::database::serialize_table_schema(&schema),
+        },
+        insert(0),
+        insert(1),
+        insert(2),
+        index("docs_geo", "geom", crate::wal::WalIndexKind::Spatial),
+        index("docs_ivf", "emb", crate::wal::WalIndexKind::IVFFlat { metric: M::Cosine, lists: 2 }),
+        index(
+            "docs_hnsw",
+            "emb",
+            crate::wal::WalIndexKind::Hnsw { metric: M::L2, m: 8, ef_construction: 40 },
+        ),
+    ];
+    write_wal(&wal_path, &ops);
+    let db = recover(&checkpoint_dir, &wal_path);
+    assert_eq!(db.get_spatial_index("docs_geo").expect("precondition").len(), 3);
+    write_checkpoint(&db, &checkpoint_dir, ops.len() as Lsn);
+
+    // WAL tail: one INSERT, one DELETE -> 3 live rows.
+    ops.push(insert(3));
+    ops.push(WalOp::Delete {
+        table_id: 0,
+        table_name: "main.docs".into(),
+        row_id: 1,
+        old_values: vec![
+            SqlValue::Integer(1),
+            SqlValue::Vector(vec![1.0, 1.0]),
+            text("POINT(1 1)"),
+        ],
+    });
+    write_wal(&wal_path, &ops);
+
+    let assert_bodies = |db: &Database, when: &str| {
+        let spatial = db.get_spatial_index("docs_geo").unwrap_or_else(|| panic!("{when}: spatial"));
+        assert_eq!(spatial.len(), 3, "{when}: spatial body must match the 3 live rows");
+        let ivf = db.get_ivfflat_indexes_for_table("docs");
+        assert_eq!(ivf.len(), 1, "{when}: IVFFlat index");
+        assert_eq!(ivf[0].1.len(), 3, "{when}: IVFFlat body must match the 3 live rows");
+        let hnsw = db.get_hnsw_indexes_for_table("docs");
+        assert_eq!(hnsw.len(), 1, "{when}: HNSW index");
+        assert_eq!(hnsw[0].1.len(), 3, "{when}: HNSW body must match the 3 live rows");
+    };
+    let db = recover(&checkpoint_dir, &wal_path);
+    assert_bodies(&db, "after replay");
+
+    write_checkpoint(&db, &checkpoint_dir, ops.len() as Lsn);
+    let db = recover(&checkpoint_dir, &wal_path);
+    assert_bodies(&db, "after post-recovery checkpoint");
+}
