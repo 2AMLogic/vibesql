@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "squad": {
+      "type": "local",
+      "command": [
+        "node",
+        "-e",
+        "const shellQuote = (value) =>\n  \"'\" + String(value).replaceAll(\"'\", \"'\\\"'\\\"'\") + \"'\";\nfunction hostRecoveryCommand(linkRoot, channel) {\n  return \"install.sh --host --root \" + shellQuote(linkRoot) + \" --channel \" + channel;\n}\nfunction compareSemver(a, b) {\n  const parse = (value) => {\n    const match = /^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$/.exec(\n      String(value).trim(),\n    );\n    if (!match) return null;\n    return {\n      major: Number(match[1]),\n      minor: Number(match[2]),\n      patch: Number(match[3]),\n      pre: match[4] ? match[4].split(\".\") : [],\n    };\n  };\n  const pa = parse(a);\n  const pb = parse(b);\n  if (!pa || !pb) return null;\n  for (const key of [\"major\", \"minor\", \"patch\"]) {\n    if (pa[key] !== pb[key]) return pa[key] - pb[key];\n  }\n  if (!pa.pre.length && !pb.pre.length) return 0;\n  if (!pa.pre.length) return 1;\n  if (!pb.pre.length) return -1;\n  const len = Math.max(pa.pre.length, pb.pre.length);\n  for (let i = 0; i < len; i++) {\n    const ai = pa.pre[i];\n    const bi = pb.pre[i];\n    if (ai === undefined) return -1;\n    if (bi === undefined) return 1;\n    const an = /^\\d+$/.test(ai);\n    const bn = /^\\d+$/.test(bi);\n    if (an && bn) {\n      const diff = Number(ai) - Number(bi);\n      if (diff !== 0) return diff;\n    } else if (an !== bn) {\n      return an ? -1 : 1;\n    } else if (ai !== bi) {\n      return ai < bi ? -1 : 1;\n    }\n  }\n  return 0;\n}\nasync function startLinkedMcp(channelRoot, linkRoot, channel) {\n  const fs = require(\"node:fs\");\n  const { dirname, join, resolve } = require(\"node:path\");\n  const { pathToFileURL } = require(\"node:url\");\n  const recovery = hostRecoveryCommand(linkRoot, channel);\n  let launcher;\n  let version;\n  try {\n    const tree = fs.realpathSync(channelRoot);\n    launcher = join(tree, \"hooks/squad-mcp.mjs\");\n    fs.accessSync(launcher, fs.constants.R_OK);\n    version = fs.readFileSync(join(tree, \"VERSION\"), \"utf8\").trim();\n  } catch {\n    throw new Error(\"linked channel missing at \" + channelRoot + \"; restore it with: \" + recovery);\n  }\n  let dir = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());\n  while (!fs.existsSync(join(dir, \".mcp.json\")) && !fs.existsSync(join(dir, \".git\"))) {\n    if (dirname(dir) === dir) throw new Error(\"cannot locate linked consumer metadata\");\n    dir = dirname(dir);\n  }\n  const meta = JSON.parse(fs.readFileSync(join(dir, \".claude/squad-install-metadata.json\"), \"utf8\"));\n  const cmp = compareSemver(version, meta.min_version);\n  if (meta.mode !== \"linked\" || meta.link_root !== linkRoot || meta.channel !== channel || cmp === null)\n    throw new Error(\"cannot verify linked channel \" + channelRoot + \" against consumer metadata in \" + dir);\n  if (cmp < 0)\n    throw new Error(\"channel version \" + version + \" at \" + channelRoot + \" is older than min_version \" + meta.min_version + \"; update it with: \" + recovery);\n  process.argv = [process.execPath, launcher];\n  await import(pathToFileURL(launcher).href);\n}\nstartLinkedMcp(...process.argv.slice(2)).catch(error => { console.error(\"squad:\", error.message); process.exitCode = 1; });",
+        "squad-mcp",
+        "/opt/2amlogic/squad/stable",
+        "/opt/2amlogic",
+        "stable"
+      ],
+      "environment": {
+        "SQUAD_DIR": ".squad"
+      }
+    }
+  }
+}

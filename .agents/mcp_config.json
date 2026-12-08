@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "squad": {
+      "command": "node",
+      "args": [
+        ".claude/hooks/squad/squad-mcp.mjs"
+      ],
+      "env": {
+        "SQUAD_DIR": ".squad"
+      },
+      "timeoutSeconds": 300,
+      "tools": {
+        "squad_join": {
+          "eager": true
+        },
+        "squad_send": {
+          "eager": true
+        },
+        "squad_check": {
+          "eager": true
+        },
+        "squad_leave": {
+          "eager": true
+        },
+        "squad_claim": {
+          "eager": true
+        },
+        "squad_release": {
+          "eager": true
+        },
+        "squad_claims": {
+          "eager": true
+        },
+        "squad_goals": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
