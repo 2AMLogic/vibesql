@@ -731,6 +731,21 @@ fn generate_create_index_sql(index: &vibesql_catalog::IndexMetadata) -> String {
         return src.clone();
     }
 
+    // Spatial and vector indexes have their own DDL shape (`CREATE SPATIAL
+    // INDEX`, `USING ivfflat|hnsw (col opclass) WITH (...)`). Rebuild it from
+    // the catalog kind and parameters, which survive binary persistence (format
+    // v20) and WAL replay, so a dump/reload does not recreate them as B-trees
+    // (issue #6890).
+    if let [col] = index.columns.as_slice() {
+        if let Some(column) = col.column_name() {
+            if let Some(sql) =
+                index.index_type.special_create_sql(&index.name, &index.table_name, column)
+            {
+                return sql;
+            }
+        }
+    }
+
     let unique_str = if index.is_unique { "UNIQUE " } else { "" };
 
     let columns: Vec<String> = index

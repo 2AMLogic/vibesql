@@ -361,6 +361,47 @@ fn test_show_index() {
     assert!(result.row_count >= 1);
 }
 
+/// Issue #6889: SHOW INDEX reports the catalog's index kind (and vector build
+/// parameters in Comment) instead of BTREE for everything, and lists spatial
+/// indexes, which live outside the B-tree index manager.
+#[test]
+fn test_show_index_reports_spatial_and_vector_kinds() {
+    let mut executor = SqlExecutor::new(None).unwrap();
+    executor.execute("CREATE TABLE t (id INTEGER, g TEXT, v VECTOR(3), name TEXT)").unwrap();
+    executor.execute("CREATE INDEX bt ON t(name)").unwrap();
+    executor.execute("CREATE SPATIAL INDEX sp ON t(g)").unwrap();
+    executor
+        .execute("CREATE INDEX iv ON t USING ivfflat (v vector_cosine_ops) WITH (lists = 7)")
+        .unwrap();
+    executor
+        .execute(
+            "CREATE INDEX hn ON t USING hnsw (v vector_ip_ops) WITH (m = 8, ef_construction = 32)",
+        )
+        .unwrap();
+
+    let result = executor.execute("SHOW INDEX FROM t").unwrap();
+    let type_col = result.columns.iter().position(|c| c == "Index_type").unwrap();
+    let comment_col = result.columns.iter().position(|c| c == "Comment").unwrap();
+    let mut kinds: Vec<(String, String, String)> = result
+        .rows
+        .iter()
+        .map(|r| {
+            (r[2].clone().unwrap(), r[type_col].clone().unwrap(), r[comment_col].clone().unwrap())
+        })
+        .collect();
+    kinds.sort();
+    let s = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        kinds,
+        vec![
+            s("bt", "BTREE", ""),
+            s("hn", "HNSW", "metric=inner_product, m=8, ef_construction=32"),
+            s("iv", "IVFFLAT", "metric=cosine, lists=7"),
+            s("sp", "SPATIAL", ""),
+        ]
+    );
+}
+
 #[test]
 fn test_show_index_nonexistent_table() {
     let mut executor = SqlExecutor::new(None).unwrap();

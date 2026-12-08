@@ -80,6 +80,9 @@ pub struct DatabaseConfig {
     /// more than 1 lets `--recover-fallback` fall back to an older checkpoint
     /// when the newest is unreadable. A configured value of `0` is clamped to
     /// `1` so the newest checkpoint always survives.
+    ///
+    /// The same count caps the torn-WAL-tail forensic files
+    /// (`<wal>.torn-<lsn>[.N]`, issue #6901) pruned at each checkpoint.
     #[serde(default = "default_keep_checkpoints")]
     pub keep_checkpoints: usize,
 

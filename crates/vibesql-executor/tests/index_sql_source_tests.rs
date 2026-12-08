@@ -164,3 +164,104 @@ fn index_without_source_still_reconstructs_after_rename() {
     let reloaded = roundtrip_binary(&db, "nosource");
     assert_eq!(index_sql(&reloaded, "i0"), "CREATE INDEX i0 ON t1(c1)");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #6890: spatial and vector indexes keep their DDL shape (kind and
+// parameters) in `sqlite_master.sql`, so a dump/reload does not turn them
+// into B-tree indexes.
+// ---------------------------------------------------------------------------
+
+const SPATIAL_VECTOR_DDL: [(&str, &str); 3] = [
+    ("sp", "CREATE SPATIAL INDEX sp ON t(g)"),
+    ("iv", "CREATE INDEX iv ON t USING ivfflat (v vector_cosine_ops) WITH (lists = 7)"),
+    ("hn", "CREATE INDEX hn ON t USING hnsw (v vector_ip_ops) WITH (m = 8, ef_construction = 32)"),
+];
+
+fn spatial_vector_db() -> Database {
+    let mut db = Database::new();
+    exec(&mut db, "CREATE TABLE t(id INTEGER, g TEXT, v VECTOR(3))");
+    for (_, ddl) in SPATIAL_VECTOR_DDL {
+        exec(&mut db, ddl);
+    }
+    db
+}
+
+fn assert_spatial_vector_kinds(db: &Database, ctx: &str) {
+    use vibesql_catalog::{IndexType, VectorDistanceMetric as M};
+    let kind = |name: &str| {
+        db.catalog
+            .find_index_by_name(name)
+            .unwrap_or_else(|| panic!("{ctx}: index {name} missing"))
+            .index_type
+            .clone()
+    };
+    assert_eq!(kind("sp"), IndexType::RTree, "{ctx}");
+    assert_eq!(kind("iv"), IndexType::IVFFlat { metric: M::Cosine, lists: 7 }, "{ctx}");
+    assert_eq!(
+        kind("hn"),
+        IndexType::Hnsw { metric: M::InnerProduct, m: 8, ef_construction: 32 },
+        "{ctx}"
+    );
+    for (name, ddl) in SPATIAL_VECTOR_DDL {
+        assert_eq!(index_sql(db, name), ddl, "{ctx}: sqlite_master.sql for {name}");
+    }
+}
+
+#[test]
+fn spatial_and_vector_index_sql_keeps_kind_and_parameters() {
+    let db = spatial_vector_db();
+    assert_spatial_vector_kinds(&db, "fresh");
+
+    // Parameters left out of the DDL come back as the parser defaults.
+    let mut db = Database::new();
+    exec(&mut db, "CREATE TABLE t(id INTEGER, v VECTOR(3))");
+    exec(&mut db, "CREATE INDEX a ON t USING ivfflat (v)");
+    exec(&mut db, "CREATE INDEX b ON t USING hnsw (v)");
+    assert_eq!(
+        index_sql(&db, "a"),
+        "CREATE INDEX a ON t USING ivfflat (v vector_l2_ops) WITH (lists = 100)"
+    );
+    assert_eq!(
+        index_sql(&db, "b"),
+        "CREATE INDEX b ON t USING hnsw (v vector_cosine_ops) WITH (m = 16, ef_construction = 64)"
+    );
+}
+
+#[test]
+fn spatial_and_vector_index_sql_reexecutes_to_same_index() {
+    // parse -> execute -> sqlite_master.sql -> parse -> execute is a fixed
+    // point: replaying the emitted text rebuilds the same kind and parameters.
+    let db = spatial_vector_db();
+    let mut replayed = Database::new();
+    exec(&mut replayed, "CREATE TABLE t(id INTEGER, g TEXT, v VECTOR(3))");
+    for (name, _) in SPATIAL_VECTOR_DDL {
+        exec(&mut replayed, &index_sql(&db, name));
+    }
+    assert_spatial_vector_kinds(&replayed, "replayed");
+}
+
+#[test]
+fn spatial_and_vector_indexes_survive_sql_dump_reload() {
+    let db = spatial_vector_db();
+    let reloaded = roundtrip_sql_dump(&db, "spatial_vector_dump");
+    assert_spatial_vector_kinds(&reloaded, "sql dump reload");
+    assert_eq!(reloaded.list_spatial_indexes().len(), 1, "spatial body rebuilt on reload");
+}
+
+#[test]
+fn spatial_and_vector_index_sql_survives_binary_reload() {
+    let db = spatial_vector_db();
+    let reloaded = roundtrip_binary(&db, "spatial_vector_binary");
+    assert_spatial_vector_kinds(&reloaded, "binary reload");
+}
+
+#[test]
+fn spatial_and_vector_index_sql_follows_table_rename() {
+    let mut db = spatial_vector_db();
+    exec(&mut db, "ALTER TABLE t RENAME TO t2");
+    assert_eq!(index_sql(&db, "sp"), "CREATE SPATIAL INDEX sp ON t2(g)");
+    assert_eq!(
+        index_sql(&db, "iv"),
+        "CREATE INDEX iv ON t2 USING ivfflat (v vector_cosine_ops) WITH (lists = 7)"
+    );
+}

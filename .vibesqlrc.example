@@ -49,7 +49,9 @@ auto_save = true
 # Each \save / clean exit writes a new checkpoint; the oldest are pruned so the
 # archive does not grow unboundedly. Keeping more than 1 lets --recover-fallback
 # fall back to an older checkpoint. A value of 0 is clamped to 1 so the newest
-# checkpoint always survives.
+# checkpoint always survives. The same count caps the torn-WAL-tail forensic
+# files (<stem>.wal.torn-<lsn>[.N]) kept next to the WAL; the CLI reports any
+# that exist when it opens the database.
 # Default: 2
 # keep_checkpoints = 2
 

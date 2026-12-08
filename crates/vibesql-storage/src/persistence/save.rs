@@ -255,6 +255,23 @@ impl Database {
                     continue;
                 }
             }
+            // IVFFlat / HNSW indexes share the B-tree index manager but need
+            // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
+            // recreates them as B-trees (issue #6890).
+            if let ([vibesql_ast::IndexColumn::Column { column_name, .. }], Some(catalog_meta)) = (
+                metadata.columns.as_slice(),
+                self.catalog.get_index(&metadata.table_name, &metadata.index_name),
+            ) {
+                if let Some(sql) = catalog_meta.index_type.special_create_sql(
+                    &quote_identifier(&metadata.index_name),
+                    &quote_identifier(&metadata.table_name),
+                    &quote_identifier(column_name),
+                ) {
+                    writeln!(writer, "{};", sql)
+                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    continue;
+                }
+            }
             write!(writer, "CREATE")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             if metadata.unique {
@@ -328,6 +345,24 @@ impl Database {
             }
 
             writeln!(writer, ";")
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+        // Spatial indexes live outside the B-tree index manager, so the loop
+        // above never saw them and the dump silently dropped them (issue
+        // #6890). Same attached-schema filter as above.
+        for index_key in self.list_spatial_indexes() {
+            let Some(meta) = self.get_spatial_index_metadata(&index_key) else { continue };
+            if self.catalog.is_attached_schema(&meta.schema) {
+                continue;
+            }
+            let sql = vibesql_catalog::IndexType::RTree
+                .special_create_sql(
+                    &quote_identifier(&meta.index_name),
+                    &quote_identifier(&meta.table_name),
+                    &quote_identifier(&meta.column_name),
+                )
+                .expect("RTree has spatial DDL");
+            writeln!(writer, "{};", sql)
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
         writeln!(writer)

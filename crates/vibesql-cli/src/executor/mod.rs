@@ -1539,28 +1539,59 @@ impl SqlExecutor {
         let index_names = self.db.list_indexes();
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
 
+        // The storage index metadata carries no kind, so take Index_type (and
+        // the vector build parameters, reported in Comment) from the catalog
+        // entry. Issue #6889: every index used to be reported as BTREE.
+        let kind_of = |index_name: &str| -> (String, String) {
+            self.db.catalog.get_index(&normalized_name, index_name).map_or_else(
+                || ("BTREE".to_string(), String::new()),
+                |meta| {
+                    (
+                        meta.index_type.kind_name().to_string(),
+                        meta.index_type.parameters_summary().unwrap_or_default(),
+                    )
+                },
+            )
+        };
+        let mut push_row = |key_name: &str, unique: bool, seq: usize, column: &str| {
+            let (index_type, comment) = kind_of(key_name);
+            rows.push(vec![
+                Some(normalized_name.clone()),                    // Table
+                Some(if unique { "0" } else { "1" }.to_string()), // Non_unique
+                Some(key_name.to_string()),                       // Key_name
+                Some((seq + 1).to_string()),                      // Seq_in_index
+                Some(column.to_string()),                         // Column_name
+                Some("A".to_string()),                            /* Collation (always Ascending
+                                                                   * for now) */
+                Some(String::new()), // Cardinality
+                Some(String::new()), // Sub_part
+                Some(String::new()), // Packed
+                Some(String::new()), // Null
+                Some(index_type),    // Index_type
+                Some(comment),       // Comment
+            ]);
+        };
+
         for index_name in index_names {
             if let Some(index_meta) = self.db.get_index(&index_name) {
                 if index_meta.table_name == normalized_name {
                     // Add one row per column in the index
                     for (seq, col) in index_meta.columns.iter().enumerate() {
-                        rows.push(vec![
-                            Some(normalized_name.clone()),                               // Table
-                            Some(if index_meta.unique { "0" } else { "1" }.to_string()), // Non_unique
-                            Some(index_meta.index_name.clone()),                         // Key_name
-                            Some((seq + 1).to_string()), // Seq_in_index
-                            Some(col.expect_column_name().to_string()), // Column_name
-                            Some("A".to_string()),       // Collation (always Ascending for now)
-                            Some(String::new()),         // Cardinality
-                            Some(String::new()),         // Sub_part
-                            Some(String::new()),         // Packed
-                            Some(String::new()),         // Null
-                            Some("BTREE".to_string()),   // Index_type
-                            Some(String::new()),         // Comment
-                        ]);
+                        push_row(
+                            &index_meta.index_name,
+                            index_meta.unique,
+                            seq,
+                            col.expect_column_name(),
+                        );
                     }
                 }
             }
+        }
+
+        // Spatial indexes live outside the B-tree index manager, so they were
+        // missing from this listing altogether.
+        for (meta, _) in self.db.get_spatial_indexes_for_table(&normalized_name) {
+            push_row(&meta.index_name, false, 0, &meta.column_name);
         }
 
         let row_count = rows.len();
