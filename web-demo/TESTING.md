@@ -35,6 +35,12 @@ pnpm test:coverage
 pnpm test:ui
 ```
 
+The `persistence` and `sqllogictest-database` suites need the WASM bindings in
+`public/pkg/` (build them with `./scripts/build-wasm.sh` from the repo root).
+No dev server is needed: `src/__tests__/setup/local-assets.ts` initialises the
+bindings from the `.wasm` bytes on disk and serves same-origin `public/` fetches
+from disk (see #6794). PR CI's `web-demo` job runs the full suite.
+
 ## Troubleshooting
 
 ### Port Already in Use

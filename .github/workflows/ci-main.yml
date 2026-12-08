@@ -50,6 +50,73 @@ jobs:
         continue-on-error: true
 
   # ============================================================================
+  # Keep the web-demo WASM bindings cache current on main (issue #6819).
+  #
+  # ci.yml's `web-demo` PR job restores web-demo/public/pkg/ from a cache keyed
+  # on the Rust inputs to the WASM build. PR-scoped cache entries are only
+  # visible to that PR, so this job saves the entry from main, where every PR
+  # can restore it. Web-demo-only PRs then skip wasm-pack entirely. The key
+  # expression must match ci.yml's "Restore WASM bindings cache" step exactly.
+  #
+  # Uses sccache + toolchain directly rather than ./.github/actions/setup-rust
+  # so main doesn't also save a large Swatinem target/ cache for wasm32: the
+  # repo's Actions cache sits near GitHub's 10 GB cap, and the pkg/ output
+  # (a few MB) is the only thing PRs need.
+  # ============================================================================
+  web-demo-wasm-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      WASM_PACK_VERSION: 0.13.1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check WASM bindings cache
+        id: wasm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: web-demo/public/pkg
+          key: web-demo-wasm-pkg-${{ env.WASM_PACK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'scripts/build-wasm.sh', 'crates/vibesql-ast/**', 'crates/vibesql-catalog/**', 'crates/vibesql-executor/**', 'crates/vibesql-l10n/**', 'crates/vibesql-parser/**', 'crates/vibesql-storage/**', 'crates/vibesql-types/**', 'crates/vibesql-wasm-bindings/**') }}
+          lookup-only: true
+
+      - name: Setup sccache
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Enable sccache GHA cache
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          if ! timeout 10 sccache --start-server 2>/dev/null; then
+            echo "::warning::sccache failed to start, falling back to normal compilation"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Rust toolchain
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@${{ env.WASM_PACK_VERSION }}
+
+      - name: Build WASM bindings
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-wasm.sh
+
+      - name: Save WASM bindings cache
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: web-demo/public/pkg
+          key: ${{ steps.wasm-cache.outputs.cache-primary-key }}
+
+  # ============================================================================
   # Web Demo is deployed manually via: cd web-demo && wrangler deploy
   # See CLAUDE.md for instructions.
   # ============================================================================
