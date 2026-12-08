@@ -153,6 +153,9 @@ pub enum WalMessage {
     /// Durability barrier: write and flush every queued entry, sync the WAL
     /// to stable storage, then report the result through the notifier.
     FlushAndNotify(FlushNotifier),
+    /// Write and flush every queued entry to the OS (no storage sync), then
+    /// report the result through the notifier.
+    WriteAndNotify(FlushNotifier),
     /// Truncate the live WAL after a checkpoint and redirect the writer to the
     /// replacement file (#6801).
     #[cfg(not(target_arch = "wasm32"))]
@@ -393,15 +396,16 @@ mod native {
         /// than writing a second header (which would corrupt the log and break
         /// post-restart WAL replay).
         ///
-        /// When the WAL file is newly created, its parent directory is fsynced
-        /// before this returns so the new directory entry is durable (#6774).
+        /// When the WAL file has no header yet (newly created, or a 0-byte file
+        /// left by an earlier open that crashed), its parent directory is
+        /// fsynced before this returns so the directory entry is durable
+        /// (#6774).
         pub fn open_with_start_lsn<P: AsRef<Path>>(
             path: P,
             config: PersistenceConfig,
             start_lsn: Lsn,
         ) -> Result<Self, StorageError> {
             let path = path.as_ref().to_path_buf();
-            let existed = path.exists();
 
             // Does a valid (header-bearing) WAL already exist? If so we must NOT
             // write a fresh header on top of it.
@@ -425,7 +429,12 @@ mod native {
                 .open(&path)
                 .map_err(|e| StorageError::IoError(e.to_string()))?;
 
-            if !existed {
+            // Make the directory entry durable whenever we are about to write
+            // a fresh header — not only when we created the file just now. A
+            // 0-byte (or header-less) WAL left behind by an earlier open that
+            // crashed before its first barrier may never have had its
+            // directory entry synced.
+            if !has_header {
                 durable_fs::sync_dir(&durable_fs::parent_dir(&path))?;
             }
 
@@ -625,6 +634,22 @@ mod native {
             waiter.wait()
         }
 
+        /// Write and flush every entry sent before this call to the OS and wait
+        /// for it, **without** a storage sync.
+        ///
+        /// After `Ok(())` the entries are readable from the WAL file (and survive
+        /// a process crash) but are not power-loss durable. Used by checkpoints,
+        /// whose own fsynced checkpoint file makes the WAL sync redundant
+        /// (see [`PersistenceEngine::truncate_wal`]). Errors are reported like
+        /// [`PersistenceEngine::sync`], including sticky earlier failures.
+        pub fn flush_wait(&self) -> Result<(), StorageError> {
+            let (notifier, waiter) = FlushNotifier::channel();
+            self.sender
+                .send(WalMessage::WriteAndNotify(notifier))
+                .map_err(|_| self.unavailable())?;
+            waiter.wait()
+        }
+
         /// [`PersistenceEngine::sync`] with a timeout.
         ///
         /// Returns `Ok(true)` if the barrier succeeded within the timeout,
@@ -642,8 +667,14 @@ mod native {
         /// Truncate this engine's WAL after a checkpoint and keep writing to
         /// the replacement file (#6801).
         ///
+        /// **Caller contract:** a checkpoint covering every entry
+        /// `<= checkpoint_lsn` must already be durably published. The WAL
+        /// itself is only flushed (not fsynced) before truncation; entries
+        /// at or below the checkpoint LSN rely on that checkpoint, and every
+        /// entry the truncation retains is fsynced before this returns `Ok`.
+        ///
         /// Runs on the writer thread, so it is ordered after every entry
-        /// already sent: those entries are written and synced first. Then:
+        /// already sent: those entries are written and flushed first. Then:
         ///
         /// * if entries newer than `checkpoint_lsn - safety_buffer` remain, the WAL is rewritten
         ///   without the covered entries and durably published (temp file fsync → rename →
@@ -833,6 +864,12 @@ mod native {
                         notifier.complete(result);
                         last_flush = Instant::now();
                     }
+                    Ok(WalMessage::WriteAndNotify(notifier)) => {
+                        let result = self.write_batch(FlushKind::Explicit);
+                        self.stats.lock().explicit_flushes += 1;
+                        notifier.complete(result);
+                        last_flush = Instant::now();
+                    }
                     Ok(WalMessage::TruncateWal(request)) => {
                         let result = self.truncate(request.checkpoint_lsn, request.safety_buffer);
                         let _ = request.reply.try_send(result);
@@ -964,14 +1001,28 @@ mod native {
                 }
             };
 
-            // Everything already sent must be on disk (and durable) before the
-            // file is read back and rewritten.
-            self.barrier()?;
+            // Everything already sent must reach the file before it is read
+            // back and rewritten. A flush is enough — no WAL fsync here: the
+            // caller's checkpoint (fsynced and published before this call)
+            // covers every entry `<= checkpoint_lsn`, and every entry this
+            // truncation *keeps* is made durable below before success is
+            // acknowledged:
+            //   * Renamed: retained entries are copied into a temp file that is fsynced before the
+            //     rename (plus a directory fsync).
+            //   * TruncatedInPlace: nothing is retained.
+            //   * Unchanged with retained entries: explicit barrier below.
+            // This removes one fsync from the CLI's per-statement checkpoint.
+            self.write_batch(FlushKind::Explicit)?;
+            if self.pending_dir_sync {
+                durable_fs::sync_dir(&durable_fs::parent_dir(&path))?;
+                self.pending_dir_sync = false;
+            }
 
             match truncate::truncate_wal_tracked(&path, checkpoint_lsn, safety_buffer, true) {
                 Ok((result, WalReplacement::Renamed)) => {
                     // `path` now names a new inode: stop writing to the old,
-                    // unlinked one (#6801).
+                    // unlinked one (#6801). The retained tail was fsynced in
+                    // the replacement before the rename.
                     self.reopen(&path)?;
                     Ok(result)
                 }
@@ -982,7 +1033,15 @@ mod native {
                     self.dirty = true;
                     Ok(result)
                 }
-                Ok((result, WalReplacement::Unchanged)) => Ok(result),
+                Ok((result, WalReplacement::Unchanged)) => {
+                    // Nothing removed, so entries above the cutoff remain in
+                    // the old file, possibly only flushed: sync them before
+                    // acknowledging.
+                    if result.entries_kept > 0 {
+                        self.barrier()?;
+                    }
+                    Ok(result)
+                }
                 Err(e) if e.replaced => {
                     // The rename happened but its directory fsync failed. The
                     // writer must still follow the new file; the directory
@@ -2093,7 +2152,7 @@ mod live_truncation_tests {
     use super::*;
     use crate::{
         wal::{
-            durable_fs::{arm_fail_point, FailPoint},
+            durable_fs::{arm_fail_point, syncs_under, FailPoint},
             entry::WalOp,
             reader::WalReader,
             CheckpointWriter, RecoveryManager,
@@ -2140,15 +2199,149 @@ mod live_truncation_tests {
         db.insert_row("t", crate::Row::new(vec![SqlValue::Integer(v)])).unwrap();
     }
 
-    /// Mirror of the CLI's `WalState::checkpoint`: sync, checkpoint at the
-    /// engine's current LSN, then truncate the live WAL through the engine.
+    /// Mirror of the CLI's `WalState::checkpoint`: flush (no WAL fsync),
+    /// publish a checkpoint at the engine's current LSN — fsyncing the WAL
+    /// only if that fails — then truncate the live WAL through the engine.
     fn checkpoint(f: &mut Fixture) -> Result<Lsn, StorageError> {
-        f.db.sync_persistence()?;
+        f.db.flush_persistence()?;
         let lsn = f.db.persistence_next_lsn().unwrap().saturating_sub(1);
-        let data = f.db.to_uncompressed_bytes()?;
-        f.checkpoints.create_checkpoint(lsn, &data, f.db.list_tables().len() as u32)?;
+        let published = f.db.to_uncompressed_bytes().and_then(|data| {
+            f.checkpoints.create_checkpoint(lsn, &data, f.db.list_tables().len() as u32)
+        });
+        if let Err(e) = published {
+            f.db.sync_persistence()?;
+            return Err(e);
+        }
         f.db.truncate_persistence_wal(lsn, Some(0))?;
         Ok(lsn)
+    }
+
+    /// The pre-change CLI sequence (WAL fsync before the checkpoint), kept
+    /// only to measure the fsync count it costs.
+    fn checkpoint_with_wal_sync(f: &mut Fixture) -> Lsn {
+        f.db.sync_persistence().unwrap();
+        let lsn = f.db.persistence_next_lsn().unwrap().saturating_sub(1);
+        let data = f.db.to_uncompressed_bytes().unwrap();
+        f.checkpoints.create_checkpoint(lsn, &data, 1).unwrap();
+        f.db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+        lsn
+    }
+
+    /// Total fsyncs so far: WAL-file syncs by the engine plus temp-file and
+    /// directory syncs issued under the fixture directory.
+    fn fsyncs(f: &Fixture) -> usize {
+        f.db.persistence_stats().unwrap().durable_syncs as usize + syncs_under(&f.dir)
+    }
+
+    /// Per-modifying-statement fsync budget of the CLI checkpoint path:
+    /// 3 with a WAL fsync before the checkpoint, 2 with the flush-only
+    /// pre-step (checkpoint temp file + checkpoint directory).
+    #[test]
+    fn test_checkpoint_fsync_count_per_statement() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 0);
+        checkpoint(&mut f).unwrap(); // warm-up: header, first checkpoint
+
+        insert(&mut f.db, 1);
+        let before = fsyncs(&f);
+        checkpoint_with_wal_sync(&mut f);
+        let old_cost = fsyncs(&f) - before;
+
+        insert(&mut f.db, 2);
+        let before = fsyncs(&f);
+        checkpoint(&mut f).unwrap();
+        let new_cost = fsyncs(&f) - before;
+
+        assert_eq!(old_cost, 3, "WAL sync + checkpoint temp file + checkpoint dir");
+        assert_eq!(new_cost, 2, "checkpoint temp file + checkpoint dir only");
+
+        // Repeated statements stay at 2 and everything remains recoverable.
+        for i in 3..=5 {
+            insert(&mut f.db, i);
+            let before = fsyncs(&f);
+            checkpoint(&mut f).unwrap();
+            assert_eq!(fsyncs(&f) - before, 2);
+        }
+        assert_eq!(recovered_ids(&f), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// When the checkpoint cannot be published, the flushed-but-unsynced WAL
+    /// is fsynced before the error is returned, so nothing that was only in
+    /// the WAL loses durability.
+    #[test]
+    fn test_failed_checkpoint_fsyncs_wal_before_returning() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        let wal_syncs = f.db.persistence_stats().unwrap().durable_syncs;
+        arm_fail_point(FailPoint::Rename, &f.checkpoint_dir.join("checkpoint_1.vchk"));
+        assert!(checkpoint(&mut f).is_err());
+        assert_eq!(
+            f.db.persistence_stats().unwrap().durable_syncs,
+            wal_syncs + 1,
+            "a failed checkpoint must fall back to fsyncing the WAL"
+        );
+        assert_eq!(recovered_ids(&f), vec![1]);
+    }
+
+    /// Rename path with a flush-only pre-step: the retained tail (entries
+    /// above the checkpoint LSN that were only flushed) is fsynced inside the
+    /// replacement file before truncation reports success.
+    #[test]
+    fn test_retained_tail_is_fsynced_before_truncation_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("tail.wal");
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.sync().unwrap();
+        for i in 1..=4 {
+            engine.send(insert_op(i)).unwrap();
+        }
+        engine.flush_wait().unwrap(); // in the file, not fsynced
+        let wal_syncs = engine.stats().durable_syncs;
+        let temp = wal_path.with_extension("wal.tmp");
+        let temp_syncs_before = syncs_under(dir.path());
+
+        let result = engine.truncate_wal(2, Some(0)).unwrap();
+        assert_eq!((result.entries_removed, result.entries_kept), (2, 2));
+        assert_eq!(engine.stats().durable_syncs, wal_syncs, "no WAL fsync on the rename path");
+        // Temp-file fsync + directory fsync covered the retained entries 3, 4.
+        assert_eq!(syncs_under(dir.path()) - temp_syncs_before, 2);
+        assert!(syncs_under(&temp) >= 1, "the replacement (temp) file was fsynced");
+        assert_eq!(wal_lsns(&wal_path), vec![3, 4]);
+    }
+
+    /// Unchanged path with retained, flushed-only entries: truncation syncs
+    /// them before acknowledging.
+    #[test]
+    fn test_unchanged_truncation_with_retained_entries_syncs_wal() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("unchanged.wal");
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        engine.flush_wait().unwrap();
+        let wal_syncs = engine.stats().durable_syncs;
+        let result = engine.truncate_wal(0, Some(0)).unwrap();
+        assert_eq!((result.entries_removed, result.entries_kept), (0, 1));
+        assert_eq!(engine.stats().durable_syncs, wal_syncs + 1);
+    }
+
+    /// A header-less WAL that already exists (0 bytes, left by an earlier open
+    /// that crashed before its first barrier) gets its directory entry fsynced
+    /// when the engine writes the fresh header.
+    #[test]
+    fn test_zero_byte_existing_wal_gets_directory_fsync() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("crashed.wal");
+        File::create(&wal_path).unwrap();
+        arm_fail_point(FailPoint::DirSync, dir.path());
+        assert!(
+            PersistenceEngine::new(&wal_path, PersistenceConfig::default()).is_err(),
+            "the parent directory must be fsynced for a header-less existing WAL"
+        );
+        // Without the injected failure it opens fine and is usable.
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        engine.sync().unwrap();
+        assert_eq!(wal_lsns(&wal_path), vec![1]);
     }
 
     fn wal_lsns(path: &Path) -> Vec<Lsn> {

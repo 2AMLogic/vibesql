@@ -40,6 +40,7 @@ pub(crate) fn parent_dir(path: &Path) -> PathBuf {
 
 /// fsync a directory so entries created/renamed inside it are durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+    record_sync(dir);
     fail_point(FailPoint::DirSync, dir).and_then(|()| sync_dir_impl(dir)).map_err(|e| {
         StorageError::IoError(format!("Failed to sync directory {}: {}", dir.display(), e))
     })
@@ -57,6 +58,7 @@ fn sync_dir_impl(_dir: &Path) -> io::Result<()> {
 
 /// fsync a fully written temp file before it is published.
 pub(crate) fn sync_temp_file(file: &File, path: &Path) -> Result<(), StorageError> {
+    record_sync(path);
     fail_point(FailPoint::TempSync, path).and_then(|()| file.sync_all()).map_err(|e| {
         StorageError::IoError(format!("Failed to sync temp file {}: {}", path.display(), e))
     })
@@ -103,16 +105,16 @@ pub(crate) fn publish_renamed(temp_path: &Path, final_path: &Path) -> Result<(),
     })
 }
 
-/// `create_dir_all`, then make the new directory entries durable.
+/// `create_dir_all`, then make the directory entries durable.
 ///
-/// When `dir` did not exist before, its parent is fsynced so the new
-/// directory entry survives a crash (each newly created ancestor's parent is
-/// synced as well).
+/// The parent of `dir` is always fsynced — not only when `dir` was created by
+/// this call — because a directory created by an earlier call that crashed
+/// before its parent fsync already "exists" but may not survive a power loss.
+/// The parent of every ancestor newly created by this call is fsynced too.
 pub(crate) fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
-    // Find the shallowest ancestor that is missing, so every newly created
-    // directory's parent gets synced.
+    // Ancestors (above `dir`) that are missing and will be created here.
     let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = Some(dir);
+    let mut cur = dir.parent();
     while let Some(p) = cur {
         if p.as_os_str().is_empty() || p.exists() {
             break;
@@ -124,11 +126,12 @@ pub(crate) fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     fs::create_dir_all(dir)
         .map_err(|e| StorageError::IoError(format!("Failed to create dir: {}", e)))?;
 
-    // Sync parents from the outermost newly-created directory inward.
+    // Sync parents from the outermost newly-created ancestor inward, then the
+    // leaf's own parent.
     for created in missing.iter().rev() {
         sync_dir(&parent_dir(created))?;
     }
-    Ok(())
+    sync_dir(&parent_dir(dir))
 }
 
 // ============================================================================
@@ -155,8 +158,12 @@ pub(crate) fn fail_point(_point: FailPoint, _path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+#[inline(always)]
+fn record_sync(_path: &Path) {}
+
 #[cfg(test)]
-pub(crate) use test_failpoints::{arm_fail_point, fail_point};
+pub(crate) use test_failpoints::{arm_fail_point, fail_point, record_sync, syncs_under};
 
 #[cfg(test)]
 mod test_failpoints {
@@ -167,6 +174,19 @@ mod test_failpoints {
     /// Armed failpoints, keyed by (point, path). Keyed by path so tests
     /// running in parallel (each in its own temp dir) never interfere.
     static ARMED: Mutex<Vec<(FailPoint, PathBuf)>> = Mutex::new(Vec::new());
+
+    /// Every fsync issued through this module (temp files and directories).
+    static SYNCS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record_sync(path: &Path) {
+        SYNCS.lock().unwrap().push(path.to_path_buf());
+    }
+
+    /// Number of fsyncs this module has issued on paths under `root`
+    /// (scoped by path so parallel tests in separate temp dirs don't mix).
+    pub(crate) fn syncs_under(root: &Path) -> usize {
+        SYNCS.lock().unwrap().iter().filter(|p| p.starts_with(root)).count()
+    }
 
     /// Arm a one-shot failure for `point` at `path`.
     pub(crate) fn arm_fail_point(point: FailPoint, path: &Path) {
@@ -249,6 +269,20 @@ mod tests {
         assert!(nested.is_dir());
         // Idempotent on an existing directory.
         create_dir_all_durable(&nested).unwrap();
+    }
+
+    /// A directory that already exists (e.g. created by an earlier call that
+    /// crashed before syncing its parent) still gets its parent fsynced.
+    #[test]
+    fn test_create_dir_all_durable_syncs_parent_of_existing_dir() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("pre-existing");
+        fs::create_dir(&existing).unwrap();
+        arm_fail_point(FailPoint::DirSync, dir.path());
+        assert!(
+            create_dir_all_durable(&existing).is_err(),
+            "the parent of an existing directory must still be fsynced"
+        );
     }
 
     #[test]

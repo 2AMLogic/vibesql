@@ -401,12 +401,22 @@ fn test_subprocess_ddl_survives_sigkill_with_wal() {
 #[cfg(unix)]
 #[test]
 fn test_subprocess_committed_rows_survive_sigkill() {
-    use std::{io::Write, thread, time::Duration};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    // Printed by a SELECT issued after the last INSERT. Script mode runs the
+    // statements in order and performs each modifying statement's WAL-active
+    // save before moving on, so seeing this marker on stdout means all three
+    // inserts have been executed AND checkpointed — a readiness signal instead
+    // of a fixed sleep that could be too short on a loaded machine.
+    const READY: &str = "rows_crash_ready_marker";
 
     let home = tempfile::tempdir().unwrap();
     let db_path = home.path().join("rows_crash.vbsql");
     let db_str = db_path.to_string_lossy().to_string();
-    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
 
     // --- Session 1: create a table and insert rows over stdin (each auto-commit
     // modification statement drives the WAL-active save path), then SIGKILL.
@@ -415,7 +425,7 @@ fn test_subprocess_committed_rows_survive_sigkill() {
         .arg(&db_str)
         .env("HOME", home.path())
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn vibesql");
@@ -426,23 +436,32 @@ fn test_subprocess_committed_rows_survive_sigkill() {
         writeln!(stdin, "INSERT INTO survivors VALUES (1, 'alpha');").unwrap();
         writeln!(stdin, "INSERT INTO survivors VALUES (2, 'beta');").unwrap();
         writeln!(stdin, "INSERT INTO survivors VALUES (3, 'gamma');").unwrap();
+        writeln!(stdin, "SELECT '{READY}' AS ready;").unwrap();
         stdin.flush().unwrap();
         // Drop stdin (EOF) so script mode processes the statements and runs the
         // per-statement WAL-active save for each.
     }
 
-    // Wait until the WAL-active save path has produced sibling files on disk.
-    let mut waited = Duration::ZERO;
-    let step = Duration::from_millis(50);
-    while !(wal_path.exists() || checkpoint_dir.exists()) && waited < Duration::from_secs(10) {
-        thread::sleep(step);
-        waited += step;
-    }
-    // Give the script a moment to finish applying all three inserts.
-    thread::sleep(Duration::from_millis(300));
+    // Wait (generously) for the readiness marker on the child's stdout.
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) if line.contains(READY) => {
+                    let _ = tx.send(());
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(60)).is_ok();
 
     let _ = child.kill();
     let _ = child.wait();
+    assert!(ready, "vibesql never reported that all inserts were executed and saved");
 
     // --- Session 2: reopen and confirm all three committed rows are present.
     let output = Command::new(vibesql_binary())

@@ -111,6 +111,22 @@ impl Database {
         }
     }
 
+    /// Write and flush all emitted WAL entries to the OS and wait, **without**
+    /// a storage sync (#6774).
+    ///
+    /// Afterwards the entries are in the WAL file (they survive a process
+    /// crash, not a power loss). Used before a checkpoint: the fsynced
+    /// checkpoint then covers them, so a WAL fsync would be redundant. Errors
+    /// (including sticky earlier writer failures) are returned. No-op without
+    /// persistence.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flush_persistence(&self) -> Result<(), StorageError> {
+        match &self.persistence_engine {
+            Some(engine) => engine.flush_wait(),
+            None => Ok(()),
+        }
+    }
+
     /// Whether [`Database::sync_persistence`] reaches stable storage: `true`
     /// only for an enabled, file-backed persistence engine.
     pub fn persistence_provides_durable_sync(&self) -> bool {

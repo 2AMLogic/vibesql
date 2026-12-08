@@ -252,7 +252,9 @@ impl WalState {
     /// up to the checkpoint LSN.
     ///
     /// This is the WAL-active replacement for the snapshot-on-save path. It:
-    ///   1. Writes, flushes, and fsyncs any pending WAL entries (`sync_persistence`).
+    ///   1. Writes and flushes any pending WAL entries to the OS (`flush_persistence`; no fsync —
+    ///      the fsynced checkpoint covers them, and the WAL is fsynced only if the checkpoint
+    ///      fails).
     ///   2. Serializes the in-memory database to uncompressed binary bytes.
     ///   3. Writes a checkpoint at the engine's current LSN.
     ///   4. Truncates the WAL up to that LSN through the live engine, which redirects its writer to
@@ -270,18 +272,32 @@ impl WalState {
     /// non-zero (see `crate::util::report_save_failure`); a checkpoint failure
     /// must never be silent (cross-link #5807 / PR #5850's fail-closed policy).
     pub fn checkpoint(&mut self, db: &Database) -> Result<(), StorageError> {
-        // 1. Make sure everything already emitted is on disk before we snapshot.
-        db.sync_persistence()?;
+        // 1. Push everything already emitted into the WAL file (flush, no fsync). The WAL is not
+        //    fsynced here: the checkpoint written in step 3 is itself fsynced and covers every
+        //    entry up to `checkpoint_lsn`, and those entries are then truncated. Skipping the WAL
+        //    fsync saves one fsync per modifying statement on the CLI path (#6774 review).
+        db.flush_persistence()?;
 
         // 2. Determine the LSN this checkpoint covers. `persistence_next_lsn` returns the next LSN
         //    the engine will assign, so every entry with LSN < that is captured by this checkpoint
         //    snapshot and safe to truncate.
         let checkpoint_lsn = db.persistence_next_lsn().unwrap_or(1).saturating_sub(1);
 
-        // 3. Serialize the database and write the checkpoint.
-        let data = db.to_uncompressed_bytes()?;
-        let num_tables = db.list_tables().len() as u32;
-        self.checkpoint_writer.create_checkpoint(checkpoint_lsn, &data, num_tables)?;
+        // 3. Serialize the database and write the checkpoint. If that fails, the WAL is the only
+        //    durable copy of those entries, so fsync it before reporting the error.
+        let published = db.to_uncompressed_bytes().and_then(|data| {
+            let num_tables = db.list_tables().len() as u32;
+            self.checkpoint_writer.create_checkpoint(checkpoint_lsn, &data, num_tables)
+        });
+        if let Err(e) = published {
+            if let Err(sync_err) = db.sync_persistence() {
+                return Err(StorageError::IoError(format!(
+                    "{e}; additionally, syncing the WAL after the failed checkpoint failed: \
+                     {sync_err}"
+                )));
+            }
+            return Err(e);
+        }
 
         // 4. Truncate the WAL up to (and including) the checkpoint LSN. Use a zero safety buffer:
         //    the checkpoint fully captures state at this LSN.
@@ -642,5 +658,40 @@ mod tests {
             "main's live WAL must not be truncated through the attachment path"
         );
         assert!(same_file(&wal_state.paths.wal_path, &WalPaths::derive(&db_path_str).wal_path));
+    }
+
+    /// The per-statement checkpoint must not fsync the WAL: the fsynced
+    /// checkpoint covers every flushed entry (#6774 review). Two fsyncs per
+    /// statement remain (checkpoint temp file + checkpoint directory); those
+    /// are counted by the storage crate's
+    /// `test_checkpoint_fsync_count_per_statement`.
+    #[test]
+    fn test_checkpoint_does_not_fsync_the_wal() {
+        use vibesql_catalog::{ColumnSchema, TableSchema};
+        use vibesql_storage::Row;
+        use vibesql_types::{DataType, SqlValue};
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("fsync_count.vbsql");
+        let db_path_str = db_path.to_string_lossy().to_string();
+        let (mut db, mut wal_state) = WalState::open(&db_path_str).unwrap();
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, true)],
+        ))
+        .unwrap();
+
+        let wal_syncs = db.persistence_stats().unwrap().durable_syncs;
+        for i in 1..=3 {
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(i)])).unwrap();
+            wal_state.checkpoint(&db).unwrap();
+        }
+        assert_eq!(db.persistence_stats().unwrap().durable_syncs, wal_syncs);
+
+        drop(db);
+        drop(wal_state);
+        let (db2, _) = WalState::open(&db_path_str).unwrap();
+        let name = db2.list_tables().into_iter().find(|t| t.ends_with('t')).unwrap();
+        assert_eq!(db2.get_table(&name).unwrap().scan_live().count(), 3);
     }
 }
