@@ -150,6 +150,8 @@ pub(crate) enum FailPoint {
     DirSync,
     /// Reopening the live WAL writer after replacement (keyed by WAL path).
     Reopen,
+    /// Cutting a torn WAL tail and fsyncing the WAL (keyed by WAL path).
+    TailTruncate,
 }
 
 #[cfg(not(test))]

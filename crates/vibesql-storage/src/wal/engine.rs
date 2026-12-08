@@ -352,6 +352,8 @@ mod native {
         durable_sync: bool,
         /// WAL pathname for file-backed engines
         wal_path: Option<PathBuf>,
+        /// Torn tail cut off the existing WAL when this engine opened it
+        tail_repair: Option<truncate::WalTailRepair>,
         /// Configuration (stored for durability mode checks)
         config: PersistenceConfig,
     }
@@ -400,12 +402,37 @@ mod native {
         /// left by an earlier open that crashed), its parent directory is
         /// fsynced before this returns so the directory entry is durable
         /// (#6774).
+        ///
+        /// ## Torn tails (#6896)
+        ///
+        /// Before appending, an existing WAL is cut back to the end of its last
+        /// valid entry with [`truncate::repair_wal_tail`] (same framing and
+        /// checksum rules as recovery), and the cut is fsynced. Otherwise a WAL
+        /// ending in a partial / checksum-corrupt entry from a crash mid-write
+        /// would have every new entry appended *behind* the garbage, where
+        /// recovery — which stops at the first invalid entry — can never reach
+        /// it, silently losing commits acknowledged after the reopen. Only
+        /// bytes recovery already ignores are removed, and they are preserved
+        /// in a `<wal>.torn-<lsn>` file first; see
+        /// [`PersistenceEngine::tail_repair`]. Any failure is returned and the
+        /// engine is not opened.
+        ///
+        /// The first LSN assigned is `max(start_lsn, last valid LSN + 1)`, so
+        /// new entries never reuse an LSN already in the log even if the
+        /// caller passes a stale `start_lsn`.
         pub fn open_with_start_lsn<P: AsRef<Path>>(
             path: P,
             config: PersistenceConfig,
             start_lsn: Lsn,
         ) -> Result<Self, StorageError> {
             let path = path.as_ref().to_path_buf();
+
+            // Cut any torn / corrupt tail before deciding how to open the
+            // file, so nothing is ever appended behind bytes recovery cannot
+            // get past (#6896). Durable (fsynced) before we go on.
+            let tail_repair = truncate::repair_wal_tail(&path)?;
+            let start_lsn =
+                start_lsn.max(tail_repair.last_lsn.map_or(1, |lsn| lsn.saturating_add(1)));
 
             // Does a valid (header-bearing) WAL already exist? If so we must NOT
             // write a fresh header on top of it.
@@ -444,13 +471,17 @@ mod native {
                 Ok(BufWriter::new(file))
             });
 
-            Self::spawn(
+            let mut engine = Self::spawn(
                 BufWriter::new(file),
                 config,
                 start_lsn,
                 !has_header,
                 Some(FileTarget { path, reopen }),
-            )
+            )?;
+            if tail_repair.repaired() {
+                engine.tail_repair = Some(tail_repair);
+            }
+            Ok(engine)
         }
 
         /// Create a new persistence engine with a custom writer.
@@ -530,6 +561,7 @@ mod native {
                 failure,
                 durable_sync,
                 wal_path,
+                tail_repair: None,
                 config,
             })
         }
@@ -718,6 +750,14 @@ mod native {
         /// file-backed engines, false for in-memory sinks).
         pub fn provides_durable_sync(&self) -> bool {
             self.durable_sync
+        }
+
+        /// The torn / corrupt tail that was cut off the existing WAL when this
+        /// engine opened it (#6896), or `None` if the WAL ended cleanly. The
+        /// discarded bytes were preserved at
+        /// [`WalTailRepair::forensic_path`](truncate::WalTailRepair::forensic_path).
+        pub fn tail_repair(&self) -> Option<&truncate::WalTailRepair> {
+            self.tail_repair.as_ref()
         }
 
         /// The WAL pathname for a file-backed engine.
@@ -2555,5 +2595,374 @@ mod live_truncation_tests {
         insert(&mut f.db, 2);
         f.db.sync_persistence().unwrap();
         assert!(recovered_ids(&f).contains(&2));
+    }
+}
+
+/// Reopening a WAL that ends in a torn / corrupt entry (#6896).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod torn_tail_tests {
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::BufReader,
+        path::{Path, PathBuf},
+    };
+
+    use tempfile::TempDir;
+    use vibesql_catalog::{ColumnSchema, TableSchema};
+    use vibesql_types::{DataType, SqlValue};
+
+    use super::*;
+    use crate::{
+        wal::{
+            durable_fs::{arm_fail_point, FailPoint},
+            entry::WalOp,
+            format::WAL_HEADER_SIZE,
+            reader::{ReadResult, WalReader},
+            RecoveryManager,
+        },
+        Database,
+    };
+
+    fn insert_op(i: i64) -> WalOp {
+        WalOp::Insert {
+            table_id: 1,
+            table_name: "main.t".to_string(),
+            row_id: i as u64,
+            values: vec![SqlValue::Integer(i)],
+            rowid: None,
+        }
+    }
+
+    /// LSNs recovery would see (the reader stops at the first invalid entry).
+    fn wal_lsns(path: &Path) -> Vec<Lsn> {
+        let mut reader = WalReader::open(BufReader::new(File::open(path).unwrap())).unwrap();
+        reader.read_all().unwrap().into_iter().map(|e| e.lsn).collect()
+    }
+
+    /// Byte offset where each valid entry starts, plus the end of the last.
+    fn entry_bounds(path: &Path) -> Vec<u64> {
+        let mut reader = WalReader::open(BufReader::new(File::open(path).unwrap())).unwrap();
+        let mut bounds = vec![reader.position()];
+        while let ReadResult::Entry(_) = reader.read_entry().unwrap() {
+            bounds.push(reader.position());
+        }
+        bounds
+    }
+
+    fn set_len(path: &Path, len: u64) {
+        OpenOptions::new().write(true).open(path).unwrap().set_len(len).unwrap();
+    }
+
+    fn flip_byte(path: &Path, at: u64) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[at as usize] ^= 0xFF;
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Engine-level WAL with entries LSN 1..=n, synced and shut down.
+    fn wal_with_entries(dir: &Path, n: i64) -> PathBuf {
+        let wal_path = dir.join("db.wal");
+        let mut engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        for i in 1..=n {
+            engine.send(insert_op(i)).unwrap();
+        }
+        engine.sync().unwrap();
+        engine.shutdown().unwrap();
+        wal_path
+    }
+
+    fn torn_files(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(".torn-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Reopen `wal_path` (as the CLI does: resume past what the reader sees),
+    /// append one entry with a durability barrier, and return the engine.
+    fn reopen_and_append(wal_path: &Path, v: i64) -> (PersistenceEngine, Lsn) {
+        let resume = wal_lsns(wal_path).last().map_or(1, |l| l + 1);
+        let engine =
+            PersistenceEngine::open_with_start_lsn(wal_path, PersistenceConfig::default(), resume)
+                .unwrap();
+        let lsn = engine.send(insert_op(v)).unwrap();
+        engine.sync().unwrap();
+        (engine, lsn)
+    }
+
+    fn recovered_ids(checkpoint_dir: &Path, wal_path: &Path) -> Vec<i64> {
+        let (db, _) = RecoveryManager::new(checkpoint_dir).with_wal(wal_path).recover().unwrap();
+        let table = db.get_table("main.t").or_else(|| db.get_table("t")).expect("table t");
+        let mut ids: Vec<i64> = table
+            .scan_live()
+            .map(|(_, r)| match &r.values[0] {
+                SqlValue::Integer(i) => *i,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// #6896 repro: rows 1, 2, sync; chop one byte; reopen; insert row 3;
+    /// `sync_persistence` returns Ok — row 3 must be recoverable.
+    #[test]
+    fn test_append_after_torn_tail_is_recoverable() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = tmp.path().join("db.wal");
+        let checkpoint_dir = tmp.path().join("checkpoints");
+        let row = |v: i64| crate::Row::new(vec![SqlValue::Integer(v)]);
+
+        {
+            let mut db = Database::new();
+            db.enable_persistence(
+                PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap(),
+            );
+            db.create_table(TableSchema::new(
+                "t".to_string(),
+                vec![ColumnSchema::new("id".to_string(), DataType::Integer, false)],
+            ))
+            .unwrap();
+            db.insert_row("t", row(1)).unwrap();
+            db.insert_row("t", row(2)).unwrap();
+            db.sync_persistence().unwrap();
+        }
+
+        let len = fs::metadata(&wal_path).unwrap().len();
+        set_len(&wal_path, len - 1);
+
+        // Reopen exactly like the CLI: recover, then resume past last_lsn.
+        let (mut db, stats) =
+            RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+        assert!(stats.corruption_detected);
+        let engine = PersistenceEngine::open_with_start_lsn(
+            &wal_path,
+            PersistenceConfig::default(),
+            stats.last_lsn + 1,
+        )
+        .unwrap();
+        let repair = engine.tail_repair().cloned();
+        db.enable_persistence(engine);
+        db.insert_row("t", row(3)).unwrap();
+        db.sync_persistence().unwrap();
+
+        // Recover while the engine is still live (no shutdown/checkpoint can
+        // mask a lost entry).
+        assert_eq!(recovered_ids(&checkpoint_dir, &wal_path), vec![1, 3]);
+
+        // The discarded bytes are preserved, named after the last valid LSN.
+        let repair = repair.expect("torn tail must be reported");
+        assert!(repair.discarded_bytes > 0);
+        let forensic = repair.forensic_path.unwrap();
+        assert_eq!(forensic, PathBuf::from(format!("{}.torn-2", wal_path.display())));
+        assert_eq!(fs::metadata(&forensic).unwrap().len(), repair.discarded_bytes);
+    }
+
+    /// The last entry's 8-byte frame header (len + crc) is partially written.
+    #[test]
+    fn test_partial_entry_header_tail_is_truncated() {
+        for keep in [1u64, 2, 4, 6] {
+            let tmp = TempDir::new().unwrap();
+            let wal_path = wal_with_entries(tmp.path(), 3);
+            let bounds = entry_bounds(&wal_path);
+            let last_start = bounds[bounds.len() - 2];
+            set_len(&wal_path, last_start + keep);
+
+            let (_engine, lsn) = reopen_and_append(&wal_path, 99);
+            assert_eq!(lsn, 3, "next LSN follows the last valid one (keep={keep})");
+            assert_eq!(wal_lsns(&wal_path), vec![1, 2, 3], "keep={keep}");
+        }
+    }
+
+    /// The last entry is complete but fails its checksum.
+    #[test]
+    fn test_checksum_corrupt_last_entry_is_truncated() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 3);
+        let bounds = entry_bounds(&wal_path);
+        let original = fs::read(&wal_path).unwrap();
+        let last_start = bounds[2];
+        flip_byte(&wal_path, last_start + 8 + 2); // inside the payload
+
+        let (engine, lsn) = reopen_and_append(&wal_path, 99);
+        assert_eq!(lsn, 3);
+        assert_eq!(wal_lsns(&wal_path), vec![1, 2, 3]);
+        let repair = engine.tail_repair().unwrap();
+        assert_eq!(repair.valid_len, last_start);
+        assert_eq!(repair.last_lsn, Some(2));
+        let mut expected_tail = original[last_start as usize..].to_vec();
+        expected_tail[10] ^= 0xFF;
+        assert_eq!(fs::read(repair.forensic_path.as_ref().unwrap()).unwrap(), expected_tail);
+    }
+
+    /// Recovery stops at the first bad entry, so a corrupt entry in the middle
+    /// hides every entry after it. The open truncates at the same point (only
+    /// bytes recovery already ignores), preserves them, and new entries become
+    /// reachable.
+    #[test]
+    fn test_mid_file_corruption_truncates_at_first_bad_entry() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 4);
+        let bounds = entry_bounds(&wal_path);
+        let original = fs::read(&wal_path).unwrap();
+        flip_byte(&wal_path, bounds[1] + 8 + 2); // corrupt entry LSN 2's payload
+        assert_eq!(wal_lsns(&wal_path), vec![1], "recovery stops at the corrupt entry");
+
+        let (engine, lsn) = reopen_and_append(&wal_path, 99);
+        assert_eq!(lsn, 2);
+        assert_eq!(wal_lsns(&wal_path), vec![1, 2]);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), entry_bounds(&wal_path)[2]);
+
+        // Entries 2..=4 (with the corruption) are preserved byte-for-byte.
+        let repair = engine.tail_repair().unwrap();
+        let mut expected_tail = original[bounds[1] as usize..].to_vec();
+        expected_tail[10] ^= 0xFF;
+        assert_eq!(fs::read(repair.forensic_path.as_ref().unwrap()).unwrap(), expected_tail);
+    }
+
+    /// A clean header-only WAL is left alone; a header followed by garbage is
+    /// cut back to the header.
+    #[test]
+    fn test_header_only_wal() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 0);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), WAL_HEADER_SIZE as u64);
+        let (engine, lsn) = reopen_and_append(&wal_path, 1);
+        assert!(engine.tail_repair().is_none(), "a clean header-only WAL is not repaired");
+        assert_eq!(lsn, 1);
+        drop(engine);
+        assert_eq!(wal_lsns(&wal_path), vec![1]);
+        assert!(torn_files(tmp.path()).is_empty());
+
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 0);
+        let mut bytes = fs::read(&wal_path).unwrap();
+        bytes.extend_from_slice(&[7, 0, 0]);
+        fs::write(&wal_path, bytes).unwrap();
+        let (engine, lsn) = reopen_and_append(&wal_path, 1);
+        assert_eq!(engine.tail_repair().unwrap().discarded_bytes, 3);
+        assert_eq!(lsn, 1);
+        assert_eq!(wal_lsns(&wal_path), vec![1]);
+    }
+
+    /// A crash while writing the header leaves fewer bytes than a header; no
+    /// entry can exist, so the file is reset and gets a fresh header.
+    #[test]
+    fn test_torn_header_is_reset() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 0);
+        set_len(&wal_path, 10);
+        // The reader (and so recovery) rejects a torn header outright.
+        assert!(WalReader::open(BufReader::new(File::open(&wal_path).unwrap())).is_err());
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        assert_eq!(engine.tail_repair().unwrap().discarded_bytes, 10);
+        assert_eq!(engine.send(insert_op(1)).unwrap(), 1);
+        engine.sync().unwrap();
+        assert_eq!(wal_lsns(&wal_path), vec![1]);
+    }
+
+    /// A clean WAL is never rewritten and no forensic file appears.
+    #[test]
+    fn test_clean_wal_is_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 3);
+        let before = fs::read(&wal_path).unwrap();
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        assert!(engine.tail_repair().is_none());
+        drop(engine);
+        assert_eq!(fs::read(&wal_path).unwrap(), before);
+        assert!(torn_files(tmp.path()).is_empty());
+    }
+
+    /// LSN continuity: even if the caller passes a stale `start_lsn` (here
+    /// `new`, i.e. 1), new entries follow the last valid LSN in the log.
+    #[test]
+    fn test_stale_start_lsn_does_not_reuse_logged_lsns() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 3);
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        assert_eq!(engine.send(insert_op(4)).unwrap(), 4);
+        engine.sync().unwrap();
+        assert_eq!(wal_lsns(&wal_path), vec![1, 2, 3, 4]);
+
+        // A larger caller-provided start LSN (e.g. a checkpoint above the
+        // WAL) still wins.
+        drop(engine);
+        let engine =
+            PersistenceEngine::open_with_start_lsn(&wal_path, PersistenceConfig::default(), 50)
+                .unwrap();
+        assert_eq!(engine.next_lsn(), 50);
+    }
+
+    /// Repeated repairs at the same LSN never overwrite an earlier forensic file.
+    #[test]
+    fn test_forensic_files_are_not_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 2);
+        for _ in 0..2 {
+            let len = fs::metadata(&wal_path).unwrap().len();
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &[1, 2, 3]))
+                .unwrap();
+            let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+            assert_eq!(engine.tail_repair().unwrap().valid_len, len);
+        }
+        let names: Vec<String> = torn_files(tmp.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["db.wal.torn-2".to_string(), "db.wal.torn-2.1".to_string()]);
+    }
+
+    /// If the discarded bytes cannot be preserved durably, the open fails and
+    /// the WAL is left untouched.
+    #[test]
+    fn test_forensic_copy_failure_fails_open_and_keeps_wal() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 2);
+        let len = fs::metadata(&wal_path).unwrap().len();
+        set_len(&wal_path, len - 1);
+        let before = fs::read(&wal_path).unwrap();
+
+        arm_fail_point(FailPoint::DirSync, tmp.path());
+        assert!(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).is_err());
+        assert_eq!(fs::read(&wal_path).unwrap(), before, "WAL untouched");
+        assert!(torn_files(tmp.path()).is_empty(), "partial forensic file removed");
+    }
+
+    /// A failure cutting / fsyncing the WAL is returned; no engine is opened.
+    #[test]
+    fn test_truncation_failure_fails_open() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = wal_with_entries(tmp.path(), 2);
+        let len = fs::metadata(&wal_path).unwrap().len();
+        set_len(&wal_path, len - 1);
+
+        arm_fail_point(FailPoint::TailTruncate, &wal_path);
+        let err = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap_err();
+        assert!(err.to_string().contains("torn WAL tail"), "{err}");
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), len - 1);
+
+        // A retry succeeds and appends where recovery can reach.
+        let (_engine, lsn) = reopen_and_append(&wal_path, 9);
+        assert_eq!(lsn, 2);
+        assert_eq!(wal_lsns(&wal_path), vec![1, 2]);
+    }
+
+    /// A full-size header that is not a WAL header is not a torn tail: refuse
+    /// to open rather than cut someone else's file.
+    #[test]
+    fn test_invalid_header_is_an_error_not_a_repair() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = tmp.path().join("db.wal");
+        fs::write(&wal_path, [b'X'; 64]).unwrap();
+        assert!(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).is_err());
+        assert_eq!(fs::read(&wal_path).unwrap(), vec![b'X'; 64]);
+        assert!(torn_files(tmp.path()).is_empty());
     }
 }

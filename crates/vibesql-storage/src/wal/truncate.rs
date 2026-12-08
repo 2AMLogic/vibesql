@@ -24,7 +24,7 @@
 use std::{
     fs::{self, File},
     io::{BufReader, BufWriter},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
         durable_fs,
         entry::{Lsn, WalEntry},
         format::{WAL_HEADER_SIZE, WAL_VERSION},
-        reader::{ReadResult, WalReader},
+        reader::{find_recovery_point, ReadResult, WalReader},
         writer::WalWriter,
     },
     StorageError,
@@ -345,6 +345,175 @@ pub fn truncate_wal_inplace(
     // In the future, we could implement a more efficient in-place truncation
     // by copying entries to the beginning of the file and truncating
     truncate_wal(wal_path, checkpoint_lsn, safety_buffer)
+}
+
+/// What [`repair_wal_tail`] found (and did) at the end of an existing WAL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalTailRepair {
+    /// LSN of the last valid entry, `None` when the WAL has no valid entries.
+    pub last_lsn: Option<Lsn>,
+    /// File length after the repair: the end of the last valid entry (the
+    /// header size for a header-only WAL, 0 for an empty or torn-header WAL).
+    pub valid_len: u64,
+    /// Number of bytes removed from the end of the file (0 when the WAL was
+    /// already clean).
+    pub discarded_bytes: u64,
+    /// Where the discarded bytes were preserved for forensics, if any were
+    /// discarded.
+    pub forensic_path: Option<PathBuf>,
+}
+
+impl WalTailRepair {
+    /// `true` when the WAL ended in invalid bytes that were cut off.
+    pub fn repaired(&self) -> bool {
+        self.discarded_bytes > 0
+    }
+}
+
+/// Cut an existing WAL back to the end of its last valid entry, so that new
+/// entries are appended where recovery can reach them (#6896).
+///
+/// A crash in the middle of an append leaves a torn tail: a partial entry
+/// header, a partial payload, or a payload whose checksum does not match.
+/// Recovery stops at the first such entry. If a writer then appended after the
+/// garbage, every later entry — including commits acknowledged as durable —
+/// would sit behind an entry recovery never gets past.
+///
+/// The end of the valid prefix is found with [`find_recovery_point`], i.e. the
+/// exact [`WalReader`] framing and checksum rules recovery uses, so the two can
+/// never disagree about where the log ends.
+///
+/// **Policy for corruption followed by valid-looking entries.** Recovery's
+/// policy is stop-at-first-bad: nothing after the first invalid entry is ever
+/// replayed, whether it is a torn tail or a corrupt entry in the middle of the
+/// file. This function applies the same cut, so it discards only bytes that
+/// recovery already ignores; it never changes what a recovery would return.
+/// Those bytes are not destroyed silently: before the cut they are copied to
+/// `<wal>.torn-<last valid lsn>` (with a numeric suffix if that name exists),
+/// the copy is fsynced and its directory entry made durable. If the copy
+/// cannot be made durable the WAL is left untouched and the error is returned.
+///
+/// After the cut the WAL is fsynced (`sync_all`, since its size changed)
+/// before this returns, so no append can land behind a cut that a crash might
+/// undo.
+///
+/// Handled shapes:
+/// * missing or empty file: nothing to do;
+/// * shorter than a header (crash while writing the header): no entry can exist, so the partial
+///   header is preserved and the file is cut to 0 bytes; the caller writes a fresh header;
+/// * header-only, or ending exactly at an entry boundary: nothing to do.
+///
+/// A full-size header that is not a valid WAL header (bad magic, newer format
+/// version) is an error, not a torn tail: the file is not ours to cut.
+pub fn repair_wal_tail(wal_path: &Path) -> Result<WalTailRepair, StorageError> {
+    let len = match fs::metadata(wal_path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(StorageError::IoError(format!("Failed to stat WAL: {}", e))),
+    };
+    let clean = |valid_len, last_lsn| WalTailRepair {
+        last_lsn,
+        valid_len,
+        discarded_bytes: 0,
+        forensic_path: None,
+    };
+    if len == 0 {
+        return Ok(clean(0, None));
+    }
+
+    let (valid_len, last_lsn) = if len < WAL_HEADER_SIZE as u64 {
+        (0, None)
+    } else {
+        let file = File::open(wal_path)
+            .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
+        let info = find_recovery_point(BufReader::new(file))?;
+        (info.last_valid_position, info.last_lsn)
+    };
+    if valid_len >= len {
+        return Ok(clean(len, last_lsn));
+    }
+
+    let forensic_path = preserve_wal_tail(wal_path, valid_len, last_lsn.unwrap_or(0))?;
+
+    durable_fs::fail_point(durable_fs::FailPoint::TailTruncate, wal_path)
+        .and_then(|()| {
+            let file = fs::OpenOptions::new().write(true).open(wal_path)?;
+            file.set_len(valid_len)?;
+            file.sync_all()
+        })
+        .map_err(|e| {
+            StorageError::IoError(format!(
+                "Failed to truncate torn WAL tail of {} at byte {}: {}",
+                wal_path.display(),
+                valid_len,
+                e
+            ))
+        })?;
+
+    log::warn!(
+        "WAL {} ended in {} invalid byte(s) after byte {} (last valid LSN {:?}); \
+         truncated before appending, discarded bytes preserved in {}",
+        wal_path.display(),
+        len - valid_len,
+        valid_len,
+        last_lsn,
+        forensic_path.display()
+    );
+
+    Ok(WalTailRepair {
+        last_lsn,
+        valid_len,
+        discarded_bytes: len - valid_len,
+        forensic_path: Some(forensic_path),
+    })
+}
+
+/// Copy `wal_path[from..]` to a fresh `<wal>.torn-<lsn>[.N]` file, fsync it,
+/// and fsync its directory. Returns the forensic file's path.
+fn preserve_wal_tail(wal_path: &Path, from: u64, lsn: Lsn) -> Result<PathBuf, StorageError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let io_err = |what: &str, e: std::io::Error| {
+        StorageError::IoError(format!(
+            "Failed to preserve torn WAL tail of {} ({}): {}",
+            wal_path.display(),
+            what,
+            e
+        ))
+    };
+
+    let mut tail = Vec::new();
+    let mut src = File::open(wal_path).map_err(|e| io_err("open", e))?;
+    src.seek(SeekFrom::Start(from)).map_err(|e| io_err("seek", e))?;
+    src.read_to_end(&mut tail).map_err(|e| io_err("read", e))?;
+
+    let mut base = wal_path.as_os_str().to_owned();
+    base.push(format!(".torn-{}", lsn));
+    let (path, mut file) = (0u32..)
+        .map(|n| {
+            let mut name = base.clone();
+            if n > 0 {
+                name.push(format!(".{}", n));
+            }
+            PathBuf::from(name)
+        })
+        .find_map(|path| match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => Some(Ok((path, file))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(io_err("create", e))),
+        })
+        .expect("unbounded name search always yields")?;
+
+    let written = file.write_all(&tail).map_err(|e| io_err("write", e)).and_then(|()| {
+        durable_fs::sync_temp_file(&file, &path)?;
+        durable_fs::sync_dir(&durable_fs::parent_dir(&path))
+    });
+    if let Err(e) = written {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
 }
 
 /// Get information about what would be truncated without actually truncating
