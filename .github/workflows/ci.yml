@@ -47,6 +47,102 @@ jobs:
         working-directory: web-demo
 
   # ============================================================================
+  # Build the WASM bindings, then lint, build, and test web-demo. Before this
+  # job, PR CI only ran a frozen-lockfile install for web-demo (issue #6819).
+  #
+  # Change filtering is done inside the job, not with `on.pull_request.paths`,
+  # so the check always reports (success, with the work steps skipped) and can
+  # never sit pending if it is made a required check. The Rust paths are the
+  # workspace crates vibesql-wasm-bindings depends on for wasm32:
+  #   cargo tree -p vibesql-wasm-bindings --target wasm32-unknown-unknown \
+  #     -e normal,build --prefix none | grep '(/'
+  # Keep WASM_CRATES below (and in ci-main.yml's web-demo-wasm-cache) in sync
+  # with that list.
+  #
+  # The built web-demo/public/pkg/ is cached under a hash of the Rust inputs.
+  # ci-main.yml's web-demo-wasm-cache job keeps a main-branch entry current, so
+  # PRs that only touch web-demo restore it and skip wasm-pack entirely.
+  # ============================================================================
+  web-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      WASM_PACK_VERSION: 0.13.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The PR merge commit plus its first parent (the base), for the diff.
+          fetch-depth: 2
+
+      - name: Detect relevant changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          WASM_CRATES='ast|catalog|executor|l10n|parser|storage|types|wasm-bindings'
+          PATTERN="^(web-demo/|crates/vibesql-($WASM_CRATES)/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain|scripts/build-wasm\.sh$|\.github/workflows/ci\.yml$|\.github/actions/setup-rust/)"
+          CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          RELEVANT=$(grep -E "$PATTERN" <<< "$CHANGED" || true)
+          if [ -n "$RELEVANT" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "Relevant changes:"; echo "$RELEVANT"
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+            echo "No web-demo or WASM-crate changes; skipping web-demo build/test."
+          fi
+
+      - name: Restore WASM bindings cache
+        if: steps.changes.outputs.relevant == 'true'
+        id: wasm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: web-demo/public/pkg
+          key: web-demo-wasm-pkg-${{ env.WASM_PACK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'scripts/build-wasm.sh', 'crates/vibesql-ast/**', 'crates/vibesql-catalog/**', 'crates/vibesql-executor/**', 'crates/vibesql-l10n/**', 'crates/vibesql-parser/**', 'crates/vibesql-storage/**', 'crates/vibesql-types/**', 'crates/vibesql-wasm-bindings/**') }}
+
+      - name: Setup Rust
+        if: steps.changes.outputs.relevant == 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-unknown-unknown
+          cache-key-suffix: wasm
+
+      - name: Install wasm-pack
+        if: steps.changes.outputs.relevant == 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@${{ env.WASM_PACK_VERSION }}
+
+      - name: Build WASM bindings
+        if: steps.changes.outputs.relevant == 'true' && steps.wasm-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-wasm.sh
+
+      - uses: pnpm/action-setup@v6
+        if: steps.changes.outputs.relevant == 'true'
+        with:
+          package_json_file: web-demo/package.json
+
+      - name: Install web-demo dependencies
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm install --frozen-lockfile
+        working-directory: web-demo
+
+      - name: Lint
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm lint
+        working-directory: web-demo
+
+      - name: Build
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm build
+        working-directory: web-demo
+
+      - name: Test
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm test
+        working-directory: web-demo
+
+  # ============================================================================
   # Build, test, and lint the npm packages in packages/* (root pnpm workspace).
   # The root `pnpm install --frozen-lockfile` also guards against root-workspace
   # manifest/lockfile drift — the sibling gap to #5251's web-demo guard.

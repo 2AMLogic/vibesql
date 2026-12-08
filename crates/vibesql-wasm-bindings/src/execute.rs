@@ -54,6 +54,40 @@ pub fn execute_statement(db: &mut Database, sql: &str) -> Result<JsValue, JsValu
             serde_wasm_bindgen::to_value(&result)
                 .map_err(|e| JsValue::from_str(&format!("Serialization error: {:?}", e)))
         }
+        vibesql_ast::Statement::Update(update_stmt) => {
+            let row_count = vibesql_executor::UpdateExecutor::execute(&update_stmt, &mut db.db)
+                .map_err(|e| JsValue::from_str(&format!("Execution error: {:?}", e)))?;
+
+            let result = ExecuteResult {
+                rows_affected: row_count,
+                message: format!(
+                    "{} row{} updated in '{}'",
+                    row_count,
+                    if row_count == 1 { "" } else { "s" },
+                    update_stmt.table_name
+                ),
+            };
+
+            serde_wasm_bindgen::to_value(&result)
+                .map_err(|e| JsValue::from_str(&format!("Serialization error: {:?}", e)))
+        }
+        vibesql_ast::Statement::Delete(delete_stmt) => {
+            let row_count = vibesql_executor::DeleteExecutor::execute(&delete_stmt, &mut db.db)
+                .map_err(|e| JsValue::from_str(&format!("Execution error: {:?}", e)))?;
+
+            let result = ExecuteResult {
+                rows_affected: row_count,
+                message: format!(
+                    "{} row{} deleted from '{}'",
+                    row_count,
+                    if row_count == 1 { "" } else { "s" },
+                    delete_stmt.table_name
+                ),
+            };
+
+            serde_wasm_bindgen::to_value(&result)
+                .map_err(|e| JsValue::from_str(&format!("Serialization error: {:?}", e)))
+        }
         vibesql_ast::Statement::Select(_) => {
             Err(JsValue::from_str("Use query() method for SELECT statements"))
         }

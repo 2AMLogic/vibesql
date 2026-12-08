@@ -11,6 +11,10 @@ This directory contains CI/CD workflows for the vibesql project.
 **Purpose**: Fast CI optimized for PR feedback speed
 - Verifies TPC-H/TPC-DS benchmark queries haven't been modified
 - Guards against web-demo lockfile drift (`pnpm install --frozen-lockfile`)
+- Builds the WASM bindings and runs web-demo `pnpm lint`, `pnpm build`, `pnpm test`
+  (`web-demo` job; work steps skip unless `web-demo/` or a WASM-dependency crate
+  changed, and `web-demo/public/pkg/` is restored from a main-saved cache when the
+  Rust inputs are unchanged)
 - Runs unit and integration tests in release mode (SQLLogicTest suite skipped)
 - Checks the wasm32 build of `vibesql-wasm-bindings` (catches wasm-only breakage)
 - Checks `vibesql-storage` with `--features storage-all` (catches opendal-gated breakage)
@@ -24,6 +28,7 @@ Extended validation (TPC-DS, SQLLogicTest, PostgreSQL, TCL) lives in `ci-extende
 **Purpose**:
 - Runs unit tests in release mode (SQLLogicTest suite skipped)
 - Runs the sqltest conformance suite (informational, `continue-on-error`)
+- Saves the web-demo WASM bindings cache that `ci.yml`'s `web-demo` job restores
 
 Note: the web demo is **not** deployed by CI — deployment is manual via
 `cd web-demo && wrangler deploy` (see CLAUDE.md).
