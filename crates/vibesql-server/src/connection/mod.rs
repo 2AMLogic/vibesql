@@ -201,9 +201,17 @@ impl ConnectionHandler {
         self.startup_handshake().await?;
 
         // Process queries
-        self.process_queries().await?;
+        let result = self.process_queries().await;
 
-        Ok(())
+        // However the connection ended (Terminate, EOF, I/O error), roll
+        // back a transaction it left open: the database's transaction is
+        // shared, so an abandoned one would swallow every later write and
+        // block checkpoints (#6773 review).
+        if let Some(session) = self.session.as_mut() {
+            session.close().await;
+        }
+
+        result
     }
 
     /// Perform the PostgreSQL startup handshake

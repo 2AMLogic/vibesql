@@ -143,7 +143,12 @@ impl HttpState {
                 shared_db,
                 StdArc::clone(handle),
             ),
-            None => Session::new(db_name.to_string(), "http_user".to_string(), shared_db),
+            // One session per request: reject transaction control rather
+            // than leave the database's transaction open when the request
+            // (and its session) ends (#6773 review).
+            None => {
+                Session::new(db_name.to_string(), "http_user".to_string(), shared_db).stateless()
+            }
         }
     }
 
@@ -196,6 +201,8 @@ pub(crate) fn registry_error_response(
 ///   1` — a retryable "can't serve this right now".
 /// - **FatalApply** (`58000`) → **503 Service Unavailable** — this node halted and must be
 ///   restarted to resync.
+/// - **ObjectInUse** (`55006`, durable standalone) → **409 Conflict**: another session's open
+///   transaction blocked an autocommit write; nothing was applied.
 /// - **Any other structured SqlError** → **500 Internal Server Error**.
 /// - **A plain (non-structured) executor error** — e.g. a deterministic constraint/SQL rejection,
 ///   identical on every replica — → **400 Bad Request** with the SQL error message, the same status
@@ -216,6 +223,9 @@ pub(crate) fn execution_error_response(err: &anyhow::Error) -> axum::response::R
     });
 
     match sql_error.code {
+        // Durable standalone (#6773): another session's open transaction
+        // blocked this autocommit write — retryable, nothing was applied.
+        crate::persistence::SQLSTATE_OBJECT_IN_USE => (StatusCode::CONFLICT, body).into_response(),
         SQLSTATE_NOT_LEADER => {
             // 421 Misdirected Request: wrong node, retarget to the leader.
             let mut resp = (StatusCode::MISDIRECTED_REQUEST, body).into_response();

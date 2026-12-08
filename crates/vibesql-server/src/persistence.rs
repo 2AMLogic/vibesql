@@ -44,9 +44,17 @@
 //!
 //! On SIGTERM/SIGINT the server stops accepting connections, gives in-flight
 //! HTTP requests a grace period, then [`PersistentStore::shutdown`] takes each
-//! database's write lock (waiting for in-flight statements), writes a final
-//! checkpoint (or just syncs the WAL if a transaction is still open, which
-//! recovery will then discard), and keeps the lock until the process exits.
+//! database's write lock (waiting for in-flight statements), rolls back a
+//! transaction still open (never committed, so never acknowledged), writes a
+//! final checkpoint, and keeps the lock until the process exits.
+//!
+//! # One transaction per database
+//!
+//! The storage layer has a single transaction context per database (#6910).
+//! In durable mode an autocommit write never joins another session's open
+//! transaction: it waits for it, then is refused
+//! ([`write_outside_foreign_transaction`]). HTTP sessions reject transaction
+//! control, and a session dropped with its transaction open rolls it back.
 
 use std::{
     collections::HashSet,
@@ -74,6 +82,14 @@ use crate::config::StorageConfig;
 /// SQLSTATE `58030` (`io_error`): a write was applied but its WAL
 /// durability barrier failed.
 pub const SQLSTATE_IO_ERROR: &str = "58030";
+
+/// SQLSTATE `55006` (`object_in_use`): an autocommit write was refused
+/// because another session's explicit transaction stayed open.
+pub const SQLSTATE_OBJECT_IN_USE: &str = "55006";
+
+/// How long an autocommit write waits for another session's open
+/// transaction to end before it is refused (durable mode only).
+pub const FOREIGN_TRANSACTION_WAIT: Duration = Duration::from_secs(5);
 
 /// Maximum length of a durable database name.
 const MAX_NAME_LEN: usize = 63;
@@ -122,6 +138,43 @@ pub async fn durability_barrier(engine: Arc<PersistenceEngine>) -> Result<(), St
     })
     .await
     .unwrap_or_else(|e| Err(StorageError::IoError(format!("WAL barrier task failed: {e}"))))
+}
+
+/// Take `db`'s write lock for an **autocommit** write.
+///
+/// The storage layer keeps one transaction context per database (#6910). In
+/// durable mode, an autocommit write applied while another session's explicit
+/// transaction is open would join that transaction: it would be acknowledged
+/// after its WAL barrier and then discarded by that transaction's ROLLBACK, or
+/// by crash recovery if it never commits. Such a write therefore waits up to
+/// [`FOREIGN_TRANSACTION_WAIT`] for the transaction to end and is otherwise
+/// refused with SQLSTATE `55006`, never silently folded in. The check and the
+/// write happen under one lock acquisition, so no transaction can begin in
+/// between. In-memory databases keep the historical shared-transaction
+/// behavior.
+pub async fn write_outside_foreign_transaction(
+    db: &SharedDatabase,
+) -> Result<tokio::sync::RwLockWriteGuard<'_, Database>, crate::replication::SqlError> {
+    let deadline = tokio::time::Instant::now() + FOREIGN_TRANSACTION_WAIT;
+    loop {
+        let guard = db.write().await;
+        if !guard.in_transaction() || !guard.persistence_enabled() {
+            return Ok(guard);
+        }
+        drop(guard);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(crate::replication::SqlError::new(
+                SQLSTATE_OBJECT_IN_USE,
+                format!(
+                    "another session holds an explicit transaction open on this database; an \
+                     autocommit write cannot run until it commits or rolls back (waited {:?}). \
+                     Retry later",
+                    FOREIGN_TRANSACTION_WAIT
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// [`durability_barrier`] for a shared database (a no-op for an in-memory
@@ -393,7 +446,7 @@ impl PersistentStore {
     pub async fn checkpoint_all(&self) -> Vec<(String, Result<CheckpointStatus>)> {
         let mut results = Vec::new();
         for pdb in self.tracked() {
-            let (status, _guard) = checkpoint_database(&pdb).await;
+            let (status, _guard) = checkpoint_database(&pdb, false).await;
             match &status {
                 Ok(CheckpointStatus::Written(lsn)) => {
                     info!(database = %pdb.name, lsn, "checkpoint written")
@@ -433,32 +486,29 @@ impl PersistentStore {
     ///
     /// Each database's write lock is taken (waiting for in-flight statements)
     /// and **kept** — the returned guards must live until the process exits,
-    /// so no statement can apply after the final checkpoint. With an explicit
-    /// transaction still open, the WAL is synced instead: recovery replays
-    /// every committed write and discards the open transaction.
+    /// so no statement can apply after the final checkpoint. A transaction
+    /// still open at shutdown is rolled back first (its changes were never
+    /// committed, so never acknowledged as durable; autocommit writes from
+    /// other sessions are never folded into it, see
+    /// [`write_outside_foreign_transaction`]), then the committed state is
+    /// checkpointed.
     pub async fn shutdown(
         &self,
     ) -> (Result<()>, Vec<tokio::sync::OwnedRwLockWriteGuard<Database>>) {
         let mut guards = Vec::new();
         let mut failures = Vec::new();
         for pdb in self.tracked() {
-            let (status, guard) = checkpoint_database(&pdb).await;
-            let status = match status {
-                Ok(CheckpointStatus::DeferredOpenTransaction) => {
-                    warn!(
-                        database = %pdb.name,
-                        "shutting down with an open transaction: it is discarded; committed \
-                         writes are in the WAL"
-                    );
-                    guard.sync_persistence().map(|()| CheckpointStatus::Clean).map_err(Into::into)
-                }
-                other => other,
-            };
+            let (status, guard) = checkpoint_database(&pdb, true).await;
             match status {
                 Ok(CheckpointStatus::Written(lsn)) => {
                     info!(database = %pdb.name, lsn, "final checkpoint written")
                 }
-                Ok(_) => info!(database = %pdb.name, "no changes since the last checkpoint"),
+                Ok(CheckpointStatus::Clean) => {
+                    info!(database = %pdb.name, "no changes since the last checkpoint")
+                }
+                Ok(CheckpointStatus::DeferredOpenTransaction) => {
+                    unreachable!("shutdown rolls back open transactions before checkpointing")
+                }
                 Err(e) => {
                     // Not fatal for the data: every acknowledged write already
                     // passed its WAL barrier, and the WAL was left intact.
@@ -483,15 +533,29 @@ impl PersistentStore {
 
 /// Checkpoint one database under its exclusive write lock. Returns the
 /// status and the (still held) lock guard.
+///
+/// With `rollback_open` (shutdown), an open explicit transaction is rolled
+/// back first; otherwise the checkpoint is deferred while one is open.
 async fn checkpoint_database(
     pdb: &PersistentDatabase,
+    rollback_open: bool,
 ) -> (Result<CheckpointStatus>, tokio::sync::OwnedRwLockWriteGuard<Database>) {
     // The write lock excludes every statement for the whole checkpoint: no
     // WAL entry can be emitted between reading the checkpoint LSN and
     // serializing the snapshot (the `WalLifecycle::checkpoint` contract).
-    let guard = Arc::clone(pdb.shared.as_arc()).write_owned().await;
+    let mut guard = Arc::clone(pdb.shared.as_arc()).write_owned().await;
     if guard.in_transaction() {
-        return (Ok(CheckpointStatus::DeferredOpenTransaction), guard);
+        if !rollback_open {
+            return (Ok(CheckpointStatus::DeferredOpenTransaction), guard);
+        }
+        warn!(
+            database = %pdb.name,
+            "an explicit transaction was still open at shutdown: rolling back its uncommitted \
+             changes (no acknowledged write is affected)"
+        );
+        if let Err(e) = guard.rollback_transaction() {
+            return (Err(anyhow!("cannot roll back the open transaction: {e}")), guard);
+        }
     }
     let next_lsn = guard.persistence_next_lsn().unwrap_or(1);
     if next_lsn == pdb.checkpointed_next_lsn.load(Ordering::Acquire) {
@@ -701,6 +765,72 @@ mod tests {
         let store = store(dir.path());
         let db = open_shared(&store, "default").await;
         assert_eq!(count(&db).await as i64, WRITERS * ROWS);
+    }
+
+    /// #6773 review: an autocommit write issued while another session's
+    /// transaction is open waits for it to end instead of joining it, so that
+    /// transaction's ROLLBACK cannot discard an acknowledged write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autocommit_write_waits_for_foreign_transaction() {
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let store = store(dir.path());
+            let db = open_shared(&store, "default").await;
+            exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+
+            let mut owner = crate::session::Session::new("t".into(), "u".into(), db.clone());
+            owner.execute("BEGIN").await.unwrap();
+            owner.execute("INSERT INTO t VALUES (99)").await.unwrap();
+
+            let writer_db = db.clone();
+            let writer =
+                tokio::spawn(async move { exec(&writer_db, "INSERT INTO t VALUES (1)").await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                !writer.is_finished(),
+                "the autocommit write must wait, not join the transaction"
+            );
+
+            owner.execute("ROLLBACK").await.unwrap();
+            writer.await.unwrap();
+            assert_eq!(count(&db).await, 1, "ROLLBACK must not discard the other session's write");
+        }
+        let store = store(dir.path());
+        let db = open_shared(&store, "default").await;
+        let r = db.query("SELECT id FROM t").await.unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0].values[0], vibesql_types::SqlValue::Integer(1));
+    }
+
+    /// Shutdown with an open transaction rolls it back and still writes the
+    /// final checkpoint of the committed state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_rolls_back_open_transaction_and_checkpoints() {
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let store = store(dir.path());
+            let db = open_shared(&store, "default").await;
+            exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+            exec(&db, "INSERT INTO t VALUES (1)").await;
+            let mut owner = crate::session::Session::new("t".into(), "u".into(), db.clone());
+            owner.execute("BEGIN").await.unwrap();
+            owner.execute("INSERT INTO t VALUES (2)").await.unwrap();
+            let (result, guards) = store.shutdown().await;
+            result.unwrap();
+            assert!(!guards[0].in_transaction());
+            assert!(!checkpoint_files_empty(dir.path()));
+            drop(guards);
+            std::mem::forget(owner); // the process exits here; no session cleanup
+        }
+        let store = store(dir.path());
+        let db = open_shared(&store, "default").await;
+        assert_eq!(count(&db).await, 1);
+    }
+
+    fn checkpoint_files_empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir.join("default-checkpoints"))
+            .map(|d| !d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "vchk")))
+            .unwrap_or(true)
     }
 
     /// A failed checkpoint must leave the WAL intact: every acknowledged

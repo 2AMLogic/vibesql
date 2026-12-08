@@ -393,6 +393,129 @@ async fn pgwire_writes_survive_kill9() {
     assert_eq!(server.rows("SELECT COUNT(*) FROM events").await, vec![json!([40])]);
 }
 
+async fn pg_connect(server: &Server) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=app dbname=default", server.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    (client, task)
+}
+
+/// Regression for the #6773 review's `review_orphaned_begin_then_graceful_restart`:
+/// a `BEGIN` over stateless HTTP used to leave the database's transaction open
+/// forever, so every later acknowledged write was discarded on restart
+/// (COUNT 3 before SIGTERM, 1 after). Transaction control over HTTP is now
+/// refused with 400 and nothing is left open.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_orphaned_begin_then_graceful_restart() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+    server.query("INSERT INTO t VALUES (1)").await;
+    for sql in ["BEGIN", "SAVEPOINT s"] {
+        let (status, body) = server.query_raw(sql, None).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{sql}: {body}");
+    }
+    server.query("INSERT INTO t VALUES (2)").await;
+    server.query("INSERT INTO t VALUES (3)").await;
+    assert_eq!(server.rows("SELECT COUNT(*) FROM t").await, vec![json!([3])]);
+    let log = server.stop_gracefully();
+    assert!(log.contains("final checkpoint written"), "{log}");
+    assert!(!log.contains("still open at shutdown"), "{log}");
+
+    let server = deployment.start().await;
+    assert_eq!(server.rows("SELECT COUNT(*) FROM t").await, vec![json!([3])]);
+}
+
+/// A pgwire client that disconnects abnormally (no Terminate) in the middle of
+/// a transaction: its transaction is rolled back when the connection ends,
+/// and an autocommit write that queued behind it is applied outside it and
+/// survives the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgwire_disconnect_mid_transaction_rolls_back() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+    server.query("INSERT INTO t VALUES (1)").await;
+
+    let (client, connection) = pg_connect(&server).await;
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+
+    // An autocommit write from another client queues behind the transaction.
+    let port = server.http_port;
+    let queued = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/query"))
+            .header("content-type", "application/json")
+            .body(json!({ "sql": "INSERT INTO t VALUES (2)" }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!queued.is_finished(), "the write must wait, not join the open transaction");
+
+    // Abnormal disconnect: drop the socket without a Terminate message.
+    connection.abort();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(4), queued).await.unwrap().unwrap();
+    assert!(status.is_success(), "{status}");
+    assert_eq!(server.rows("SELECT id FROM t ORDER BY id").await, vec![json!([1]), json!([2])]);
+
+    let log = server.stop_gracefully();
+    assert!(log.contains("rolled back a transaction abandoned by a closed session"), "{log}");
+    let server = deployment.start().await;
+    assert_eq!(server.rows("SELECT id FROM t ORDER BY id").await, vec![json!([1]), json!([2])]);
+}
+
+/// An autocommit write blocked by another session's transaction for longer
+/// than the wait budget is refused (409, SQLSTATE 55006) — never acknowledged
+/// inside the other transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn autocommit_write_refused_while_foreign_transaction_open() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+
+    let (client, _connection) = pg_connect(&server).await;
+    client.simple_query("BEGIN").await.unwrap();
+    let (status, body) = server.query_raw("INSERT INTO t VALUES (1)", None).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("55006"), "{body}");
+    client.simple_query("ROLLBACK").await.unwrap();
+    assert!(server.rows("SELECT id FROM t").await.is_empty());
+}
+
+/// SIGTERM while a pgwire transaction is open: the uncommitted changes are
+/// rolled back, the committed state is checkpointed, the log says so, and
+/// every acknowledged write survives.
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_shutdown_with_open_transaction() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+    server.query("INSERT INTO t VALUES (1)").await;
+    let (client, _connection) = pg_connect(&server).await;
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+
+    let log = server.stop_gracefully();
+    assert!(log.contains("still open at shutdown: rolling back"), "{log}");
+    assert!(log.contains("final checkpoint written"), "{log}");
+    assert!(!log.contains("no changes since the last checkpoint"), "{log}");
+    drop(client);
+
+    let server = deployment.start().await;
+    assert_eq!(server.rows("SELECT id FROM t").await, vec![json!([1])]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_storage_and_replication_are_rejected_together() {
     let mut deployment = Deployment::new("");

@@ -17,6 +17,10 @@ invalid combination of options (see `Config::validate`): the server never
 silently falls back to defaults, which could turn a durable deployment into an
 in-memory one.
 
+Every section is optional and every key in `[server]`, `[auth]` and
+`[logging]` has a default, so a file containing only a `[storage]` section is
+a complete configuration.
+
 ## Environment Variable Overrides
 
 Environment variables with the `VIBESQL_` prefix override configuration file values. This is useful for containerized deployments (Docker, Kubernetes) where configuration files may not be easily mounted, or when secrets should be injected via environment variables.
@@ -377,9 +381,10 @@ vibesql-server                                  # reads /etc/vibesql/vibesql-ser
 VIBESQL_STORAGE_DATA_DIR=/var/lib/vibesql vibesql-server
 ```
 
-Stop it with `SIGTERM` (or Ctrl-C). The server stops accepting connections,
-gives in-flight HTTP requests up to 5 s, then writes a final checkpoint of every
-database and exits 0.
+Stop it with `SIGTERM` (or Ctrl-C). The server stops accepting connections and
+gives in-flight HTTP requests up to 5 s. It then rolls back any transaction a
+pgwire client still has open, writes a final checkpoint of every database, and
+exits 0.
 
 ### Which databases are persisted
 
@@ -439,11 +444,24 @@ the recovered state on every start, so checkpoints never regress.
   a table had deleted rows when a checkpoint was taken, an UPDATE or DELETE logged after that
   checkpoint can replay against the wrong row on crash recovery. A graceful restart is not affected,
   because it ends with a fresh checkpoint. This is a storage-engine bug and is tracked separately.
-- **Shared transaction context (pre-existing standalone behavior).** Each database has one
-  storage-level transaction context. While one session holds an explicit `BEGIN` open, autocommit
-  writes from other sessions are applied inside that transaction. That session's `ROLLBACK`
-  discards them even though they were acknowledged, and crash recovery discards them if the
-  transaction never commits. Periodic checkpoints of that database are deferred until it ends.
+- **One transaction at a time per database.** The storage layer has a single transaction context
+  per database (#6910), so durable mode serializes around it rather than folding writes together:
+  - While one pgwire session holds an explicit transaction open, an autocommit write from any
+    other session **waits** up to 5 s for it to end. If it is still open, the write is refused
+    with SQLSTATE `55006` (HTTP 409) and nothing is applied. A write is never acknowledged inside
+    another session's transaction, where that transaction's `ROLLBACK` could later discard it. A
+    second `BEGIN` fails while one is open.
+  - Transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`) is rejected over the
+    stateless HTTP API (400): each request is its own autocommit statement. Use a pgwire
+    connection for multi-statement transactions.
+  - A transaction left open by a pgwire client that disconnects, cleanly or not, is rolled back
+    when the connection ends.
+  - Periodic checkpoints of that database are deferred while a transaction is open. Graceful
+    shutdown rolls an open transaction back (its changes were never committed, so never
+    acknowledged) and then writes the final checkpoint.
+
+  In-memory mode keeps the historical behavior: concurrent autocommit writes join an open
+  transaction.
 - **Visible before durable.** Another session can read a write after it is applied and before its
   barrier completes.
 - **Recovery time and memory.** The whole database is held in memory. Recovery time grows with the

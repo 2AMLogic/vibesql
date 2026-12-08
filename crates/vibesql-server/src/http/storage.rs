@@ -181,7 +181,10 @@ async fn upload_blob(
 
     let metadata = BlobMetadata::new(blob_id.clone(), size, content_type.clone());
     {
-        let mut db = state.db.write().await;
+        let mut db = match crate::persistence::write_outside_foreign_transaction(&state.db).await {
+            Ok(db) => db,
+            Err(e) => return execution_error_response(&e.into()),
+        };
         if let Err(e) = state.blob_service.store_metadata(&mut db, &metadata) {
             error!("Failed to store metadata for blob {}: {}", blob_id, e);
             return (
@@ -345,7 +348,10 @@ async fn delete_blob(
     }
 
     {
-        let mut db = state.db.write().await;
+        let mut db = match crate::persistence::write_outside_foreign_transaction(&state.db).await {
+            Ok(db) => db,
+            Err(e) => return execution_error_response(&e.into()),
+        };
         state.blob_service.delete_metadata(&mut db, &id);
     }
     if let Err(e) = crate::persistence::sync_shared_database(&state.db).await {

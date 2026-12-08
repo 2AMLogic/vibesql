@@ -7,10 +7,15 @@ use vibesql_consensus::LinearizableReadPolicy;
 use crate::{observability::ObservabilityConfig, subscription::SubscriptionConfig};
 
 /// Server configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
+    // Every section defaults when absent, so a file holding only e.g. the
+    // documented `[storage]` snippet is a complete configuration.
+    #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
     pub logging: LoggingConfig,
     #[serde(default)]
     pub http: HttpConfig,
@@ -184,6 +189,7 @@ pub struct ReplicationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Host to bind to (default: 0.0.0.0)
     pub host: String,
@@ -222,6 +228,7 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
     /// Authentication method: trust, password, md5, scram-sha-256
     pub method: String,
@@ -230,6 +237,7 @@ pub struct AuthConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingConfig {
     /// Log level: trace, debug, info, warn, error
     pub level: String,
@@ -339,26 +347,29 @@ impl Default for JwtConfig {
     }
 }
 
-impl Default for Config {
+impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            server: ServerConfig {
-                host: "0.0.0.0".to_string(),
-                port: 5432,
-                max_connections: 100,
-                ssl_enabled: false,
-                ssl_cert: None,
-                ssl_key: None,
-                graphql_allow_raw_where: false,
-            },
-            auth: AuthConfig { method: "trust".to_string(), password_file: None },
-            logging: LoggingConfig { level: "info".to_string(), file: None },
-            http: HttpConfig::default(),
-            observability: ObservabilityConfig::default(),
-            subscriptions: SubscriptionConfig::default(),
-            replication: ReplicationConfig::default(),
-            storage: StorageConfig::default(),
+            host: "0.0.0.0".to_string(),
+            port: 5432,
+            max_connections: 100,
+            ssl_enabled: false,
+            ssl_cert: None,
+            ssl_key: None,
+            graphql_allow_raw_where: false,
         }
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { method: "trust".to_string(), password_file: None }
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self { level: "info".to_string(), file: None }
     }
 }
 
@@ -839,6 +850,26 @@ level = "info"
         let config: Config = toml::from_str(MINIMAL_TOML).unwrap();
         assert!(!config.storage.is_durable());
         config.validate().unwrap();
+    }
+
+    /// The documented `[storage]`-only snippet is a complete config file
+    /// (#6773 review): every other section defaults when absent.
+    #[test]
+    fn test_storage_only_config_file_parses() {
+        let config: Config =
+            toml::from_str("[storage]\ndata_dir = \"/var/lib/vibesql\"\n").unwrap();
+        assert_eq!(config.storage.data_dir, Some(PathBuf::from("/var/lib/vibesql")));
+        assert_eq!(config.server.port, 5432);
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.auth.method, "trust");
+        assert_eq!(config.logging.level, "info");
+        config.validate().unwrap();
+
+        // Partial sections fill in the rest too.
+        let config: Config = toml::from_str("[server]\nport = 6543\n").unwrap();
+        assert_eq!(config.server.port, 6543);
+        assert_eq!(config.server.max_connections, 100);
+        assert!(toml::from_str::<Config>("").is_ok());
     }
 
     #[test]

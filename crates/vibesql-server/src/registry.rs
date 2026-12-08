@@ -12,7 +12,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 // Re-export SharedDatabase from executor for backwards compatibility
 pub use vibesql_executor::SharedDatabase;
 use vibesql_storage::Database;
@@ -42,6 +42,11 @@ pub enum RegistryError {
 #[derive(Clone)]
 pub struct DatabaseRegistry {
     databases: Arc<RwLock<HashMap<String, SharedDatabase>>>,
+    /// Per-name in-flight creation slots. Creating (in durable mode:
+    /// recovering) a database happens in its slot, never under the
+    /// `databases` lock, so a slow recovery blocks only requests for that
+    /// same name.
+    opening: Arc<std::sync::Mutex<HashMap<String, Arc<OnceCell<SharedDatabase>>>>>,
     /// `Some` in durable standalone mode: databases are file-backed.
     persistence: Option<Arc<PersistentStore>>,
 }
@@ -49,13 +54,21 @@ pub struct DatabaseRegistry {
 impl DatabaseRegistry {
     /// Create a new empty, in-memory database registry.
     pub fn new() -> Self {
-        Self { databases: Arc::new(RwLock::new(HashMap::new())), persistence: None }
+        Self::build(None)
     }
 
     /// Create a registry whose databases are durable, file-backed databases
     /// under `store`'s data directory (#6773).
     pub fn with_persistence(store: Arc<PersistentStore>) -> Self {
-        Self { databases: Arc::new(RwLock::new(HashMap::new())), persistence: Some(store) }
+        Self::build(Some(store))
+    }
+
+    fn build(persistence: Option<Arc<PersistentStore>>) -> Self {
+        Self {
+            databases: Arc::new(RwLock::new(HashMap::new())),
+            opening: Arc::default(),
+            persistence,
+        }
     }
 
     /// The durable store, when this registry is file-backed.
@@ -76,57 +89,82 @@ impl DatabaseRegistry {
     /// Like [`DatabaseRegistry::get_or_create`], running `prepare` on the
     /// database before it is shared when (and only when) this call creates
     /// it; its result is returned as `Some`.
-    pub async fn get_or_create_with<T>(
+    ///
+    /// Concurrency (#6773 review): the registry-wide lock is held only for map
+    /// lookups and inserts, never across a (possibly slow) durable recovery.
+    /// Concurrent requests for the same new name share one in-flight slot;
+    /// requests for other names are unaffected. The creation runs on a
+    /// detached task, so a requester that is cancelled (e.g. an HTTP client
+    /// that gave up) does not abandon it: it completes, registers the
+    /// database, and keeps its file lock *owned by the registry* — the next
+    /// request finds it instead of failing with "locked by another process".
+    pub async fn get_or_create_with<T, F>(
         &self,
         name: &str,
-        prepare: impl FnOnce(&mut Database) -> T,
-    ) -> Result<(SharedDatabase, Option<T>), RegistryError> {
-        // First try read lock to check if database exists
-        {
-            let databases = self.databases.read().await;
-            if let Some(db) = databases.get(name) {
-                return Ok((db.clone(), None));
-            }
-        }
-
-        // Need to create - acquire write lock. Held across a durable open so
-        // two requests for the same new name never open its files twice.
-        let mut databases = self.databases.write().await;
-
-        // Double-check after acquiring write lock (another task may have created it)
-        if let Some(db) = databases.get(name) {
+        prepare: F,
+    ) -> Result<(SharedDatabase, Option<T>), RegistryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> T + Send + 'static,
+    {
+        if let Some(db) = self.databases.read().await.get(name) {
             return Ok((db.clone(), None));
         }
+        if let Some(store) = &self.persistence {
+            store.check_name(name).map_err(|e| RegistryError::InvalidName(e.to_string()))?;
+        }
 
-        let (db, prepared) = match &self.persistence {
-            None => {
-                let mut database = Database::new();
-                let prepared = prepare(&mut database);
-                (SharedDatabase::new(database), prepared)
-            }
-            Some(store) => {
-                store.check_name(name).map_err(|e| RegistryError::InvalidName(e.to_string()))?;
-                let open_store = Arc::clone(store);
-                let open_name = name.to_string();
-                let (mut database, files) =
-                    tokio::task::spawn_blocking(move || open_store.open_database(&open_name))
-                        .await
-                        .map_err(|e| RegistryError::Open {
-                            name: name.to_string(),
-                            message: e.to_string(),
-                        })?
-                        .map_err(|e| RegistryError::Open {
-                            name: name.to_string(),
-                            message: format!("{e:#}"),
-                        })?;
-                let prepared = prepare(&mut database);
-                let db = SharedDatabase::new(database);
-                store.track(name, db.clone(), files).await;
-                (db, prepared)
-            }
+        let slot = Arc::clone(
+            self.opening
+                .lock()
+                .expect("registry slots poisoned")
+                .entry(name.to_string())
+                .or_default(),
+        );
+        let registry = self.clone();
+        let owned_name = name.to_string();
+        let task = tokio::spawn(async move {
+            let mut prepared = None;
+            let db = slot
+                .get_or_try_init(|| async {
+                    let db =
+                        registry.create(&owned_name, |db| prepared = Some(prepare(db))).await?;
+                    registry.databases.write().await.insert(owned_name.clone(), db.clone());
+                    Ok::<_, RegistryError>(db)
+                })
+                .await?
+                .clone();
+            Ok((db, prepared))
+        });
+        task.await.map_err(|e| RegistryError::Open {
+            name: name.to_string(),
+            message: format!("database creation task failed: {e}"),
+        })?
+    }
+
+    /// Create database `name` (in durable mode: lock and recover it).
+    async fn create(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&mut Database),
+    ) -> Result<SharedDatabase, RegistryError> {
+        let Some(store) = &self.persistence else {
+            let mut database = Database::new();
+            prepare(&mut database);
+            return Ok(SharedDatabase::new(database));
         };
-        databases.insert(name.to_string(), db.clone());
-        Ok((db, Some(prepared)))
+        let open_store = Arc::clone(store);
+        let open_name = name.to_string();
+        let open_error = |message: String| RegistryError::Open { name: name.to_string(), message };
+        let (mut database, files) =
+            tokio::task::spawn_blocking(move || open_store.open_database(&open_name))
+                .await
+                .map_err(|e| open_error(e.to_string()))?
+                .map_err(|e| open_error(format!("{e:#}")))?;
+        prepare(&mut database);
+        let db = SharedDatabase::new(database);
+        store.track(name, db.clone(), files).await;
+        Ok(db)
     }
 
     /// Get or create a shared database instance and return the raw Arc type.
@@ -185,6 +223,77 @@ impl Default for DatabaseRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn durable_registry(dir: &std::path::Path) -> DatabaseRegistry {
+        let config = crate::config::StorageConfig {
+            data_dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        };
+        DatabaseRegistry::with_persistence(
+            crate::persistence::PersistentStore::new(&config).unwrap(),
+        )
+    }
+
+    /// Concurrent first requests for one durable name share a single open
+    /// (a second open would fail on the file lock).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_concurrent_durable_opens_share_one_instance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry = durable_registry(dir.path());
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = registry.clone();
+                tokio::spawn(async move { registry.get_or_create("app").await.unwrap() })
+            })
+            .collect();
+        let mut dbs = Vec::new();
+        for open in opens {
+            dbs.push(open.await.unwrap());
+        }
+        assert!(dbs.iter().all(|db| Arc::ptr_eq(db.as_arc(), dbs[0].as_arc())));
+    }
+
+    /// A requester cancelled mid-open must not strand the open (and its file
+    /// lock): the next request gets the database, not "locked".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cancelled_open_does_not_strand_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry = durable_registry(dir.path());
+        for _ in 0..20 {
+            let r = registry.clone();
+            let requester = tokio::spawn(async move { r.get_or_create("app").await });
+            tokio::task::yield_now().await;
+            requester.abort();
+            let _ = requester.await;
+        }
+        registry.get_or_create("app").await.expect("must not be locked by a stranded open");
+        assert!(registry.get_or_create("Bad").await.is_err());
+    }
+
+    /// A slow open of one name does not block requests for another: the
+    /// registry lock is not held across the open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_open_in_flight_does_not_block_other_names() {
+        let registry = DatabaseRegistry::new();
+        registry.get_or_create("ready").await.unwrap();
+        let slow = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .get_or_create_with("slow", |_| {
+                        std::thread::sleep(std::time::Duration::from_millis(500))
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        registry.get_or_create("ready").await.unwrap();
+        registry.get_or_create("other").await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
+        slow.await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_get_or_create_new_database() {
