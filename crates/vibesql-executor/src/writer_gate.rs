@@ -44,6 +44,10 @@ pub struct WriterGate {
     lock: Arc<Mutex<()>>,
     generation: AtomicU64,
     busy_timeout_ms: AtomicU64,
+    /// Set (once, permanently) when a writer could not roll back its storage
+    /// transaction: the gate is then never released again and front ends
+    /// refuse every further write, so no write can join that transaction.
+    poisoned: std::sync::OnceLock<String>,
 }
 
 impl Default for WriterGate {
@@ -59,7 +63,20 @@ impl WriterGate {
             lock: Arc::new(Mutex::new(())),
             generation: AtomicU64::new(0),
             busy_timeout_ms: AtomicU64::new(DEFAULT_BUSY_TIMEOUT_MS),
+            poisoned: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Permanently disable writes through this gate (see `poisoned`). The
+    /// caller must keep (or leak) the permit it holds, so the gate is never
+    /// released over the open transaction. The first reason wins.
+    pub fn poison(&self, reason: impl Into<String>) {
+        let _ = self.poisoned.set(reason.into());
+    }
+
+    /// Why writes are disabled, if they are.
+    pub fn poisoned(&self) -> Option<&str> {
+        self.poisoned.get().map(String::as_str)
     }
 
     /// Wait (FIFO, unbounded) until the gate is free and take it. Bound the
@@ -136,6 +153,15 @@ mod tests {
         assert_eq!(gate.generation(), 1);
         let again = gate.try_acquire().expect("free after release");
         assert!(Arc::ptr_eq(again.gate(), &gate));
+    }
+
+    #[tokio::test]
+    async fn poison_is_permanent_and_first_reason_wins() {
+        let gate = WriterGate::new();
+        assert!(gate.poisoned().is_none());
+        gate.poison("first");
+        gate.poison("second");
+        assert_eq!(gate.poisoned(), Some("first"));
     }
 
     #[tokio::test]

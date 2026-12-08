@@ -41,7 +41,8 @@ pub async fn send_subscription_update(
     filter: Option<String>,
     log_prefix: &str,
 ) {
-    match session.execute(query).await {
+    // Not the client's transaction read (#6910): see `execute_subscription_query`.
+    match session.execute_subscription_query(query).await {
         Ok(ExecutionResult::Select { rows, columns }) => {
             // Build filter if present
             let filter_opt = filter.as_ref().and_then(|f| {

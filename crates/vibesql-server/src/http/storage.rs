@@ -338,6 +338,16 @@ async fn delete_blob(
 
     debug!("Deleting blob: {}", id);
 
+    // Become the writer *before* deleting the bytes (#6910 review): a busy
+    // refusal must leave both the bytes and the metadata in place, never
+    // metadata pointing at deleted bytes. The database lock itself is taken
+    // only for the metadata delete, so readers are not held up by the
+    // backend I/O.
+    let permit = match crate::writer::acquire_default(&state.db).await {
+        Ok(permit) => permit,
+        Err(e) => return execution_error_response(&e.into()),
+    };
+
     if let Err(e) = state.blob_service.delete_bytes(&id).await {
         error!("Failed to delete blob {}: {}", id, e);
         return (
@@ -348,12 +358,10 @@ async fn delete_blob(
     }
 
     {
-        let mut db = match crate::writer::autocommit_write(&state.db).await {
-            Ok(db) => db,
-            Err(e) => return execution_error_response(&e.into()),
-        };
+        let mut db = state.db.write().await;
         state.blob_service.delete_metadata(&mut db, &id);
     }
+    drop(permit);
     if let Err(e) = crate::persistence::sync_shared_database(&state.db).await {
         error!("Failed to persist deletion of blob {}: {}", id, e);
         return (
@@ -828,6 +836,49 @@ mod tests {
         let metadata_after_delete_response =
             router.oneshot(metadata_after_delete_request).await.unwrap();
         assert_eq!(metadata_after_delete_response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// #6910 review: a DELETE refused because another session holds the
+    /// writer lock (409) must leave the blob intact — bytes and metadata —
+    /// instead of deleting the bytes and then failing on the metadata.
+    #[tokio::test]
+    async fn test_busy_delete_leaves_blob_intact() {
+        let state = create_test_state();
+        let db = state.db.clone();
+        let router = router_for(state);
+        let upload = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header("content-type", "text/plain")
+            .body(Body::from("keep me"))
+            .unwrap();
+        let response = router.clone().oneshot(upload).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let uploaded: BlobUploadResponse = serde_json::from_slice(&body).unwrap();
+
+        db.writer_gate().set_busy_timeout_ms(20);
+        let held = db.writer_gate().acquire().await;
+        let delete = || {
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/{}", uploaded.id))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = router.clone().oneshot(delete()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        drop(held);
+
+        let download = Request::builder()
+            .method("GET")
+            .uri(format!("/{}", uploaded.id))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(download).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "the bytes must survive a busy DELETE");
+        let response = router.oneshot(delete()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
     /// Regression test for PR #6446's review finding (and #6448): an upload

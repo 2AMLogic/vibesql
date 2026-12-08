@@ -119,6 +119,39 @@ pub struct ConnectionHandler {
     replication: Option<Arc<crate::replication::ReplicationHandle>>,
 }
 
+/// Idle time before the first TCP keepalive probe on a client socket.
+const KEEPALIVE_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// Interval between keepalive probes (where the platform supports it).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Enable TCP keepalive on a pgwire client socket (#6910 review): a client
+/// whose host vanished (no FIN/RST) is eventually detected, its connection
+/// ends, and its open transaction is rolled back, releasing the database's
+/// single-writer lock instead of holding it until the OS gives up (hours).
+fn enable_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_TIME);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let keepalive = keepalive.with_interval(KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_sockets_get_tcp_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        assert!(!socket2::SockRef::from(&server_side).keepalive().unwrap());
+        enable_keepalive(&server_side).unwrap();
+        assert!(socket2::SockRef::from(&server_side).keepalive().unwrap());
+    }
+}
+
 impl ConnectionHandler {
     /// Create a new connection handler
     #[allow(clippy::too_many_arguments)]
@@ -151,6 +184,9 @@ impl ConnectionHandler {
         // wire-protocol socket did not.
         if let Err(e) = stream.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY on client connection from {}: {}", peer_addr, e);
+        }
+        if let Err(e) = enable_keepalive(&stream) {
+            warn!("Failed to enable TCP keepalive on client connection from {}: {}", peer_addr, e);
         }
 
         // Split the TCP stream for async select! usage

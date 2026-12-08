@@ -496,9 +496,20 @@ and proposed through consensus at `COMMIT`.
   That is READ UNCOMMITTED for other sessions' reads and for read-only transactions. A
   transaction that writes cannot commit writes based on such a read, because the read-then-write
   rule fails it. A session always sees its own uncommitted changes.
+- **A failed `COMMIT`.** In durable mode, a `COMMIT` whose WAL fsync fails has usually already
+  committed: the changes are applied, visible, and cannot be rolled back. It fails with SQLSTATE
+  `58030` and the message "COMMIT applied but durability could not be confirmed". The
+  transaction has ended and the writer lock is released, so do not retry it blindly. Only if the
+  storage layer refused the commit before applying it does the transaction stay open, with the
+  lock held, so you can fix it or `ROLLBACK`.
 - **Disconnects and HTTP.** A session that disconnects while it is the writer has its transaction
-  rolled back before the lock is released. HTTP requests are single autocommit statements and
-  reject transaction control.
+  rolled back before the lock is released. pgwire sockets use TCP keepalive (first probe after
+  60 s idle), so a client whose host vanished is eventually detected and its transaction rolled
+  back. HTTP requests are single autocommit statements and reject transaction control.
+- **A rollback that fails.** If a transaction cannot be rolled back (the rollback is retried
+  once), the writer lock is never released over it. Writes to that database are then disabled and
+  fail with SQLSTATE `55000`, while reads still work. This is logged as an error. Restart the
+  server to recover: crash recovery discards the unfinished transaction.
 
 ## Minimal Configuration
 

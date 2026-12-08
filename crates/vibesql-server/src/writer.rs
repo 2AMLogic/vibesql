@@ -92,8 +92,95 @@ pub fn busy_snapshot_error() -> SqlError {
     )
 }
 
+/// SQLSTATE `55000` (`object_not_in_prerequisite_state`): writes to this
+/// database are disabled because a writer's transaction could not be rolled
+/// back (see [`rollback_then_release`]). Reads still work; restart the
+/// server to recover (crash recovery discards the unterminated transaction).
+pub const SQLSTATE_WRITES_DISABLED: &str = "55000";
+
+/// The error for a write to a database whose writer gate is poisoned.
+pub fn writes_disabled_error(reason: &str) -> SqlError {
+    SqlError::new(
+        SQLSTATE_WRITES_DISABLED,
+        format!(
+            "writes to this database are disabled: {reason}. Nothing was applied. Reads still \
+             work; restart the server to recover"
+        ),
+    )
+}
+
+/// Refuse a write if `db`'s writer gate is poisoned.
+pub fn check_writable(db: &SharedDatabase) -> Result<(), SqlError> {
+    match db.writer_gate().poisoned() {
+        Some(reason) => Err(writes_disabled_error(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Roll back `db`'s open storage transaction (if any), then release the
+/// writer's `permit`. The rollback is retried once; if it still fails, the
+/// gate is **poisoned** and the permit leaked, so the gate is never released
+/// over an open storage transaction and no later write — from any session —
+/// can join it. Returns whether the permit was released. `context` names the
+/// transaction, e.g. "a transaction abandoned by a closed session".
+pub fn rollback_then_release(
+    db: &mut impl RollbackTarget,
+    permit: WriterPermit,
+    context: &str,
+) -> bool {
+    if db.in_transaction() {
+        let mut result = db.rollback_transaction();
+        if result.is_err() && db.in_transaction() {
+            tracing::warn!("{context}: rollback failed, retrying once: {:?}", result);
+            result = db.rollback_transaction();
+        }
+        match result {
+            Ok(()) => tracing::info!("rolled back {context}"),
+            Err(e) if db.in_transaction() => {
+                let reason = format!("could not roll back {context} ({e})");
+                tracing::error!(
+                    "{reason}; DISABLING WRITES to this database (the writer lock stays held so \
+                     no write can join the open transaction); restart the server to recover"
+                );
+                permit.gate().poison(reason);
+                std::mem::forget(permit);
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!("{context}: rollback reported {e}, but no transaction is open")
+            }
+        }
+    }
+    drop(permit);
+    true
+}
+
+/// The storage transaction API [`rollback_then_release`] needs (a trait so
+/// tests can inject a failing rollback, which a real `Database` practically
+/// never produces).
+pub trait RollbackTarget {
+    fn in_transaction(&self) -> bool;
+    fn rollback_transaction(&mut self) -> Result<(), vibesql_storage::StorageError>;
+}
+
+impl RollbackTarget for Database {
+    fn in_transaction(&self) -> bool {
+        Database::in_transaction(self)
+    }
+    fn rollback_transaction(&mut self) -> Result<(), vibesql_storage::StorageError> {
+        Database::rollback_transaction(self)
+    }
+}
+
+/// Wait up to `db`'s default busy timeout for its writer lock.
+pub async fn acquire_default(db: &SharedDatabase) -> Result<WriterPermit, SqlError> {
+    let timeout = Duration::from_millis(db.writer_gate().busy_timeout_ms());
+    acquire(db, timeout).await
+}
+
 /// Wait up to `timeout` for `db`'s writer lock.
 pub async fn acquire(db: &SharedDatabase, timeout: Duration) -> Result<WriterPermit, SqlError> {
+    check_writable(db)?;
     let gate = db.writer_gate();
     if let Some(permit) = gate.try_acquire() {
         return Ok(permit);
@@ -109,6 +196,7 @@ pub async fn acquire(db: &SharedDatabase, timeout: Duration) -> Result<WriterPer
 /// (the gate generation observed before the transaction's first read).
 /// Never waits — waiting could only end in the same refusal.
 pub fn upgrade(db: &SharedDatabase, read_generation: u64) -> Result<WriterPermit, SqlError> {
+    check_writable(db)?;
     let permit = db.writer_gate().try_acquire().ok_or_else(busy_snapshot_error)?;
     if permit.gate().generation() != read_generation {
         return Err(busy_snapshot_error());
@@ -141,8 +229,7 @@ impl std::ops::DerefMut for AutocommitWrite<'_> {
 /// [`crate::session::Session`] (e.g. blob metadata). Release before the
 /// durability barrier so concurrent writers share fsyncs.
 pub async fn autocommit_write(db: &SharedDatabase) -> Result<AutocommitWrite<'_>, SqlError> {
-    let timeout = Duration::from_millis(db.writer_gate().busy_timeout_ms());
-    let permit = acquire(db, timeout).await?;
+    let permit = acquire_default(db).await?;
     let guard = db.write().await;
     debug_assert!(!guard.in_transaction(), "a storage transaction is open without a writer");
     Ok(AutocommitWrite { guard, _permit: permit })
@@ -222,6 +309,60 @@ mod tests {
         assert_eq!(upgrade(&db, read_gen).unwrap_err().code, SQLSTATE_BUSY);
         // A fresh read after that is fine.
         upgrade(&db, db.writer_gate().generation()).unwrap();
+    }
+
+    /// A storage transaction whose rollback fails `failures` times.
+    struct FlakyTxn {
+        open: bool,
+        failures: usize,
+    }
+
+    impl RollbackTarget for FlakyTxn {
+        fn in_transaction(&self) -> bool {
+            self.open
+        }
+        fn rollback_transaction(&mut self) -> Result<(), vibesql_storage::StorageError> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(vibesql_storage::StorageError::TransactionError("injected".into()));
+            }
+            self.open = false;
+            Ok(())
+        }
+    }
+
+    /// #6910 review: a rollback that fails once is retried, and the gate is
+    /// released only after it succeeded.
+    #[tokio::test]
+    async fn rollback_then_release_retries_once() {
+        let db = db();
+        let permit = acquire(&db, DEFAULT_BUSY_TIMEOUT).await.unwrap();
+        let mut txn = FlakyTxn { open: true, failures: 1 };
+        assert!(rollback_then_release(&mut txn, permit, "test"));
+        assert!(!txn.open);
+        assert!(!db.writer_gate().is_held());
+        assert!(db.writer_gate().poisoned().is_none());
+    }
+
+    /// #6910 review: a rollback that keeps failing never releases the gate
+    /// over the open transaction; writes are refused (55000) from then on,
+    /// immediately rather than after a busy wait, while reads still work.
+    #[tokio::test]
+    async fn failed_rollback_poisons_the_gate_and_refuses_writes() {
+        let db = db();
+        let permit = acquire(&db, DEFAULT_BUSY_TIMEOUT).await.unwrap();
+        let mut txn = FlakyTxn { open: true, failures: 2 };
+        assert!(!rollback_then_release(&mut txn, permit, "test"));
+        assert!(txn.open);
+        assert!(db.writer_gate().is_held(), "the gate must stay held over the open transaction");
+        assert!(db.writer_gate().poisoned().is_some());
+        let started = Instant::now();
+        let err = acquire(&db, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(err.code, SQLSTATE_WRITES_DISABLED);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(upgrade(&db, 0).unwrap_err().code, SQLSTATE_WRITES_DISABLED);
+        assert_eq!(autocommit_write(&db).await.err().unwrap().code, SQLSTATE_WRITES_DISABLED);
+        db.query("SELECT 1").await.unwrap();
     }
 
     #[tokio::test]

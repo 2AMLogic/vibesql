@@ -4,7 +4,7 @@ use anyhow::Result;
 use vibesql_consensus::{QueryResult, TxnEntry};
 use vibesql_executor::{
     CursorExecutor, CursorStore, FetchResult as CursorFetchResult, PreparedStatement,
-    PreparedStatementCache, PreparedStatementCacheStats,
+    PreparedStatementCache, PreparedStatementCacheStats, WriterPermit,
 };
 use vibesql_types::SqlValue;
 
@@ -364,9 +364,9 @@ impl Session {
         }
         if let Some(permit) = self.writer.take() {
             // Roll back *before* releasing the lock: the next writer must
-            // never find this session's transaction open.
-            rollback_abandoned_transaction(&self.db).await;
-            drop(permit);
+            // never find this session's transaction open (if the rollback
+            // fails, the lock is never released and writes are disabled).
+            rollback_abandoned_transaction(&self.db, permit).await;
         }
     }
 
@@ -394,6 +394,9 @@ impl Session {
     /// rollback snapshot contains every write acknowledged so far — a later
     /// `ROLLBACK` undoes this session's changes and nothing else.
     async fn prepare_write(&mut self) -> Result<()> {
+        // A poisoned gate (a transaction that could not be rolled back) refuses
+        // every write, including from the session that still holds the gate.
+        crate::writer::check_writable(&self.db)?;
         if self.writer.is_none() {
             let permit = match self.txn_read_generation {
                 Some(read_generation) => crate::writer::upgrade(&self.db, read_generation)?,
@@ -437,6 +440,7 @@ impl Session {
         // can hold the database lock (and neither opens a transaction); do
         // not wait on them — shutdown keeps its lock until the process exits.
         let stray = self.db.as_arc().try_read().map(|db| db.in_transaction()).unwrap_or(false);
+        let Some(permit) = self.writer.take() else { return };
         if stray {
             let mut db = self.db.write().await;
             if db.in_transaction() {
@@ -444,15 +448,18 @@ impl Session {
                     "a storage transaction was left open by an autocommit statement; rolling it \
                      back before releasing the writer lock"
                 );
-                if let Err(e) = db.rollback_transaction() {
-                    tracing::error!("failed to roll back the stray transaction: {e}");
-                    // Keep the lock: releasing it would expose the open
-                    // transaction to other sessions' writes.
-                    return;
-                }
             }
+            // On failure the permit is kept forever and writes are disabled
+            // for every session, this one included: no later autocommit
+            // write can join the stray transaction.
+            crate::writer::rollback_then_release(
+                &mut *db,
+                permit,
+                "a storage transaction left open by an autocommit statement",
+            );
+            return;
         }
-        self.writer = None;
+        drop(permit);
     }
 
     /// Whether this session routes statements through consensus.
@@ -560,6 +567,27 @@ impl Session {
 
         // For non-parameterized queries, execute directly from cached AST
         self.execute_statement(prepared.statement()).await
+    }
+
+    /// Execute a subscription's query (initial result or refresh) on behalf
+    /// of the server, not as part of the client's transaction.
+    ///
+    /// A `SELECT` run this way is not recorded as the session's transaction
+    /// read (#6910 review): a subscription refresh fires whenever *anyone*
+    /// writes, so counting it would make a deferred transaction that never
+    /// read anything fail its first write with a spurious busy error. Any
+    /// other statement runs exactly like [`Self::execute`].
+    pub async fn execute_subscription_query(&mut self, sql: &str) -> Result<ExecutionResult> {
+        let is_select = self
+            .stmt_cache
+            .get_or_prepare(sql)
+            .is_ok_and(|p| matches!(p.statement(), vibesql_ast::Statement::Select(_)));
+        let read_generation = self.txn_read_generation;
+        let result = self.execute(sql).await;
+        if is_select {
+            self.txn_read_generation = read_generation;
+        }
+        result
     }
 
     /// Execute a SQL query with parameters (convenience method)
@@ -1672,8 +1700,17 @@ impl Session {
     /// Commit the current transaction
     ///
     /// Commits the session's storage transaction (if it wrote) and releases
-    /// the writer lock. If the storage commit fails, the transaction stays
-    /// open (and the lock held) so the client can fix it or `ROLLBACK`.
+    /// the writer lock.
+    ///
+    /// A failed storage commit is classified by whether the storage
+    /// transaction is still open afterwards (#6910 review):
+    /// - **Still open** (the commit was refused before it applied): the transaction stays open and
+    ///   the lock held, so the client can fix it or `ROLLBACK`.
+    /// - **Gone** (the usual case: `commit_transaction` ends the transaction and logs its commit
+    ///   *before* the durable-mode `fsync`, so the failure was the sync): the changes are applied
+    ///   and cannot be rolled back. The session's transaction ends, the lock is released, and the
+    ///   error is SQLSTATE `58030` saying so — never a state where a later `ROLLBACK` would falsely
+    ///   report undoing applied rows, or a retry would apply them twice.
     pub async fn commit(&mut self) -> Result<ExecutionResult> {
         if !self.txn_manager.in_transaction() {
             return Err(anyhow::anyhow!(
@@ -1684,8 +1721,23 @@ impl Session {
         if self.writer.is_some() {
             let mut db = self.db.write().await;
             if db.in_transaction() {
-                db.commit_transaction()
-                    .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {}", e))?;
+                if let Err(e) = db.commit_transaction() {
+                    if db.in_transaction() {
+                        return Err(anyhow::anyhow!("Failed to commit transaction: {}", e));
+                    }
+                    drop(db);
+                    self.end_transaction();
+                    return Err(SqlError::new(
+                        crate::persistence::SQLSTATE_IO_ERROR,
+                        format!(
+                            "COMMIT applied but durability could not be confirmed: {e}. The \
+                             transaction's changes are applied and visible and can no longer be \
+                             rolled back, but they may not survive a crash; the transaction has \
+                             ended. Do not retry it blindly"
+                        ),
+                    )
+                    .into());
+                }
             }
         }
         self.end_transaction();
@@ -1791,18 +1843,17 @@ impl Session {
 /// Called only by the session that holds the database's writer lock, before
 /// it releases the lock: only the writer can have opened the storage
 /// transaction, so an open one is the abandoned session's.
-async fn rollback_abandoned_transaction(db: &SharedDatabase) {
+///
+/// The permit is released only after a successful rollback; if the rollback
+/// fails, writes to the database are disabled and the permit is kept
+/// forever ([`crate::writer::rollback_then_release`]).
+async fn rollback_abandoned_transaction(db: &SharedDatabase, permit: WriterPermit) {
     let mut guard = db.write().await;
-    rollback_abandoned_locked(&mut guard);
+    rollback_abandoned_locked(&mut guard, permit);
 }
 
-fn rollback_abandoned_locked(db: &mut vibesql_storage::Database) {
-    if db.in_transaction() {
-        match db.rollback_transaction() {
-            Ok(()) => tracing::info!("rolled back a transaction abandoned by a closed session"),
-            Err(e) => tracing::error!("failed to roll back an abandoned transaction: {e}"),
-        }
-    }
+fn rollback_abandoned_locked(db: &mut vibesql_storage::Database, permit: WriterPermit) {
+    crate::writer::rollback_then_release(db, permit, "a transaction abandoned by a closed session");
 }
 
 impl Drop for Session {
@@ -1818,14 +1869,9 @@ impl Drop for Session {
         // then release the writer lock.
         let db = self.db.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                rollback_abandoned_transaction(&db).await;
-                drop(permit);
-            });
+            handle.spawn(async move { rollback_abandoned_transaction(&db, permit).await });
         } else if let Ok(mut guard) = db.as_arc().try_write() {
-            rollback_abandoned_locked(&mut guard);
-            drop(guard);
-            drop(permit);
+            rollback_abandoned_locked(&mut guard, permit);
         } else {
             // Fail closed: keep the database's writer lock rather than let
             // other sessions write into a transaction that may still be open.
@@ -2164,6 +2210,118 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("dropping a session must roll back its open transaction");
+    }
+
+    /// A WAL sink whose fsync fails on demand.
+    struct FailingSyncSink {
+        inner: std::io::Cursor<Vec<u8>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::io::Write for FailingSyncSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut self.inner, buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for FailingSyncSink {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    impl vibesql_storage::wal::WalSink for FailingSyncSink {
+        fn sync_durable(&mut self) -> std::io::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected fsync failure"));
+            }
+            Ok(())
+        }
+        fn provides_durable_sync(&self) -> bool {
+            true
+        }
+    }
+
+    /// #6910 review (HIGH): in durable mode a COMMIT whose fsync fails has
+    /// already committed (storage ends the transaction and logs the commit
+    /// before syncing). The session must not keep a phantom transaction: the
+    /// error is 58030 "applied but durability could not be confirmed", the
+    /// writer lock is released, a later ROLLBACK does not claim to undo the
+    /// rows, and nothing is applied twice.
+    #[tokio::test]
+    async fn test_commit_sync_failure_reports_applied_and_ends_transaction() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink =
+            FailingSyncSink { inner: std::io::Cursor::new(Vec::new()), fail: Arc::clone(&fail) };
+        let config = vibesql_storage::wal::PersistenceConfig {
+            durability_mode: vibesql_storage::wal::DurabilityMode::Durable,
+            ..Default::default()
+        };
+        let engine = vibesql_storage::wal::PersistenceEngine::with_writer(sink, config).unwrap();
+        let mut database = Database::new();
+        database.enable_persistence(engine);
+        let db = SharedDatabase::new(database);
+
+        let mut s = Session::new("t".into(), "u".into(), db.clone());
+        s.execute("CREATE TABLE t (id INT)").await.unwrap();
+        s.execute("BEGIN").await.unwrap();
+        s.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = s.execute("COMMIT").await.unwrap_err();
+        let sql = err.downcast_ref::<SqlError>().expect("structured error");
+        assert_eq!(sql.code, crate::persistence::SQLSTATE_IO_ERROR, "{err:#}");
+        assert!(sql.message.contains("COMMIT applied"), "{}", sql.message);
+        assert!(!s.in_transaction(), "the transaction has ended");
+        assert!(!s.holds_writer_lock() && !db.writer_gate().is_held());
+        assert!(!db.read().await.in_transaction());
+        assert!(s.execute("ROLLBACK").await.is_err(), "no false rollback acknowledgement");
+        assert_eq!(
+            ids(s.execute("SELECT id FROM t").await.unwrap()),
+            vec![SqlValue::Integer(1)],
+            "the committed row stays, exactly once"
+        );
+    }
+
+    /// #6910 review: subscription refreshes are not the client's transaction
+    /// read, so a deferred transaction that never read can still become the
+    /// writer after another session wrote.
+    #[tokio::test]
+    async fn test_subscription_query_is_not_a_transaction_read() {
+        let db = create_shared_db();
+        let mut a = Session::new("t".into(), "u".into(), db.clone());
+        let mut b = Session::new("t".into(), "u".into(), db.clone());
+        a.execute("CREATE TABLE t (id INT)").await.unwrap();
+        a.execute("BEGIN").await.unwrap();
+        a.execute_subscription_query("SELECT id FROM t").await.unwrap();
+        b.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        a.execute_subscription_query("SELECT id FROM t").await.unwrap();
+        a.execute("INSERT INTO t VALUES (2)").await.expect("no spurious busy error");
+        a.execute("COMMIT").await.unwrap();
+
+        // A real read in the transaction still counts.
+        a.execute("BEGIN").await.unwrap();
+        a.execute("SELECT id FROM t").await.unwrap();
+        b.execute("INSERT INTO t VALUES (3)").await.unwrap();
+        let err = a.execute("INSERT INTO t VALUES (4)").await.unwrap_err();
+        assert_eq!(busy_code(&err), Some(crate::writer::SQLSTATE_BUSY));
+    }
+
+    /// #6910 review: once a writer's transaction could not be rolled back
+    /// (gate poisoned), every write is refused — no autocommit write can join
+    /// the stray transaction — while reads keep working.
+    #[tokio::test]
+    async fn test_poisoned_gate_refuses_writes_but_not_reads() {
+        let db = create_shared_db();
+        let mut s = Session::new("t".into(), "u".into(), db.clone());
+        s.execute("CREATE TABLE t (id INT)").await.unwrap();
+        db.writer_gate().poison("test");
+        let err = s.execute("INSERT INTO t VALUES (1)").await.unwrap_err();
+        assert_eq!(busy_code(&err), Some(crate::writer::SQLSTATE_WRITES_DISABLED), "{err:#}");
+        assert!(ids(s.execute("SELECT id FROM t").await.unwrap()).is_empty());
     }
 
     /// An implicit savepoint transaction (SAVEPOINT outside BEGIN) holds the
