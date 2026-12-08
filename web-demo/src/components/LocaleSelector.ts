@@ -9,12 +9,13 @@ interface LocaleSelectorState {
 }
 
 /**
- * Locale selector component - dropdown for language selection
+ * Nocturnal monospace locale selector dropdown
  */
 export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
   private localeSystem: Locale
   private unsubscribeLocale: (() => void) | null = null
   private unsubscribeI18n: (() => void) | null = null
+  private boundDocClick: (event: MouseEvent) => void
 
   constructor(localeSystem: Locale) {
     super('#locale-selector', {
@@ -23,19 +24,17 @@ export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
       isOpen: false,
     })
     this.localeSystem = localeSystem
+    this.boundDocClick = this.handleDocumentClick.bind(this)
 
-    // Subscribe to locale changes
     this.unsubscribeLocale = localeSystem.onChange(locale => {
       this.setState({ currentLocale: locale })
     })
 
-    // Re-render when i18n changes to update translations
     this.unsubscribeI18n = onI18nChange(() => {
       this.render()
     })
 
-    // Close dropdown when clicking outside
-    document.addEventListener('click', this.handleDocumentClick.bind(this))
+    document.addEventListener('click', this.boundDocClick)
   }
 
   destroy(): void {
@@ -45,7 +44,7 @@ export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
     if (this.unsubscribeI18n) {
       this.unsubscribeI18n()
     }
-    document.removeEventListener('click', this.handleDocumentClick.bind(this))
+    document.removeEventListener('click', this.boundDocClick)
   }
 
   private handleDocumentClick(event: MouseEvent): void {
@@ -64,41 +63,27 @@ export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
     this.setState({ isOpen: false })
   }
 
-  private getGlobeIcon(): string {
-    return `
-      <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"></path>
-      </svg>
-    `
-  }
-
-  private getCheckIcon(): string {
-    return `
-      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
-      </svg>
-    `
-  }
-
   protected render(): void {
     const { currentLocale, supported, isOpen } = this.state
     const currentLocaleInfo = supported.find(l => l.code === currentLocale)
+    const shortCode = currentLocale.split('-')[0].toUpperCase()
 
     this.element.innerHTML = `
       <div class="relative">
         <button
           id="locale-toggle-btn"
-          class="p-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-600 transition-all focus:outline-none focus:ring-2 focus:ring-blue-500 dark:focus:ring-blue-400"
+          type="button"
+          class="hard-cut rounded border border-night-700 bg-night-800/80 px-2 py-1 font-mono text-xs text-fog-400 hover:border-neon-cyan-dim hover:text-neon-cyan"
           aria-label="${this.escapeHtml(t('locale-select'))}"
           aria-haspopup="listbox"
           aria-expanded="${isOpen}"
           title="${this.escapeHtml(currentLocaleInfo?.nativeName ?? currentLocale)}"
         >
-          ${this.getGlobeIcon()}
+          [${this.escapeHtml(shortCode)}]
         </button>
         <div
           id="locale-dropdown"
-          class="${isOpen ? '' : 'hidden'} absolute right-0 mt-2 w-56 rounded-lg shadow-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 py-1 z-50"
+          class="${isOpen ? '' : 'hidden'} absolute right-0 mt-1.5 w-52 max-h-72 overflow-y-auto rounded border border-night-700 bg-night-800 py-1 shadow-2xl z-50"
           role="listbox"
           aria-label="Language selection"
         >
@@ -106,20 +91,16 @@ export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
             .map(
               locale => `
             <button
-              class="locale-option w-full px-4 py-2 text-left flex items-center justify-between hover:bg-gray-100 dark:hover:bg-gray-700 ${
-                locale.code === currentLocale
-                  ? 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400'
-                  : 'text-gray-700 dark:text-gray-200'
+              type="button"
+              class="locale-option hard-cut w-full px-3 py-1.5 text-left flex items-center justify-between font-mono text-xs hover:bg-night-900 ${
+                locale.code === currentLocale ? 'text-neon-cyan' : 'text-fog-200'
               }"
               data-locale="${locale.code}"
               role="option"
               aria-selected="${locale.code === currentLocale}"
             >
-              <span class="flex flex-col">
-                <span class="font-medium">${this.escapeHtml(locale.nativeName)}</span>
-                <span class="text-xs text-gray-500 dark:text-gray-400">${this.escapeHtml(locale.name)}</span>
-              </span>
-              ${locale.code === currentLocale ? this.getCheckIcon() : ''}
+              <span>${this.escapeHtml(locale.nativeName)}</span>
+              <span class="text-[10px] text-fog-400">${this.escapeHtml(locale.code)}</span>
             </button>
           `
             )
@@ -128,7 +109,6 @@ export class LocaleSelectorComponent extends Component<LocaleSelectorState> {
       </div>
     `
 
-    // Setup click handlers
     const toggleBtn = this.element.querySelector('#locale-toggle-btn')
     if (toggleBtn) {
       toggleBtn.addEventListener('click', event => {

@@ -2,12 +2,14 @@ import type {
   Database as DatabaseInterface,
   QueryResult,
   ExecuteResult,
+  StatementOutput,
+  ExplainOutput,
   TableSchema,
   WasmModule,
 } from './types'
 
 const MISSING_BINDINGS_MESSAGE =
-  'WASM bindings are not available. Generate them with `wasm-pack build --target web --out-dir web-demo/public/pkg`.'
+  'WASM bindings are not available. Generate them with `./scripts/build-wasm.sh`.'
 
 class FallbackDatabase implements DatabaseInterface {
   execute(_sql: string): ExecuteResult {
@@ -15,6 +17,14 @@ class FallbackDatabase implements DatabaseInterface {
   }
 
   query(_sql: string): QueryResult {
+    throw new Error(MISSING_BINDINGS_MESSAGE)
+  }
+
+  run(_sql: string): StatementOutput[] {
+    throw new Error(MISSING_BINDINGS_MESSAGE)
+  }
+
+  explain(_sql: string): ExplainOutput {
     throw new Error(MISSING_BINDINGS_MESSAGE)
   }
 

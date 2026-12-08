@@ -1,46 +1,39 @@
 /**
- * Footer Component
- *
- * Reusable footer with optional build timestamp display
+ * Nocturnal Footer Component — 2AM Logic origin-proof exhibit attribution + build timestamp
  */
 
-import { setBuildTimestamp } from '../utils/build-timestamp';
+import { setBuildTimestamp } from '../utils/build-timestamp'
 
 export class FooterComponent {
   constructor(showTimestamp: boolean = true) {
     if (showTimestamp) {
-      // Wait for DOM to be ready
       if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => {
-          setBuildTimestamp();
-        });
+          setBuildTimestamp()
+        })
       } else {
-        setBuildTimestamp();
+        setBuildTimestamp()
       }
     }
   }
 
-  /**
-   * Inject footer HTML into a container
-   * Useful if footer needs to be dynamically rendered
-   */
   static render(showTimestamp: boolean = true): HTMLElement {
-    const footer = document.createElement('footer');
-    footer.className = 'mt-12 text-center text-sm text-gray-500 dark:text-gray-400 pb-6' +
-      (showTimestamp ? ' space-y-1' : '');
+    const footer = document.createElement('footer')
+    footer.className =
+      'mx-auto max-w-7xl px-4 py-8 mt-12 border-t border-night-700 text-xs font-mono text-fog-400 flex flex-wrap items-center justify-between gap-4'
 
-    const tagline = document.createElement('p');
-    tagline.setAttribute('data-i18n', 'footer-tagline');
-    tagline.textContent = 'VibeSQL - SQL:1999 Database in WebAssembly';
-    footer.appendChild(tagline);
+    const attribution = document.createElement('p')
+    attribution.innerHTML =
+      'An origin-proof exhibit from <a href="https://2amlogic.com" target="_blank" rel="noopener noreferrer" class="text-neon-orange hover:text-neon-cyan hover:underline">2AM Logic</a>'
+    footer.appendChild(attribution)
 
     if (showTimestamp) {
-      const timestamp = document.createElement('p');
-      timestamp.id = 'build-timestamp';
-      timestamp.className = 'text-xs text-gray-400 dark:text-gray-500';
-      footer.appendChild(timestamp);
+      const timestamp = document.createElement('p')
+      timestamp.id = 'build-timestamp'
+      timestamp.className = 'text-xs text-fog-400'
+      footer.appendChild(timestamp)
     }
 
-    return footer;
+    return footer
   }
 }

@@ -239,7 +239,7 @@ impl SelectExecutor<'_> {
         super::validation::validate_group_by_window_misuse(stmt)?;
 
         #[cfg(feature = "profile-q6")]
-        let execute_start = std::time::Instant::now();
+        let execute_start = instant::Instant::now();
 
         // Reset arena and clear pointer-based caches for fresh query execution (only at top level)
         // The subquery hash cache uses pointer-based keys which become invalid when ASTs are
@@ -310,7 +310,7 @@ impl SelectExecutor<'_> {
         // - Adds DISTINCT to uncorrelated IN subqueries to reduce duplicate processing
         // This works in conjunction with Phase 1 (HashSet optimization, #2136)
         #[cfg(feature = "profile-q6")]
-        let optimizer_start = std::time::Instant::now();
+        let optimizer_start = instant::Instant::now();
 
         let optimized_stmt = crate::optimizer::rewrite_subquery_optimizations(stmt);
 
@@ -918,7 +918,7 @@ impl SelectExecutor<'_> {
         // See issue #4367.
 
         #[cfg(feature = "profile-q6")]
-        let _execute_ctes_start = std::time::Instant::now();
+        let _execute_ctes_start = instant::Instant::now();
 
         // Check if native columnar is enabled via feature flag or env var
         let native_columnar_enabled =
@@ -1327,7 +1327,7 @@ impl SelectExecutor<'_> {
         F: FnOnce() -> P,
     {
         #[cfg(feature = "profile-q6")]
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
 
         // Check query complexity - pipelines don't support all features
         let has_aggregates = self.has_aggregates(&stmt.select_list) || stmt.having.is_some();

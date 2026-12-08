@@ -1445,7 +1445,7 @@ impl Database {
         table_name: &str,
         pk_values: &[vibesql_types::SqlValue],
     ) -> Result<bool, StorageError> {
-        use std::time::Instant;
+        use instant::Instant;
 
         // Check if profiling is enabled
         let profile = std::env::var("DELETE_PROFILE").is_ok();

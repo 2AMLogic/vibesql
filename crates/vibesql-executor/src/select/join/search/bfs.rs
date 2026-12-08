@@ -24,7 +24,7 @@ impl JoinOrderContext {
     /// with intelligent pruning to manage memory usage. Supports time-bounded search
     /// that will terminate gracefully if time budget is exceeded.
     pub(super) fn find_optimal_order_parallel(&self) -> Vec<String> {
-        let start_time = std::time::Instant::now();
+        let start_time = instant::Instant::now();
         let time_budget = std::time::Duration::from_millis(self.config.time_budget_ms);
 
         // Create initial filter state based on table cardinalities

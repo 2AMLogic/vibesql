@@ -65,8 +65,8 @@ See [web-demo/README.md](../../web-demo/README.md) for full development setup.
 ## Documentation
 
 - [API Documentation](https://docs.rs/vibesql-wasm-bindings)
-- [Main VibeSQL Repository](https://github.com/rjwalters/vibesql)
-- [WASM Examples](https://github.com/rjwalters/vibesql/tree/main/examples/wasm)
+- [Main VibeSQL Repository](https://github.com/2AMLogic/vibesql)
+- [WASM Examples](https://github.com/2AMLogic/vibesql/tree/main/examples/wasm)
 
 ## License
 

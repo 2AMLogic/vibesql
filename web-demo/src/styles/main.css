@@ -1,97 +1,268 @@
 @import 'tailwindcss';
 
-/* Enable class-based dark mode (instead of prefers-color-scheme media query) */
+/* Enable class-based dark mode */
 @variant dark (&:where(.dark, .dark *));
 
-/* Define custom theme colors using v4's @theme directive */
+/* 2AM Logic brand tokens — neon on dark charcoal (Twin Peaks meets Teenage Engineering) */
 @theme {
-  --color-primary-light: #3b82f6;
-  --color-primary-dark: #60a5fa;
-  --color-surface-light: #ffffff;
-  --color-surface-dark: #1f2937;
-  --color-foreground: #111827;
-  --color-foreground-light: #111827;
-  --color-foreground-dark: #f9fafb;
-  --color-muted: #6b7280;
-  --color-muted-light: #6b7280;
-  --color-muted-dark: #9ca3af;
-  --color-background: #ffffff;
-  --color-background-light: #ffffff;
-  --color-background-dark: #1f2937;
-  --color-card: #ffffff;
-  --color-card-light: #ffffff;
-  --color-card-dark: #374151;
-  --color-border: #d1d5db;
-  --color-border-light: #d1d5db;
-  --color-border-dark: #4b5563;
+  --color-night-950: #0b0e13;
+  --color-night-900: #10141b;
+  --color-night-800: #161b24;
+  --color-night-700: #232a36;
+  --color-fog-400: #8d97a5;
+  --color-fog-200: #c6cdd6;
+  --color-neon-orange: #ffa028;
+  --color-neon-orange-dim: #cc7d1a;
+  --color-neon-cyan: #3ee0e8;
+  --color-neon-cyan-dim: #2aa8b0;
+  --color-neon-red: #ff4d4d;
+
+  /* Map legacy semantic & Tailwind slate/blue tokens onto the nocturnal palette
+     so Conformance & Benchmark sub-renderers match night-950 / night-800 seamlessly */
+  --color-primary-light: #ffa028;
+  --color-primary-dark: #ffa028;
+  --color-surface-light: #161b24;
+  --color-surface-dark: #161b24;
+  --color-foreground: #c6cdd6;
+  --color-foreground-light: #c6cdd6;
+  --color-foreground-dark: #e6ebf2;
+  --color-muted: #8d97a5;
+  --color-muted-light: #8d97a5;
+  --color-muted-dark: #8d97a5;
+  --color-background: #0b0e13;
+  --color-background-light: #0b0e13;
+  --color-background-dark: #0b0e13;
+  --color-card: #161b24;
+  --color-card-light: #161b24;
+  --color-card-dark: #161b24;
+  --color-border: #232a36;
+  --color-border-light: #232a36;
+  --color-border-dark: #232a36;
+
+  --color-gray-950: #0b0e13;
+  --color-gray-900: #0b0e13;
+  --color-gray-800: #161b24;
+  --color-gray-700: #1c222e;
+  --color-gray-600: #232a36;
+  --color-gray-500: #6e7887;
+  --color-gray-400: #8d97a5;
+  --color-gray-300: #c6cdd6;
+  --color-gray-200: #dce1e8;
+  --color-gray-100: #eef1f5;
+  --color-blue-400: #3ee0e8;
+  --color-blue-500: #3ee0e8;
+  --color-blue-600: #2aa8b0;
 }
 
-/* Custom component classes */
+html {
+  background-color: var(--color-night-950);
+  color: var(--color-fog-200);
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    Helvetica,
+    Arial,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--color-night-950);
+  color: var(--color-fog-200);
+}
+
+/* Neon tube text — glow cast by brand marks onto night-950, never on body prose */
+.neon-orange {
+  color: var(--color-neon-orange);
+  text-shadow:
+    0 0 6px rgb(255 160 40 / 0.9),
+    0 0 24px rgb(255 160 40 / 0.45),
+    0 0 60px rgb(255 160 40 / 0.2);
+}
+
+.neon-cyan {
+  color: var(--color-neon-cyan);
+  text-shadow:
+    0 0 6px rgb(62 224 232 / 0.9),
+    0 0 24px rgb(62 224 232 / 0.4),
+    0 0 56px rgb(62 224 232 / 0.18);
+}
+
+/* Hard-step motion rule: neon cuts, it doesn't fade */
+.hard-cut {
+  transition: none !important;
+}
+
 @layer components {
+  .instrument-panel {
+    background-color: rgb(22 27 36 / 0.82);
+    border: 1px solid var(--color-night-700);
+    border-radius: 0.5rem;
+  }
+
   .sql-editor {
-    @apply border border-gray-300 dark:border-gray-700 rounded-lg shadow-sm;
+    border: 1px solid var(--color-night-700);
+    border-radius: 0.375rem;
+    background-color: var(--color-night-950);
   }
 
   #editor {
-    @apply min-h-[35vh];
+    min-height: 18rem;
   }
 
   #results {
-    @apply min-h-[35vh];
+    min-height: 18rem;
   }
 
+  .btn-execute {
+    background-color: rgb(255 160 40 / 0.14);
+    border: 1px solid var(--color-neon-orange);
+    color: var(--color-neon-orange);
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    padding: 0.5rem 1rem;
+    border-radius: 0.25rem;
+    cursor: pointer;
+  }
+
+  .btn-execute:hover {
+    background-color: var(--color-neon-orange);
+    color: var(--color-night-950);
+  }
+
+  .btn-execute:focus-visible {
+    outline: 1px solid var(--color-neon-cyan);
+    outline-offset: 2px;
+  }
+
+  .btn-primary,
   .button {
-    @apply bg-blue-600 dark:bg-blue-500 text-white px-4 py-2 rounded-lg
-           hover:bg-blue-700 dark:hover:bg-blue-600 transition-colors
-           focus:ring-2 focus:ring-blue-500 focus:outline-none
-           disabled:opacity-50 disabled:cursor-not-allowed;
+    background-color: rgb(255 160 40 / 0.14);
+    border: 1px solid var(--color-neon-orange);
+    color: var(--color-neon-orange);
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.5rem 1rem;
+    border-radius: 0.25rem;
+    cursor: pointer;
   }
 
-  .button.secondary {
-    @apply bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100
-           hover:bg-gray-300 dark:hover:bg-gray-600
-           focus:ring-gray-400;
+  .btn-primary:hover,
+  .button:hover {
+    background-color: var(--color-neon-orange);
+    color: var(--color-night-950);
   }
 
-  .button.small {
-    @apply px-3 py-1 text-sm;
+  .glass-tab {
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    font-size: 0.75rem;
+    letter-spacing: 0.05em;
+    padding: 0.45rem 0.75rem;
+    border: 1px solid var(--color-night-700);
+    background-color: var(--color-night-950);
+    color: var(--color-fog-400);
+    border-radius: 0.25rem;
+    cursor: pointer;
   }
 
-  .btn-primary {
-    @apply bg-primary-light dark:bg-primary-dark text-white px-4 py-2 rounded-lg
-           hover:opacity-90 transition-opacity focus:ring-2 focus:ring-primary-light;
+  .glass-tab:hover {
+    color: var(--color-fog-200);
+    border-color: var(--color-neon-cyan-dim);
+  }
+
+  .glass-tab--active {
+    border-color: var(--color-neon-cyan);
+    background-color: rgb(62 224 232 / 0.1);
+    color: var(--color-neon-cyan);
+  }
+
+  .preset-chip {
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    font-size: 0.72rem;
+    padding: 0.35rem 0.65rem;
+    border: 1px solid var(--color-night-700);
+    background-color: var(--color-night-800);
+    color: var(--color-fog-200);
+    border-radius: 0.25rem;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .preset-chip:hover {
+    border-color: var(--color-neon-orange-dim);
+    color: var(--color-neon-orange);
+  }
+
+  .preset-chip--active {
+    border-color: var(--color-neon-orange);
+    background-color: rgb(255 160 40 / 0.12);
+    color: var(--color-neon-orange);
   }
 
   .results-table {
-    @apply w-full border-collapse text-sm;
+    width: 100%;
+    border-collapse: collapse;
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    font-size: 0.78rem;
   }
 
   .results-table th {
-    @apply bg-gray-100 dark:bg-gray-800 px-4 py-2 text-left font-semibold;
+    background-color: var(--color-night-900);
+    color: var(--color-neon-cyan);
+    border-bottom: 1px solid var(--color-night-700);
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    font-weight: 600;
+    white-space: nowrap;
   }
 
   .results-table td {
-    @apply border-t border-gray-200 dark:border-gray-700 px-4 py-2;
+    border-top: 1px solid rgb(35 42 54 / 0.75);
+    padding: 0.42rem 0.75rem;
+    color: var(--color-fog-200);
+    white-space: pre;
+  }
+
+  .results-table tr:hover td {
+    background-color: rgb(35 42 54 / 0.35);
   }
 
   /* Modal styles */
   .modal-overlay {
-    @apply fixed inset-0 bg-black/50 flex items-center justify-center z-50
-           backdrop-blur-sm;
+    @apply fixed inset-0 bg-black/75 flex items-center justify-center z-50;
   }
 
   .modal-content {
-    @apply bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-2xl w-full mx-4
-           max-h-[90vh] overflow-y-auto;
+    background-color: var(--color-night-800);
+    border: 1px solid var(--color-night-700);
+    @apply rounded-lg shadow-2xl max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto;
   }
 
   .modal-header {
-    @apply flex items-center justify-between p-6 border-b border-gray-200 dark:border-gray-700;
+    border-bottom: 1px solid var(--color-night-700);
+    @apply flex items-center justify-between p-6;
   }
 
   .modal-close {
-    @apply text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200
-           text-3xl leading-none font-light transition-colors;
+    color: var(--color-fog-400);
+    @apply hover:text-white text-3xl leading-none font-light;
   }
 
   .modal-body {
@@ -99,142 +270,38 @@
   }
 
   .modal-footer {
-    @apply flex justify-end gap-3 p-6 border-t border-gray-200 dark:border-gray-700;
-  }
-
-  /* Help modal specific styles */
-  .help-section {
-    @apply space-y-3;
-  }
-
-  .help-section__title {
-    @apply text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3;
-  }
-
-  .help-shortcuts {
-    @apply space-y-2;
-  }
-
-  .help-shortcut {
-    @apply flex items-baseline gap-4;
-  }
-
-  .help-shortcut dt {
-    @apply min-w-[180px] font-mono text-sm;
-  }
-
-  .help-shortcut dd {
-    @apply text-gray-700 dark:text-gray-300;
-  }
-
-  .help-tips {
-    @apply list-disc list-inside space-y-2 text-gray-700 dark:text-gray-300;
-  }
-
-  .help-tips code {
-    @apply bg-gray-100 dark:bg-gray-900 px-1.5 py-0.5 rounded text-sm
-           font-mono text-blue-600 dark:text-blue-400;
+    border-top: 1px solid var(--color-night-700);
+    @apply flex justify-end gap-3 p-6;
   }
 
   kbd {
-    @apply inline-block bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600
-           rounded px-2 py-0.5 text-sm font-mono text-gray-800 dark:text-gray-200
-           shadow-sm;
-  }
-
-  /* Loading Progress Indicator */
-  .loading-progress-overlay {
-    @apply fixed inset-0 bg-white dark:bg-gray-800 flex items-center justify-center z-[100]
-           transition-opacity duration-300;
-  }
-
-  .loading-progress-card {
-    @apply bg-white dark:bg-gray-700 rounded-xl shadow-2xl
-           border border-gray-300 dark:border-gray-600 max-w-md w-full mx-4 p-8;
-  }
-
-  .loading-progress-header {
-    @apply flex items-center justify-between mb-6;
-  }
-
-  .loading-progress-title {
-    @apply text-2xl font-bold text-gray-900 dark:text-gray-100;
-  }
-
-  .loading-progress-percent {
-    @apply text-xl font-semibold text-primary-light dark:text-primary-dark;
-  }
-
-  .loading-progress-bar-container {
-    @apply w-full h-3 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden mb-8;
-  }
-
-  .loading-progress-bar {
-    @apply h-full bg-gradient-to-r from-blue-500 to-blue-600 dark:from-blue-400 dark:to-blue-500
-           transition-all duration-500 ease-out rounded-full;
-  }
-
-  .loading-progress-steps {
-    @apply space-y-4;
-  }
-
-  .loading-progress-step {
-    @apply flex items-center gap-3 text-sm;
-  }
-
-  .loading-progress-step-icon {
-    @apply flex-shrink-0;
-  }
-
-  .loading-progress-step-content {
-    @apply flex-1;
-  }
-
-  .loading-progress-step-label {
-    @apply text-gray-900 dark:text-gray-100 font-medium;
-  }
-
-  .loading-progress-step-error {
-    @apply text-red-500 text-xs mt-1;
-  }
-
-  .loading-progress-step--pending .loading-progress-step-label {
-    @apply text-gray-500 dark:text-gray-400;
-  }
-
-  .loading-progress-step--loading .loading-progress-step-label {
-    @apply text-primary-light dark:text-primary-dark;
-  }
-
-  .loading-progress-step--complete .loading-progress-step-label {
-    @apply text-green-600 dark:text-green-400;
-  }
-
-  .loading-progress-step--error .loading-progress-step-label {
-    @apply text-red-600 dark:text-red-400;
-  }
-
-  .loading-progress-step-spinner {
-    @apply w-4 h-4 border-2 border-primary-light dark:border-primary-dark
-           border-t-transparent rounded-full animate-spin;
-  }
-
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
+    background-color: var(--color-night-950);
+    border: 1px solid var(--color-night-700);
+    color: var(--color-fog-200);
+    @apply inline-block rounded px-2 py-0.5 text-xs font-mono;
   }
 
   /* Benchmark tabs */
   .benchmark-tab {
-    @apply text-muted bg-transparent hover:bg-gray-100 dark:hover:bg-gray-700;
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+      monospace;
+    color: var(--color-fog-400);
+    border: 1px solid var(--color-night-700);
+    background-color: var(--color-night-950);
+  }
+
+  .benchmark-tab:hover {
+    color: var(--color-fog-200);
+    border-color: var(--color-neon-cyan-dim);
   }
 
   .benchmark-tab--active {
-    @apply bg-primary-light dark:bg-primary-dark text-white hover:bg-primary-light dark:hover:bg-primary-dark;
+    border-color: var(--color-neon-orange);
+    background-color: rgb(255 160 40 / 0.14);
+    color: var(--color-neon-orange);
   }
 
-  /* Details/Summary toggle icon rotation */
   details[open] summary svg:last-child {
     transform: rotate(180deg);
   }

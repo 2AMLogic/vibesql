@@ -1,53 +1,59 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title data-i18n="conformance-title">Conformance Report - VibeSQL</title>
+  <title>vibesql — Conformance Report · 2AM Logic</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <!-- Prevent flash of unstyled content by applying theme before page renders -->
-  <script>
-    (function() {
-      const savedTheme = localStorage.getItem('theme');
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const theme = savedTheme ?? (prefersDark ? 'dark' : 'light');
-      if (theme === 'dark') {
-        document.documentElement.classList.add('dark');
-      }
-    })();
-  </script>
 </head>
-<body class="bg-white dark:bg-gray-800">
-  <div id="app" class="min-h-screen bg-white dark:bg-gray-800">
-    <!-- Header -->
-    <header class="bg-white dark:bg-gray-800 shadow-md border-b border-gray-300 dark:border-gray-600">
-      <div class="max-w-7xl mx-auto px-4 py-6">
-        <div class="flex items-center justify-between flex-wrap gap-4">
-          <div>
-            <h1 class="text-4xl font-bold text-primary-light dark:text-primary-dark" data-i18n="conformance-heading">
-              Conformance Report
-            </h1>
-            <p class="text-base text-gray-500 dark:text-gray-400 mt-2" data-i18n="conformance-subtitle">
-              SQL:1999 Standards Compliance Testing
-            </p>
-          </div>
-          <div id="nav-container"></div>
+<body class="bg-night-950 text-fog-200">
+  <div id="app" class="min-h-screen bg-gradient-to-b from-night-950 via-night-900 to-night-950">
+    <!-- Instrument Header -->
+    <header class="border-b border-night-700 bg-night-950/90 backdrop-blur-sm sticky top-0 z-40">
+      <div class="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center flex-wrap gap-3">
+        <div class="flex items-center gap-3">
+          <a href="./" class="font-mono text-2xl font-bold tracking-wider neon-orange">
+            vibesql
+          </a>
+          <span class="inline-block rounded-full border border-neon-cyan-dim/60 px-2.5 py-0.5 font-mono text-xs text-neon-cyan">
+            conformance
+          </span>
         </div>
+        <div id="nav-container"></div>
       </div>
     </header>
 
     <!-- Main Content -->
-    <main id="conformance-content" class="max-w-7xl mx-auto px-4 py-8">
-      <div class="text-center py-12">
-        <div class="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-        <p class="mt-4 text-gray-600 dark:text-gray-400" data-i18n="loading-conformance-report">Loading conformance report...</p>
+    <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+      <section class="instrument-panel p-5">
+        <h1 class="font-mono text-lg text-white">SQL:1999 &amp; SQLLogicTest Conformance</h1>
+        <p class="mt-1 font-mono text-xs text-neon-cyan">
+          739/739 SQL:1999 Core (sqltest) &middot; 100% SQLLogicTest (628/628 files, ~7.4M queries) &middot; SQLite TCL Test Suite
+        </p>
+      </section>
+
+      <div id="conformance-content">
+        <div class="instrument-panel p-8 text-center font-mono text-xs text-fog-400">
+          Loading conformance telemetry...
+        </div>
       </div>
     </main>
 
     <!-- Footer -->
-    <footer class="mt-12 text-center text-sm text-gray-500 dark:text-gray-400 pb-6 space-y-1">
-      <p data-i18n="footer-tagline">VibeSQL - SQL:1999 Database in WebAssembly</p>
-      <p id="build-timestamp" class="text-xs text-gray-400 dark:text-gray-500"></p>
+    <footer class="max-w-7xl mx-auto px-4 py-8 mt-8 border-t border-night-700 font-mono text-xs text-fog-400 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <span>
+          An origin-proof exhibit from
+          <a href="https://2amlogic.com" target="_blank" rel="noopener noreferrer" class="text-neon-orange hover:text-neon-cyan hover:underline">2AM Logic</a>
+        </span>
+        <a href="https://github.com/2AMLogic/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          github.com/2AMLogic/vibesql
+        </a>
+        <a href="https://crates.io/crates/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          crates.io/crates/vibesql
+        </a>
+      </div>
+      <p id="build-timestamp" class="text-xs text-fog-400"></p>
     </footer>
   </div>
   <script type="module" src="/src/conformance.ts"></script>

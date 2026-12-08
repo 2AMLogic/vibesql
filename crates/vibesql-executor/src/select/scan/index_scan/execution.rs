@@ -454,7 +454,7 @@ pub(crate) fn execute_index_scan(
                 let profile = std::env::var("RANGE_SCAN_PROFILE").is_ok();
 
                 let rows: Vec<Row> = if profile {
-                    use std::time::Instant;
+                    use instant::Instant;
                     let mut index_time = std::time::Duration::ZERO;
                     let mut lookup_time = std::time::Duration::ZERO;
                     let mut clone_time = std::time::Duration::ZERO;

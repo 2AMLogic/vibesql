@@ -1,157 +1,129 @@
-import type { Database, QueryResult, ExecuteResult } from '../db/types'
+import type { Database, ExplainOutput, StatementOutput } from '../db/types'
 import type { MonacoEditor } from '../editor/monaco-loader'
 import type { FallbackEditor } from '../editor/fallback-editor'
+import type { ExecutionSnapshot, GlassBoxInspector } from '../components/GlassBoxInspector'
 
 type Editor = MonacoEditor | FallbackEditor
 
-function isQueryResult(result: QueryResult | ExecuteResult): result is QueryResult {
-  return 'columns' in result && 'rows' in result
-}
-
-function formatValueForDisplay(value: unknown): string {
-  if (value === null) {
-    return 'NULL'
-  }
-  if (typeof value === 'string') {
-    return value
-  }
-  return String(value)
-}
-
-function formatResultAsAsciiTable(result: QueryResult | ExecuteResult): string {
-  if (!isQueryResult(result)) {
-    // For execute results (INSERT, UPDATE, DELETE, etc.)
-    const msg = result.message || 'Query executed successfully'
-    const rows = result.rows_affected
-    return rows !== undefined ? `${msg}\n(${rows} row${rows === 1 ? '' : 's'} affected)` : msg
-  }
-
-  if (result.rows.length === 0) {
-    return '(0 rows)'
-  }
-
-  // Parse JSON strings into arrays
-  const parsedRows = result.rows.map(rowStr => {
-    try {
-      return JSON.parse(rowStr) as unknown[]
-    } catch {
-      return [rowStr]
-    }
-  })
-
-  // Calculate column widths
-  const columnWidths: number[] = result.columns.map(col => col.length)
-  parsedRows.forEach(row => {
-    row.forEach((value, colIndex) => {
-      const strValue = formatValueForDisplay(value)
-      columnWidths[colIndex] = Math.max(columnWidths[colIndex], strValue.length)
-    })
-  })
-
-  // Build the table
-  const lines: string[] = []
-
-  // Top border
-  const topBorder = '+' + columnWidths.map(w => '-'.repeat(w + 2)).join('+') + '+'
-  lines.push(topBorder)
-
-  // Header row
-  const headerCells = result.columns.map((col, i) => ` ${col.padEnd(columnWidths[i])} `)
-  lines.push('|' + headerCells.join('|') + '|')
-
-  // Header separator
-  lines.push(topBorder)
-
-  // Data rows
-  parsedRows.forEach(row => {
-    const cells = row.map((value, i) => {
-      const strValue = formatValueForDisplay(value)
-      return ` ${strValue.padEnd(columnWidths[i])} `
-    })
-    lines.push('|' + cells.join('|') + '|')
-  })
-
-  // Bottom border
-  lines.push(topBorder)
-
-  // Row count
-  const rowCount = result.rows.length
-  lines.push(`(${rowCount} row${rowCount === 1 ? '' : 's'})`)
-
-  return lines.join('\n')
+/**
+ * Strip leading SQL `--` line comments and `/* ... *\/` block comments to classify a statement
+ * when falling back to legacy single-statement `query()` / `execute()` mocks.
+ */
+export function isReadQuerySql(sql: string): boolean {
+  const stripped = sql
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ')
+    .trim()
+  return /^(?:SELECT|WITH|VALUES|EXPLAIN|SHOW|DESCRIBE)\b/i.test(stripped)
 }
 
 /**
- * Creates a query execution handler
+ * Execute a SQL script (single or multi-statement, CTEs, DML, DDL, EXPLAIN) and collect its
+ * `ExplainExecutor` Glass-Box snapshot (`eqp`, `plan_tree`, `cte_plans`, `bytecode`).
+ */
+export function executeSqlWithGlassBox(database: Database, sql: string): ExecutionSnapshot {
+  const trimmed = sql.trim()
+  const startTime = performance.now()
+
+  const runExplain = (): ExplainOutput | null => {
+    if (typeof database.explain !== 'function') {
+      return null
+    }
+    try {
+      return database.explain(trimmed)
+    } catch {
+      return null
+    }
+  }
+
+  try {
+    let outputs: StatementOutput[]
+    if (typeof database.run === 'function') {
+      outputs = database.run(trimmed)
+    } else if (isReadQuerySql(trimmed)) {
+      const qr = database.query(trimmed)
+      outputs = [
+        {
+          sql: trimmed,
+          kind: 'query',
+          columns: qr.columns,
+          rows: qr.rows,
+          row_count: qr.row_count,
+          rows_affected: 0,
+          message: null,
+        },
+      ]
+    } else {
+      const er = database.execute(trimmed)
+      outputs = [
+        {
+          sql: trimmed,
+          kind: 'execute',
+          columns: [],
+          rows: [],
+          row_count: 0,
+          rows_affected: er.rows_affected,
+          message: er.message,
+        },
+      ]
+    }
+
+    const elapsedMs = performance.now() - startTime
+    // Run ExplainExecutor after script execution so newly-created indexes/views/tables in a
+    // multi-statement script (e.g. `CREATE INDEX ...; SELECT ...;`) are visible to the planner!
+    const explain = runExplain()
+
+    return {
+      sql: trimmed,
+      elapsedMs,
+      outputs,
+      explain,
+      error: null,
+    }
+  } catch (err) {
+    const elapsedMs = performance.now() - startTime
+    const message = err instanceof Error ? err.message : String(err)
+    return {
+      sql: trimmed,
+      elapsedMs,
+      outputs: [],
+      explain: runExplain(),
+      error: message,
+    }
+  }
+}
+
+/**
+ * Creates a query execution handler wired to the nocturnal `GlassBoxInspector`.
  */
 export function createExecutionHandler(
-  editor: Editor,
-  database: Database | null,
-  resultsEditor: Editor,
+  getEditor: () => Editor,
+  getDatabase: () => Database | null,
+  inspector: GlassBoxInspector,
   refreshTables: () => void
 ): () => void {
-  return () => {
-    const sql = editor.getValue().trim()
-
+  return (): void => {
+    const sql = getEditor().getValue().trim()
     if (!sql) {
-      console.warn('Nothing to execute. Type a query first.')
       return
     }
 
+    const database = getDatabase()
     if (!database) {
-      console.error('Database core is not ready yet.')
-      const currentValue = resultsEditor.getValue()
-      const errorMsg = '\n-- ERROR: Database not ready. Please refresh the page.\n'
-      resultsEditor.setValue(currentValue + errorMsg)
+      inspector.update({
+        sql,
+        elapsedMs: 0,
+        outputs: [],
+        explain: null,
+        error: 'WASM database engine is still initializing. Retry in a moment.',
+      })
       return
     }
 
-    // Use setTimeout to allow UI to update before blocking execution
-    setTimeout(() => {
-      try {
-        const startTime = performance.now()
-
-        // Detect if this is a SELECT query
-        // Skip SQL line comments (--) and whitespace before checking for SELECT
-        const isSelectQuery = /^(?:\s*--[^\n]*\n)*\s*SELECT\s+/i.test(sql)
-
-        const result = isSelectQuery ? database.query(sql) : database.execute(sql)
-
-        const executionTime = performance.now() - startTime
-
-        // Format the output
-        const currentValue = resultsEditor.getValue()
-        const separator = currentValue ? '\n\n' : ''
-        const sqlComment = `-- Query:\n${sql}\n\n`
-        const resultTable = formatResultAsAsciiTable(result)
-        const timing = `\nExecuted in ${executionTime.toFixed(2)}ms`
-
-        const newOutput = separator + sqlComment + resultTable + timing
-        resultsEditor.setValue(currentValue + newOutput)
-
-        // Scroll to bottom (Monaco-specific, skip for fallback editor)
-        if ('getModel' in resultsEditor && 'revealLine' in resultsEditor) {
-          const lineCount = resultsEditor.getModel()?.getLineCount() || 0
-          resultsEditor.revealLine(lineCount)
-        }
-
-        refreshTables()
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        const currentValue = resultsEditor.getValue()
-        const separator = currentValue ? '\n\n' : ''
-        const sqlComment = `-- Query:\n${sql}\n\n`
-        const errorMsg = `ERROR: ${message}`
-        resultsEditor.setValue(currentValue + separator + sqlComment + errorMsg)
-
-        // Scroll to bottom (Monaco-specific, skip for fallback editor)
-        if ('getModel' in resultsEditor && 'revealLine' in resultsEditor) {
-          const lineCount = resultsEditor.getModel()?.getLineCount() || 0
-          resultsEditor.revealLine(lineCount)
-        }
-
-        console.error(`Execution error: ${message}`)
-      }
-    }, 10)
+    const snapshot = executeSqlWithGlassBox(database, sql)
+    inspector.update(snapshot)
+    if (!snapshot.error) {
+      refreshTables()
+    }
   }
 }

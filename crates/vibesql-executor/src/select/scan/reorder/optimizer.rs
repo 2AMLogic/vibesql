@@ -276,7 +276,7 @@ where
         .collect();
 
     // Step 7: Use search to find optimal join order (with real statistics + selectivity)
-    let optimizer_start = std::time::Instant::now();
+    let optimizer_start = instant::Instant::now();
     let search = JoinOrderSearch::from_analyzer_with_predicates(
         &analyzer,
         database,
@@ -408,7 +408,7 @@ where
             None
         };
 
-        let scan_start = std::time::Instant::now();
+        let scan_start = instant::Instant::now();
         let table_result = if table_ref.is_subquery {
             if let Some(subquery) = &table_ref.subquery {
                 execute_derived_table(
@@ -563,7 +563,7 @@ where
             let timeout_ctx = TimeoutContext::new_default();
             let left_rows = prev_result.data.as_slice().len();
             let right_rows = table_result.data.as_slice().len();
-            let join_start = std::time::Instant::now();
+            let join_start = instant::Instant::now();
             // Issue #3562: Pass CTE context so post-join filters with IN subqueries can resolve
             // CTEs
             result = Some(nested_loop_join(
@@ -608,7 +608,7 @@ where
 
     // Reorder rows according to the permutation
     // Issue #4370: Preserve row_ids when reordering columns for ROWID support
-    let reorder_start = std::time::Instant::now();
+    let reorder_start = instant::Instant::now();
     let rows = result.data.into_rows();
 
     let reordered_rows: Vec<vibesql_storage::Row> = rows
@@ -797,7 +797,7 @@ where
 
     // Step 1: Execute the derived table first
     // This is the subquery result (e.g., order keys with quantity > 300)
-    let derived_start = std::time::Instant::now();
+    let derived_start = instant::Instant::now();
     let derived_result =
         execute_derived_table(derived_query, derived_alias, None, execute_subquery)?;
     let derived_time = derived_start.elapsed();
@@ -860,7 +860,7 @@ where
     }
 
     // Step 5: Fallback - apply join reordering then semi-join at end
-    let inner_start = std::time::Instant::now();
+    let inner_start = instant::Instant::now();
     let inner_result = execute_with_join_reordering(
         inner_from,
         cte_results,
@@ -882,7 +882,7 @@ where
 
     // Step 6: Apply the semi/anti join between inner result and derived table
     let timeout_ctx = TimeoutContext::new_default();
-    let semi_start = std::time::Instant::now();
+    let semi_start = instant::Instant::now();
     let result = crate::select::join::nested_loop_join(
         inner_result,
         derived_result,
@@ -1125,7 +1125,7 @@ where
     }
 
     // Step 3: Execute the target table scan
-    let target_scan_start = std::time::Instant::now();
+    let target_scan_start = instant::Instant::now();
     let target_result = execute_table_scan(
         &target_ref.name,
         target_ref.alias.as_ref(),
@@ -1155,7 +1155,7 @@ where
 
     // Step 4: Apply semi-join to the target table
     let timeout_ctx = TimeoutContext::new_default();
-    let semi_join_start = std::time::Instant::now();
+    let semi_join_start = instant::Instant::now();
     let filtered_result = crate::select::join::nested_loop_join(
         target_result,
         derived_result,
@@ -1235,7 +1235,7 @@ where
 
     // Execute and join remaining tables
     for table_ref in &remaining_tables {
-        let table_start = std::time::Instant::now();
+        let table_start = instant::Instant::now();
         let table_result = execute_table_scan(
             &table_ref.name,
             table_ref.alias.as_ref(),
@@ -1316,7 +1316,7 @@ where
         };
 
         // Join with accumulated result using extracted equijoin predicates
-        let join_start = std::time::Instant::now();
+        let join_start = instant::Instant::now();
         accumulated = crate::select::join::nested_loop_join(
             accumulated,
             table_result,

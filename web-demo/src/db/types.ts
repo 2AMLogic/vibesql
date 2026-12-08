@@ -7,8 +7,14 @@ export interface Database {
   /** Execute DDL/DML statement (CREATE, INSERT, UPDATE, DELETE) */
   execute(sql: string): ExecuteResult
 
-  /** Execute SELECT query and return results */
+  /** Execute SELECT/WITH/EXPLAIN query and return results */
   query(sql: string): QueryResult
+
+  /** Execute one or more `;`-separated SQL statements and return per-statement outputs */
+  run(sql: string): StatementOutput[]
+
+  /** Inspect query plan (SQLite EQP, physical tree, CTE sub-plans) and VM bytecode */
+  explain(sql: string): ExplainOutput
 
   /** Get list of all table names */
   list_tables(): string[]
@@ -26,7 +32,7 @@ export interface Database {
   version(): string
 }
 
-/** Query execution result (SELECT) */
+/** Query execution result (SELECT / WITH / EXPLAIN) */
 export interface QueryResult {
   columns: string[]
   rows: string[] // JSON strings from WASM
@@ -37,6 +43,49 @@ export interface QueryResult {
 export interface ExecuteResult {
   rows_affected: number
   message: string
+}
+
+/** Per-statement output returned by `Database.run(sql)` */
+export interface StatementOutput {
+  sql: string
+  kind: 'query' | 'execute'
+  columns: string[]
+  rows: string[]
+  row_count: number
+  rows_affected: number
+  message: string | null
+}
+
+/** Sub-plan for a `WITH [RECURSIVE]` CTE */
+export interface CteExplainOutput {
+  name: string
+  recursive: boolean
+  eqp: string
+  plan_tree: string
+}
+
+/** Single VDBE-style virtual machine instruction */
+export interface VmInstructionDto {
+  addr: number
+  opcode: string
+  p1: number
+  p2: number
+  p3: number
+  p4: string
+  p5: number
+  comment: string
+}
+
+/** Complete Glass-Box X-ray payload returned by `Database.explain(sql)` */
+export interface ExplainOutput {
+  supported: boolean
+  target_sql: string
+  eqp: string
+  plan_tree: string
+  plan_json: string
+  cte_plans: CteExplainOutput[]
+  bytecode: VmInstructionDto[]
+  message: string | null
 }
 
 /** Table schema metadata */

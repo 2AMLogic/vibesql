@@ -10,8 +10,10 @@
 
 use std::{
     sync::atomic::{AtomicU8, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use instant::Instant;
 
 /// Default interval between progress reports (5 seconds)
 const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(5);

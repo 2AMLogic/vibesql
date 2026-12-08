@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsError};
 
 // Module declarations
+pub mod engine;
 pub mod examples;
 pub mod execute;
 pub mod query;
@@ -67,7 +68,7 @@ pub fn get_locale_changed_message(locale_name: &str) -> String {
 }
 
 /// Result of a query execution
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[wasm_bindgen(getter_with_clone)]
 pub struct QueryResult {
     /// Column names
@@ -79,7 +80,7 @@ pub struct QueryResult {
 }
 
 /// Result of an execute (DDL/DML) operation
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[wasm_bindgen(getter_with_clone)]
 pub struct ExecuteResult {
     /// Number of rows affected (for INSERT, UPDATE, DELETE)
@@ -89,7 +90,7 @@ pub struct ExecuteResult {
 }
 
 /// Table column metadata
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[wasm_bindgen(getter_with_clone)]
 pub struct ColumnInfo {
     /// Column name
@@ -101,7 +102,7 @@ pub struct ColumnInfo {
 }
 
 /// Table schema information
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[wasm_bindgen(getter_with_clone)]
 pub struct TableSchema {
     /// Table name
@@ -113,7 +114,7 @@ pub struct TableSchema {
 /// In-memory SQL database with WASM bindings
 #[wasm_bindgen]
 pub struct Database {
-    db: vibesql_storage::Database,
+    pub(crate) db: vibesql_storage::Database,
 }
 
 #[wasm_bindgen]
@@ -126,33 +127,12 @@ impl Database {
 
     /// Creates a new database instance configured for browser environment
     ///
-    /// This uses browser-appropriate defaults:
-    /// - 512MB memory budget for indexes
-    /// - 2GB disk budget (OPFS)
-    /// - SpillToDisk policy for automatic memory management
-    /// - OPFS-backed persistent storage for indexes
-    ///
     /// Data persists across browser sessions using Origin Private File System (OPFS).
-    ///
-    /// Returns a Promise that resolves to a Database instance.
-    ///
-    /// # Browser Compatibility
-    /// - Chrome 86+
-    /// - Firefox 111+
-    /// - Safari 15.2+
-    ///
-    /// # Example
-    /// ```javascript
-    /// const db = await Database.newWithPersistence();
-    /// ```
     #[wasm_bindgen(js_name = newWithPersistence)]
     pub async fn new_with_persistence() -> Result<Database, JsError> {
-        // Use browser-default configuration with OPFS persistence
         let config = vibesql_storage::DatabaseConfig::browser_default();
         let path = std::path::PathBuf::from("/vibesql-data");
-
         let db = vibesql_storage::Database::with_path_and_config(path, config);
-
         Ok(Database { db })
     }
 
@@ -166,9 +146,10 @@ impl Database {
         self.db.list_tables()
     }
 
-    /// Executes a SELECT query and returns results as JSON
+    /// Executes a read query (`SELECT`, `WITH ... SELECT`, `VALUES`, `EXPLAIN`, `SHOW`, `DESCRIBE`)
+    /// and returns a `QueryResult` object.
     pub fn query(&self, sql: String) -> Result<JsValue, JsError> {
-        query::execute_query(self, &sql).map_err(|e| JsError::new(&format!("{:?}", e)))
+        query::execute_query(self, &sql).map_err(|e| JsError::new(&e))
     }
 
     /// Gets the schema for a specific table
@@ -177,20 +158,36 @@ impl Database {
             .map_err(|e| JsError::new(&format!("{:?}", e)))
     }
 
-    /// Executes a DDL or DML statement (CREATE TABLE, INSERT, UPDATE, DELETE)
-    /// Returns a JSON string with the result
+    /// Executes one or more DDL/DML/query statements and returns an `ExecuteResult`.
     pub fn execute(&mut self, sql: String) -> Result<JsValue, JsError> {
-        execute::execute_statement(self, &sql).map_err(|e| JsError::new(&format!("{:?}", e)))
+        execute::execute_statement(self, &sql).map_err(|e| JsError::new(&e))
+    }
+
+    /// Executes a SQL script containing one or more `;`-separated statements (CTEs, `SELECT`,
+    /// `EXPLAIN`, `INSERT`/`UPDATE`/`DELETE`, `CREATE INDEX`/`VIEW`/`TABLE`, transactions) and
+    /// returns an array of structured `StatementOutput` entries.
+    pub fn run(&mut self, sql: String) -> Result<JsValue, JsError> {
+        let outputs = engine::run_sql_native(&mut self.db, &sql).map_err(|e| JsError::new(&e))?;
+        serde_wasm_bindgen::to_value(&outputs)
+            .map_err(|e| JsError::new(&format!("Serialization error: {}", e)))
+    }
+
+    /// Inspects the query execution plan (SQLite EQP, physical operator tree, CTE sub-plans) and
+    /// VDBE-style VM bytecode for `sql` via `vibesql_executor::ExplainExecutor`.
+    pub fn explain(&self, sql: String) -> Result<JsValue, JsError> {
+        let output = engine::explain_sql_native(&self.db, &sql).map_err(|e| JsError::new(&e))?;
+        serde_wasm_bindgen::to_value(&output)
+            .map_err(|e| JsError::new(&format!("Serialization error: {}", e)))
     }
 
     /// Load the Employees example database
     pub fn load_employees(&mut self) -> Result<JsValue, JsError> {
-        examples::load_employees_impl(self).map_err(|e| JsError::new(&format!("{:?}", e)))
+        examples::load_employees_impl(self).map_err(|e| JsError::new(&e))
     }
 
     /// Load the Northwind example database
     pub fn load_northwind(&mut self) -> Result<JsValue, JsError> {
-        examples::load_northwind_impl(self).map_err(|e| JsError::new(&format!("{:?}", e)))
+        examples::load_northwind_impl(self).map_err(|e| JsError::new(&e))
     }
 }
 

@@ -65,6 +65,7 @@
 
 pub mod basic_operations;
 pub mod examples_validation;
+pub mod glass_box_tests;
 pub mod helpers;
 pub mod query_tests;
 pub mod schema_introspection;

@@ -1,47 +1,32 @@
 /**
- * Theme management system for dark mode support
+ * Nocturnal theme controller (2AM Logic aesthetic — night-950 ground, crisp neon tubes).
  *
- * Implements class-based dark mode with:
- * - System preference detection
- * - localStorage persistence
- * - Manual toggle capability
+ * Digital brand surfaces always sit on night-950 (`#0b0e13`); neon marks are never placed
+ * on a light ground. Preserves the `Theme` interface for all page entry points.
  */
 
 export interface Theme {
-  /** Toggle between light and dark mode */
+  /** Keeps nocturnal dark mode active */
   toggle(): boolean
-  /** Get current theme */
+  /** Current theme (always 'dark' on nocturnal surfaces) */
   readonly current: 'light' | 'dark'
 }
 
-/**
- * Initialize the theme system.
- *
- * On first load:
- * 1. Check localStorage for saved preference
- * 2. Fall back to system preference if no saved preference
- * 3. Apply theme to document root
- *
- * @returns Theme controller with toggle() and current property
- */
 export function initTheme(): Theme {
-  // Check localStorage first, then system preference
-  const savedTheme = localStorage.getItem('theme')
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-  const theme = savedTheme ?? (prefersDark ? 'dark' : 'light')
-
-  // Apply initial theme
-  document.documentElement.classList.toggle('dark', theme === 'dark')
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.add('dark')
+  }
 
   return {
-    toggle() {
-      const isDark = document.documentElement.classList.toggle('dark')
-      localStorage.setItem('theme', isDark ? 'dark' : 'light')
-      return isDark
+    toggle(): boolean {
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.add('dark')
+      }
+      return true
     },
 
-    get current() {
-      return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+    get current(): 'light' | 'dark' {
+      return 'dark'
     },
   }
 }

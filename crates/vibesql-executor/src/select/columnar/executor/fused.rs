@@ -49,7 +49,7 @@ pub fn execute_fused_filter_aggregate(
     aggregates: &[AggregateSpec],
 ) -> Result<Vec<SqlValue>, ExecutorError> {
     #[cfg(feature = "profile-q6")]
-    let start = std::time::Instant::now();
+    let start = instant::Instant::now();
 
     // Phase 1: Create filter mask (no intermediate batch allocation)
     let filter_mask = simd_create_filter_mask(batch, predicates)?;
@@ -68,7 +68,7 @@ pub fn execute_fused_filter_aggregate(
 
     // Phase 2: Compute aggregates directly using filter mask
     #[cfg(feature = "profile-q6")]
-    let agg_start = std::time::Instant::now();
+    let agg_start = instant::Instant::now();
 
     let results = compute_fused_aggregates(batch, &filter_mask, aggregates)?;
 
