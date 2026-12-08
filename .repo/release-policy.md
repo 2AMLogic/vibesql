@@ -70,6 +70,15 @@ After pushing the tag, THREE release workflows fire from `push: tags: ['v*']`:
   Release, creating it as a **draft** if it does not exist yet. It never
   publishes the release or edits its notes.
 
+  **Approval gate (operator ruling, 2026-12-08):** unlike the registry
+  publishes, which run in the protected `crates` / `pypi` environments
+  (#6857), the binaries publish job deliberately has **no** protected
+  environment. Its only effect is uploading to a *draft* release, which is
+  not public. The operator approves the binaries by publishing that draft in
+  the `pre-github-release` step below; that step is the gate. Do not publish
+  the draft without the operator's go-ahead, and do not add an `environment:`
+  to the job unless this ruling is revisited.
+
 Poll ALL THREE workflows for completion before continuing to `pre-github-release`:
 
 ```bash
