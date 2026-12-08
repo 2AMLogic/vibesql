@@ -171,12 +171,20 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // main database on reload (the index's table doesn't exist there). The
     // count and the write loop iterate the same filtered list so they stay in
     // lockstep.
+    //
+    // IVFFlat / HNSW bodies also live in the `IndexManager`, but this record
+    // has no room for their kind or parameters — before v20 they were written
+    // here and reloaded as plain B-tree indexes (issue #6786). They are now
+    // excluded from this section and written to the v20 spatial/vector index
+    // section below instead.
     let index_names: Vec<String> = db
         .list_indexes()
         .into_iter()
         .filter(|name| {
-            db.get_index(name)
-                .is_none_or(|metadata| !db.catalog.is_attached_schema(&metadata.schema))
+            db.get_index(name).is_none_or(|metadata| {
+                !db.catalog.is_attached_schema(&metadata.schema)
+                    && !is_vector_index(db, &metadata.schema, &metadata.index_name)
+            })
         })
         .collect();
     write_u32(writer, index_names.len() as u32)?;
@@ -539,6 +547,12 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
         write_string(writer, key)?;
         write_u64(writer, seq)?;
     }
+
+    // Write the spatial / IVFFlat / HNSW index section (v20+, issue #6786).
+    // Written last so v19-and-earlier readers, which stop after the
+    // creation-order section, are unaffected; the read path gates on
+    // `version >= 20`.
+    write_spatial_and_vector_indexes(writer, db)?;
 
     Ok(())
 }
@@ -1166,13 +1180,33 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
     // the persisted ordinals so `sqlite_master` reproduces SQLite's creation
     // order. Older files have no section — the read is gated on `version >= 17`
     // and their objects keep the prior "tables first, then indexes" fallback.
+    //
+    // The ordinals are applied only after the trailing v20 section below has
+    // registered its indexes: `Catalog::add_index` assigns a fresh ordinal,
+    // which would otherwise overwrite the persisted one.
+    let mut creation_seq_entries = Vec::new();
     if version >= 17 {
         let creation_seq_count = read_u32(reader)?;
         for _ in 0..creation_seq_count {
             let key = read_string(reader)?;
             let seq = read_u64(reader)?;
-            db.catalog.restore_creation_seq(key, seq);
+            creation_seq_entries.push((key, seq));
         }
+    }
+
+    // Read the spatial / IVFFlat / HNSW index section (v20+, issue #6786).
+    // Only catalog entries are registered here; the storage bodies are built
+    // from the loaded rows once the data section has been read (see
+    // `wal::recovery::build_deferred_spatial_and_vector_indexes`). Older
+    // files have no section: their IVFFlat/HNSW indexes were written to the
+    // B-tree index section and reload as B-tree (prior behavior), and their
+    // spatial indexes were never written at all.
+    if version >= 20 {
+        read_spatial_and_vector_indexes(reader, &mut db)?;
+    }
+
+    for (key, seq) in creation_seq_entries {
+        db.catalog.restore_creation_seq(key, seq);
     }
 
     Ok(db)
@@ -1182,6 +1216,194 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
 pub fn read_catalog<R: Read>(reader: &mut R) -> Result<Database, StorageError> {
     // Default to v1 for backward compatibility with tests that don't pass version
     read_catalog_v(reader, 1)
+}
+
+/// Whether the catalog records `schema.index_name` as an IVFFlat / HNSW index.
+///
+/// Those index bodies live in the B-tree `IndexManager`, so the B-tree index
+/// section must skip them explicitly (they are persisted, with their kind and
+/// parameters, by [`write_spatial_and_vector_indexes`]).
+fn is_vector_index(db: &Database, schema: &str, index_name: &str) -> bool {
+    db.catalog
+        .get_schema_indexes(schema)
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(index_name))
+        .is_some_and(|m| {
+            matches!(
+                m.index_type,
+                vibesql_catalog::IndexType::IVFFlat { .. }
+                    | vibesql_catalog::IndexType::Hnsw { .. }
+            )
+        })
+}
+
+/// Index-kind tags of the v20 spatial/vector index section (issue #6786).
+const INDEX_KIND_SPATIAL: u8 = 0;
+const INDEX_KIND_IVFFLAT: u8 = 1;
+const INDEX_KIND_HNSW: u8 = 2;
+
+fn write_metric<W: Write>(
+    writer: &mut W,
+    metric: &vibesql_catalog::VectorDistanceMetric,
+) -> Result<(), StorageError> {
+    use vibesql_catalog::VectorDistanceMetric as M;
+    write_u8(
+        writer,
+        match metric {
+            M::L2 => 0,
+            M::Cosine => 1,
+            M::InnerProduct => 2,
+        },
+    )
+}
+
+fn read_metric<R: Read>(
+    reader: &mut R,
+) -> Result<vibesql_catalog::VectorDistanceMetric, StorageError> {
+    use vibesql_catalog::VectorDistanceMetric as M;
+    match read_u8(reader)? {
+        0 => Ok(M::L2),
+        1 => Ok(M::Cosine),
+        2 => Ok(M::InnerProduct),
+        other => Err(StorageError::NotImplemented(format!(
+            "Invalid vector distance metric tag: {}",
+            other
+        ))),
+    }
+}
+
+/// Write the v20 spatial / IVFFlat / HNSW index section (issue #6786).
+///
+/// These index kinds are described by their catalog `IndexMetadata` (spatial
+/// bodies live in a separate storage map; IVFFlat/HNSW bodies in the
+/// `IndexManager` but with no kind/parameter information), so the section is
+/// driven by the catalog. Only definitions are written — bodies are rebuilt
+/// from the table rows on load. Per index:
+///
+/// `name, table_name, schema, column_name, kind_u8, [params], sql_source?`
+///
+/// where params are `metric_u8, lists_u32` for IVFFlat and `metric_u8, m_u32,
+/// ef_construction_u32` for HNSW (none for spatial). Session-scoped indexes
+/// (temp and ATTACHed schemas) are skipped, as are indexes whose table is not
+/// in the persisted (current) schema — the table section only writes that
+/// schema's tables, so such an index could never reload.
+fn write_spatial_and_vector_indexes<W: Write>(
+    writer: &mut W,
+    db: &Database,
+) -> Result<(), StorageError> {
+    use vibesql_catalog::IndexType;
+
+    let current_schema = db.catalog.get_current_schema();
+    let indexes: Vec<(&vibesql_catalog::IndexMetadata, &str)> = db
+        .catalog
+        .list_all_indexes()
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m.index_type,
+                IndexType::RTree | IndexType::IVFFlat { .. } | IndexType::Hnsw { .. }
+            ) && m.schema.eq_ignore_ascii_case(current_schema)
+                && !vibesql_catalog::Catalog::is_temp_schema(&m.schema)
+                && !db.catalog.is_attached_schema(&m.schema)
+        })
+        .filter_map(|m| match m.columns.as_slice() {
+            [col] => col.column_name().map(|c| (m, c)),
+            _ => None,
+        })
+        .collect();
+
+    write_u32(writer, indexes.len() as u32)?;
+    for (meta, column_name) in indexes {
+        write_string(writer, &meta.name)?;
+        write_string(writer, &meta.table_name)?;
+        write_string(writer, &meta.schema)?;
+        write_string(writer, column_name)?;
+        match &meta.index_type {
+            IndexType::RTree => write_u8(writer, INDEX_KIND_SPATIAL)?,
+            IndexType::IVFFlat { metric, lists } => {
+                write_u8(writer, INDEX_KIND_IVFFLAT)?;
+                write_metric(writer, metric)?;
+                write_u32(writer, *lists)?;
+            }
+            IndexType::Hnsw { metric, m, ef_construction } => {
+                write_u8(writer, INDEX_KIND_HNSW)?;
+                write_metric(writer, metric)?;
+                write_u32(writer, *m)?;
+                write_u32(writer, *ef_construction)?;
+            }
+            _ => unreachable!("filtered to spatial/vector index types above"),
+        }
+        match &meta.sql_source {
+            Some(src) => {
+                write_bool(writer, true)?;
+                write_string(writer, src)?;
+            }
+            None => write_bool(writer, false)?,
+        }
+    }
+    Ok(())
+}
+
+/// Read the v20 spatial / IVFFlat / HNSW index section (issue #6786) and
+/// register each index's catalog entry. Bodies are built after the data
+/// section is loaded (they are derived from the rows).
+fn read_spatial_and_vector_indexes<R: Read>(
+    reader: &mut R,
+    db: &mut Database,
+) -> Result<(), StorageError> {
+    use vibesql_catalog::{IndexType, IndexedColumn, SortOrder};
+
+    let count = read_u32(reader)?;
+    for _ in 0..count {
+        let name = read_string(reader)?;
+        let table_name = read_string(reader)?;
+        let schema = read_string(reader)?;
+        let column_name = read_string(reader)?;
+        let index_type = match read_u8(reader)? {
+            INDEX_KIND_SPATIAL => IndexType::RTree,
+            INDEX_KIND_IVFFLAT => {
+                let metric = read_metric(reader)?;
+                let lists = read_u32(reader)?;
+                IndexType::IVFFlat { metric, lists }
+            }
+            INDEX_KIND_HNSW => {
+                let metric = read_metric(reader)?;
+                let m = read_u32(reader)?;
+                let ef_construction = read_u32(reader)?;
+                IndexType::Hnsw { metric, m, ef_construction }
+            }
+            other => {
+                return Err(StorageError::NotImplemented(format!(
+                    "Invalid spatial/vector index kind tag {} for index '{}'",
+                    other, name
+                )))
+            }
+        };
+        let sql_source = if read_bool(reader)? { Some(read_string(reader)?) } else { None };
+
+        let catalog_meta = vibesql_catalog::IndexMetadata::new(
+            name.clone(),
+            table_name,
+            index_type,
+            vec![IndexedColumn::new_column(column_name, SortOrder::Ascending)],
+            false,
+        )
+        .with_schema(schema)
+        .with_sql_source(sql_source);
+        // These indexes are derived data (their bodies are rebuilt from the
+        // rows), so a definition that no longer matches its table is reported
+        // loudly and skipped rather than making the whole database
+        // unopenable — the same policy as a body that cannot be rebuilt.
+        if let Err(e) = db.catalog.add_index(catalog_meta) {
+            log::warn!("Skipping persisted index {} on load: {}", name, e);
+            eprintln!(
+                "warning: database load could not restore index '{}': {}. The index is NOT \
+                 restored; re-create it with CREATE INDEX.",
+                name, e
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Convert AST `IndexColumn`s (the format used by the storage-side index
@@ -2428,5 +2650,48 @@ mod tests {
             reloaded.catalog.get_trigger("tr").is_some(),
             "the v18 reader must stay aligned past the index record"
         );
+    }
+
+    /// Issue #6786 (v20): a spatial index's catalog definition (kind, schema,
+    /// column, verbatim text) round-trips through the trailing v20 section,
+    /// keeps its persisted creation ordinal, and leaves the reader aligned. A
+    /// v19 reader of the same bytes stops before the section and still loads.
+    #[test]
+    fn test_binary_catalog_round_trips_spatial_index_definition() {
+        let mut db = db_with_index_sql_source(None);
+        let sql = "CREATE SPATIAL INDEX g1 ON t1(a)";
+        db.catalog
+            .add_index(
+                vibesql_catalog::IndexMetadata::new(
+                    "g1".to_string(),
+                    "t1".to_string(),
+                    vibesql_catalog::IndexType::RTree,
+                    vec![vibesql_catalog::IndexedColumn::new_column(
+                        "a".to_string(),
+                        vibesql_catalog::SortOrder::Ascending,
+                    )],
+                    false,
+                )
+                .with_sql_source(Some(sql.to_string())),
+            )
+            .unwrap();
+        let g1_seq = db.catalog.creation_seq("main", "g1").expect("g1 has a creation ordinal");
+
+        let mut buf = Vec::new();
+        write_catalog(&mut buf, &db).unwrap();
+
+        let reloaded = read_catalog_v(&mut &buf[..], VERSION).unwrap();
+        let g1 = reloaded.catalog.find_index_by_name("g1").expect("g1 must survive");
+        assert!(matches!(g1.index_type, vibesql_catalog::IndexType::RTree));
+        assert_eq!(g1.schema, "main");
+        assert_eq!(g1.sql_source.as_deref(), Some(sql));
+        assert_eq!(g1.columns[0].column_name(), Some("a"));
+        assert_eq!(reloaded.catalog.creation_seq("main", "g1"), Some(g1_seq));
+        assert!(reloaded.catalog.get_trigger("tr").is_some(), "reader must stay aligned");
+
+        let v19 = read_catalog_v(&mut &buf[..], 19).unwrap();
+        assert!(v19.catalog.find_index_by_name("g1").is_none());
+        assert!(v19.catalog.find_index_by_name("i1").is_some());
+        assert!(v19.catalog.get_trigger("tr").is_some());
     }
 }

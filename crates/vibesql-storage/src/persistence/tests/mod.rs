@@ -14,4 +14,5 @@
 
 pub mod binary_persistence;
 pub mod json_persistence;
+pub mod spatial_vector_index_persistence;
 pub mod sql_dump;
