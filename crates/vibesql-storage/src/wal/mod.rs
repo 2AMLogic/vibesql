@@ -64,8 +64,11 @@
 // 1. CRC32 checksums on each entry
 // 2. Length prefixes to detect truncation
 //
-// When corruption is detected, recovery can truncate the WAL at the last
-// valid entry using `find_recovery_point()`.
+// Recovery stops at the first invalid entry (stop-at-first-bad). Before a
+// `PersistenceEngine` appends to an existing WAL it cuts the file back to the
+// same point with `repair_wal_tail()` (built on `find_recovery_point()`), so
+// new entries are never written behind bytes recovery cannot get past
+// (#6896). The discarded bytes are kept in `<wal>.torn-<lsn>` for forensics.
 
 pub mod checkpoint;
 pub mod durability;
@@ -100,5 +103,7 @@ pub use scheduler::{
     CheckpointTriggerState, DEFAULT_CHECKPOINT_INTERVAL_SECS, DEFAULT_KEEP_CHECKPOINTS,
     DEFAULT_WAL_SIZE_THRESHOLD,
 };
-pub use truncate::{truncate_wal, upgrade_wal_to_current_version, TruncateResult};
+pub use truncate::{
+    repair_wal_tail, truncate_wal, upgrade_wal_to_current_version, TruncateResult, WalTailRepair,
+};
 pub use writer::{verify_checksum, WalSink, WalWriter};

@@ -234,6 +234,23 @@ impl WalState {
             PersistenceConfig::default(),
             resume_lsn,
         )?;
+        // The engine cut a torn / corrupt WAL tail before appending (#6896).
+        // Those bytes were already ignored by the recovery above, so no state
+        // changes, but say so loudly: the CLI installs no `log` backend.
+        if let Some(repair) = engine.tail_repair() {
+            eprintln!(
+                "WARNING: {} ended in {} invalid byte(s) (torn or corrupt entry after LSN {}); \
+                 truncated to the last valid entry before appending. The discarded bytes were \
+                 saved to {}.",
+                paths.wal_path.display(),
+                repair.discarded_bytes,
+                repair.last_lsn.unwrap_or(0),
+                repair
+                    .forensic_path
+                    .as_deref()
+                    .map_or("<none>".into(), |p| p.display().to_string())
+            );
+        }
         db.enable_persistence(engine);
 
         let checkpoint_writer = CheckpointWriter::new(&paths.checkpoint_dir)?;
@@ -629,6 +646,70 @@ mod tests {
             let count = recovered.get_table(&name).unwrap().scan_live().count();
             assert_eq!(count as i64, 2 * i, "round {i}: every synced row must be recovered");
         }
+    }
+
+    /// Regression for #6896 at the CLI layer: a session crashes mid-append
+    /// (torn WAL tail), the next session opens, writes a row and syncs it, and
+    /// crashes again before any checkpoint. The third open must recover that
+    /// row — before the fix it was appended behind the torn entry, where
+    /// recovery stops.
+    #[test]
+    fn test_writes_after_torn_wal_tail_are_recovered() {
+        use vibesql_catalog::{ColumnSchema, TableSchema};
+        use vibesql_storage::Row;
+        use vibesql_types::{DataType, SqlValue};
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("torn.vbsql");
+        let db_path_str = db_path.to_string_lossy().to_string();
+        let ids = |db: &Database| -> Vec<i64> {
+            let name = db.list_tables().into_iter().find(|t| t.ends_with('t')).unwrap();
+            let mut v: Vec<i64> = db
+                .get_table(&name)
+                .unwrap()
+                .scan_live()
+                .map(|(_, r)| match &r.values[0] {
+                    SqlValue::Integer(i) => *i,
+                    other => panic!("unexpected value {other:?}"),
+                })
+                .collect();
+            v.sort();
+            v
+        };
+
+        // Session 1: rows 1 and 2 synced, no checkpoint; then a torn tail.
+        let wal_path = {
+            let (mut db, wal_state) = WalState::open(&db_path_str).unwrap();
+            db.create_table(TableSchema::new(
+                "t".to_string(),
+                vec![ColumnSchema::new("id".to_string(), DataType::Integer, true)],
+            ))
+            .unwrap();
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
+            db.sync_persistence().unwrap();
+            wal_state.paths.wal_path.clone()
+        };
+        let len = std::fs::metadata(&wal_path).unwrap().len();
+        std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap().set_len(len - 1).unwrap();
+
+        // Session 2: recovery sees row 1 only; row 3 is synced, no checkpoint.
+        {
+            let (mut db, _wal_state) = WalState::open(&db_path_str).unwrap();
+            assert_eq!(ids(&db), vec![1]);
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(3)])).unwrap();
+            db.sync_persistence().unwrap();
+        }
+
+        // Session 3: the row acknowledged in session 2 is recovered.
+        let (db, _wal_state) = WalState::open(&db_path_str).unwrap();
+        assert_eq!(ids(&db), vec![1, 3]);
+        let torn: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("torn.wal.torn-"))
+            .collect();
+        assert_eq!(torn.len(), 1, "the discarded tail is preserved for forensics");
     }
 
     /// Attaching the very file `main` uses must not rename `main`'s live WAL
