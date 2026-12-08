@@ -33,7 +33,9 @@ impl Database {
     /// db.enable_persistence(engine);
     /// ```
     pub fn enable_persistence(&mut self, engine: PersistenceEngine) {
-        self.persistence_engine = Some(engine);
+        self.persistence_engine = Some(std::sync::Arc::new(engine));
+        // Tables pick up a WAL update hook bound to the new engine lazily, the
+        // next time `get_table_mut` hands them out (#6892).
     }
 
     /// Check if WAL persistence is enabled

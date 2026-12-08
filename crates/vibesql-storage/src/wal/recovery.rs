@@ -832,7 +832,9 @@ impl RecoveryManager {
                     );
                     return Ok(());
                 }
-                match db.get_table_mut(&table_name) {
+                // Unlogged: replay must not re-emit the Update it is applying
+                // into a database that already has persistence enabled (#6892).
+                match db.get_table_mut_unlogged(&table_name) {
                     Some(table) => {
                         let mut row = crate::row::Row::new(new_values);
                         // Preserve the target row's rowid across the replayed

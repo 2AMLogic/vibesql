@@ -58,11 +58,13 @@
 mod append_mode;
 mod indexes;
 mod normalization;
+mod wal_hook;
 
 use append_mode::AppendModeTracker;
 use indexes::IndexManager;
 use normalization::RowNormalizer;
 use vibesql_types::SqlValue;
+pub(crate) use wal_hook::TableWalHook;
 
 use crate::{Row, StorageError};
 
@@ -220,6 +222,14 @@ pub struct Table {
     /// in use. Not serialized — rebuilt naturally on load because every
     /// reloaded row passes through `insert`.
     max_assigned_rowid: Option<i64>,
+
+    /// WAL emitter for in-place row updates (#6892). `Some` only while the
+    /// owning `Database` has persistence enabled and this is a persisted
+    /// table; installed by `Database::get_table_mut`. Every `update_row*` /
+    /// `update_column_inplace` mutator logs a `WalOp::Update` through it, so
+    /// those four methods are the single chokepoint for UPDATE durability.
+    /// See [`wal_hook`].
+    wal_hook: Option<TableWalHook>,
     // Note: Table-level columnar caching was removed in #3892 to eliminate duplicate
     // caching with Database::columnar_cache. All columnar caching now goes through
     // Database::get_columnar() which provides LRU eviction and Arc-based sharing.
@@ -239,6 +249,7 @@ impl Clone for Table {
             statistics: self.statistics.clone(),
             modifications_since_stats: self.modifications_since_stats,
             max_assigned_rowid: self.max_assigned_rowid,
+            wal_hook: self.wal_hook.clone(),
         }
     }
 }
@@ -294,7 +305,26 @@ impl Table {
             statistics: None,
             modifications_since_stats: 0,
             max_assigned_rowid: None,
+            wal_hook: None,
         }
+    }
+
+    /// The table's WAL update hook, if one is installed (#6892).
+    pub(crate) fn wal_hook(&self) -> Option<&TableWalHook> {
+        self.wal_hook.as_ref()
+    }
+
+    /// Install or clear the table's WAL update hook (#6892). Only
+    /// `Database` calls this: `get_table_mut` installs it, crash-recovery
+    /// replay clears it so replayed updates are not re-logged.
+    pub(crate) fn set_wal_hook(&mut self, hook: Option<TableWalHook>) {
+        self.wal_hook = hook;
+    }
+
+    /// The live WAL hook, if updates should currently be logged.
+    #[inline]
+    fn live_wal_hook(&self) -> Option<&TableWalHook> {
+        self.wal_hook.as_ref().filter(|h| h.is_live())
     }
 
     /// Track a row's effective *signed* rowid for allocation (issue #5835,
@@ -1072,6 +1102,11 @@ impl Table {
                 .map_err(|e| StorageError::Other(format!("Columnar update failed: {}", e)))?;
         }
 
+        // WAL chokepoint (#6892).
+        if let Some(hook) = self.live_wal_hook() {
+            hook.log_update(index, &old_row, &normalized_row);
+        }
+
         Ok(())
     }
 
@@ -1133,6 +1168,11 @@ impl Table {
                 .map_err(|e| StorageError::Other(format!("Columnar update failed: {}", e)))?;
         }
 
+        // WAL chokepoint (#6892).
+        if let Some(hook) = self.live_wal_hook() {
+            hook.log_update(index, &old_row, &self.rows[index]);
+        }
+
         Ok(())
     }
 
@@ -1174,6 +1214,11 @@ impl Table {
             // Ignore errors in unchecked path (matching the no-validation contract)
             let _ = columnar.update_row_at(columnar_idx, &self.rows[index]);
         }
+
+        // WAL chokepoint (#6892).
+        if let Some(hook) = self.live_wal_hook() {
+            hook.log_update(index, old_row, &self.rows[index]);
+        }
     }
 
     /// Update a single column value in-place without cloning the row
@@ -1201,6 +1246,10 @@ impl Table {
         col_index: usize,
         new_value: vibesql_types::SqlValue,
     ) {
+        // WAL chokepoint (#6892): capture the pre-image only when the update
+        // will actually be logged, so the no-persistence path stays clone-free.
+        let wal_old_row = self.live_wal_hook().map(|_| self.rows[row_index].clone());
+
         self.rows[row_index].values[col_index] = new_value;
 
         // For native columnar tables, update the specific column value incrementally
@@ -1211,6 +1260,10 @@ impl Table {
             if let Some(column) = columnar.get_column_mut(col_name) {
                 let _ = column.set_value(columnar_idx, &self.rows[row_index].values[col_index]);
             }
+        }
+
+        if let (Some(hook), Some(old_row)) = (self.live_wal_hook(), wal_old_row) {
+            hook.log_update(row_index, &old_row, &self.rows[row_index]);
         }
     }
 

@@ -91,7 +91,10 @@ pub struct Database {
     pub(super) table_access_signals: RwLock<HashMap<String, TableAccessSignal>>,
     /// Optional persistence engine for WAL-based async persistence
     /// Enables durable storage when enabled
-    pub(super) persistence_engine: Option<PersistenceEngine>,
+    ///
+    /// Held in an `Arc` so each persisted table's WAL update hook can keep a
+    /// `Weak` handle to it (#6892, see `table::wal_hook`).
+    pub(super) persistence_engine: Option<std::sync::Arc<PersistenceEngine>>,
     /// Next table ID to assign (for WAL table_id tracking)
     pub(super) next_table_id: u32,
     /// Reserved rowids for REPLACE operations (SQLite semantics)
