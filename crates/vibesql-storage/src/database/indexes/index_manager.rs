@@ -462,6 +462,36 @@ impl IndexManager {
             .collect()
     }
 
+    /// Empty the body of every expression and partial index on `table_name` and
+    /// mark it pending-rebuild, returning how many indexes were marked.
+    ///
+    /// Storage cannot evaluate index expressions or `WHERE` predicates, so when
+    /// a table's rows change behind the index manager's back (WAL crash
+    /// recovery replays DML straight into the `Table`, issue #6787) these
+    /// bodies cannot be rebuilt here. Marking them pending hands them to the
+    /// same deferred-rebuild contract snapshot reloads use (issue #5784): the
+    /// planner declines a pending index (full scan, correct results) until the
+    /// executor's `rebuild_pending_expression_indexes` repopulates it.
+    pub fn mark_expression_and_partial_indexes_pending(&mut self, table_name: &str) -> usize {
+        let keys: Vec<String> = self
+            .indexes
+            .iter()
+            .filter(|(_, meta)| {
+                meta.matches_table(table_name)
+                    && (meta.is_partial() || meta.columns.iter().any(|c| c.is_expression()))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.index_data.insert(
+                key.clone(),
+                IndexData::InMemory { data: std::collections::BTreeMap::new() },
+            );
+            self.pending_expression_rebuilds.insert(key.clone());
+        }
+        keys.len()
+    }
+
     /// Repopulate the body of a reloaded expression index from executor-computed
     /// `(key_values, row_idx)` pairs and clear its pending-rebuild flag. This is
     /// the storage-side of `rebuild_pending_expression_indexes`: the executor

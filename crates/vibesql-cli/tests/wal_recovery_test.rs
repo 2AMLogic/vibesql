@@ -1132,3 +1132,179 @@ fn test_spatial_and_vector_indexes_survive_clean_checkpoint_reopen() {
         );
     }
 }
+
+/// Run `script` via stdin in raw output mode; returns (success, stdout+stderr).
+#[cfg(unix)]
+fn run_raw_script(binary: &str, db: &Path, home: &Path, script: &str) -> (bool, String) {
+    use std::io::Write;
+
+    let mut child = Command::new(binary)
+        .arg(db)
+        .args(["--format", "raw"])
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn vibesql");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(script.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().expect("vibesql did not exit");
+    let text =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// Seed a checkpoint with `session1`, then run `session2` with checkpointing
+/// forced to fail so its effects live only in the WAL (a crash between WAL
+/// append and checkpoint). Returns `None` when the failure cannot be injected
+/// (running as root).
+#[cfg(unix)]
+fn crash_after(
+    bin: &str,
+    db_path: &Path,
+    home: &Path,
+    session1: &str,
+    session2: &str,
+) -> Option<()> {
+    let (wal_path, checkpoint_dir) = wal_paths(db_path);
+    run_script(bin, db_path, home, session1);
+    assert!(checkpoint_dir.is_dir(), "checkpoint dir should exist after session 1");
+    let orig_perms = inject_checkpoint_failure(&checkpoint_dir)?;
+    let output = run_script_output(bin, db_path, home, session2);
+    assert!(
+        !output.status.success(),
+        "session 2 must exit non-zero on checkpoint failure (WAL-only state)"
+    );
+    assert!(wal_path.exists(), "the WAL must hold the un-checkpointed ops");
+    fs::set_permissions(&checkpoint_dir, orig_perms).unwrap();
+    Some(())
+}
+
+/// End-to-end regression for issue #6787 (case A): an index captured by the
+/// checkpoint must see rows inserted / deleted in the replayed WAL tail.
+/// Replay used to write rows straight into the table without index
+/// maintenance, so `WHERE b = 'Y'` through the index returned nothing.
+///
+/// The probe runs in the first process after the crash (the recovery
+/// session); a second probe checks the corrected bodies survive the
+/// checkpoint that session writes on exit.
+#[cfg(unix)]
+#[test]
+fn test_checkpointed_index_sees_replayed_dml() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("idx_case_a.vbsql");
+    let bin = vibesql_binary();
+
+    let Some(()) = crash_after(
+        bin,
+        &db_path,
+        home.path(),
+        "CREATE TABLE t(a INTEGER, b TEXT);\nCREATE INDEX t_b ON t(b);\n\
+         CREATE INDEX t_lb ON t(lower(b));\n\
+         INSERT INTO t VALUES(1, 'x');\nINSERT INTO t VALUES(2, 'w');\n\
+         INSERT INTO t VALUES(3, 'v');\n",
+        "INSERT INTO t VALUES(4, 'Y');\nDELETE FROM t WHERE a = 3;\n",
+    ) else {
+        return;
+    };
+
+    let probe = "SELECT '[y=' || a || ']' FROM t WHERE b = 'Y';\n\
+                 SELECT '[ly=' || a || ']' FROM t WHERE lower(b) = 'y';\n\
+                 SELECT '[v=' || a || ']' FROM t WHERE b = 'v';\n\
+                 SELECT '[n=' || count(*) || ']' FROM t;\n";
+    for when in ["recovery session", "after post-recovery checkpoint"] {
+        let (ok, out) = run_raw_script(bin, &db_path, home.path(), probe);
+        assert!(ok, "{when}: probe must succeed; got:\n{out}");
+        assert!(out.contains("[y=4]"), "{when}: indexed lookup must find the replayed row:\n{out}");
+        assert!(out.contains("[ly=4]"), "{when}: expression-index lookup must find it:\n{out}");
+        assert!(!out.contains("[v="), "{when}: replayed DELETE must not be visible:\n{out}");
+        assert!(out.contains("[n=3]"), "{when}: expected 3 live rows:\n{out}");
+    }
+}
+
+/// End-to-end regression for issue #6787 (case B): an index created in the
+/// replayed WAL segment must also see rows inserted after it in that segment.
+#[cfg(unix)]
+#[test]
+fn test_wal_created_index_sees_later_replayed_insert() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("idx_case_b.vbsql");
+    let bin = vibesql_binary();
+
+    let Some(()) = crash_after(
+        bin,
+        &db_path,
+        home.path(),
+        "CREATE TABLE t(a INTEGER, b TEXT);\nINSERT INTO t VALUES(1, 'x');\n",
+        "CREATE INDEX t_b ON t(b);\nINSERT INTO t VALUES(2, 'y');\n",
+    ) else {
+        return;
+    };
+
+    let probe = "SELECT '[y=' || a || ']' FROM t WHERE b = 'y';\n\
+                 SELECT '[x=' || a || ']' FROM t WHERE b = 'x';\n";
+    for when in ["recovery session", "after post-recovery checkpoint"] {
+        let (ok, out) = run_raw_script(bin, &db_path, home.path(), probe);
+        assert!(ok, "{when}: probe must succeed; got:\n{out}");
+        assert!(out.contains("[y=2]"), "{when}: indexed lookup must find the replayed row:\n{out}");
+        assert!(out.contains("[x=1]"), "{when}: checkpointed row must stay indexed:\n{out}");
+    }
+}
+
+/// End-to-end regression for issue #6787: UNIQUE index enforcement after
+/// crash recovery. A key inserted in the replayed tail must be rejected as a
+/// duplicate, and a key freed by a replayed DELETE must be reusable.
+#[cfg(unix)]
+#[test]
+fn test_unique_index_enforced_after_replayed_dml() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("idx_unique.vbsql");
+    let bin = vibesql_binary();
+
+    let Some(()) = crash_after(
+        bin,
+        &db_path,
+        home.path(),
+        "CREATE TABLE k(a INTEGER, b TEXT);\nCREATE UNIQUE INDEX k_b ON k(b);\n\
+         INSERT INTO k VALUES(1, 'p');\n",
+        "INSERT INTO k VALUES(2, 'q');\nDELETE FROM k WHERE a = 1;\n",
+    ) else {
+        return;
+    };
+
+    // Recovery session: 'p' (freed by the replayed DELETE) is reusable, and
+    // 'q' (taken by the replayed INSERT) is rejected. Script mode stops at the
+    // first failing statement, so the expected failure comes last.
+    let (ok, out) = run_raw_script(
+        bin,
+        &db_path,
+        home.path(),
+        "INSERT INTO k VALUES(4, 'p');\nSELECT '[k=' || a || ']' FROM k ORDER BY a;\n\
+         INSERT INTO k VALUES(3, 'q');\n",
+    );
+    assert!(
+        out.contains("[k=2]") && out.contains("[k=4]"),
+        "a key freed by a replayed DELETE must be reusable:\n{out}"
+    );
+    assert!(
+        !ok && out.contains("UNIQUE constraint failed"),
+        "duplicate of a replayed key must be rejected:\n{out}"
+    );
+    let (_, out) =
+        run_raw_script(bin, &db_path, home.path(), "SELECT '[k=' || a || ']' FROM k ORDER BY a;\n");
+    assert!(
+        out.contains("[k=2]") && out.contains("[k=4]") && !out.contains("[k=3]"),
+        "expected rows 2 and 4 only:\n{out}"
+    );
+
+    // Enforcement survives the checkpoint written by the recovery session.
+    let (ok, out) = run_raw_script(bin, &db_path, home.path(), "INSERT INTO k VALUES(5, 'q');\n");
+    assert!(
+        !ok && out.contains("UNIQUE constraint failed"),
+        "UNIQUE must still be enforced after the post-recovery checkpoint:\n{out}"
+    );
+}

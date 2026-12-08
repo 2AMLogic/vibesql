@@ -458,6 +458,17 @@ impl Database {
         self.operations.rebuild_indexes(&self.catalog, &self.tables, table_name);
     }
 
+    /// Empty the body of every expression and partial index on `table_name`
+    /// and mark it pending-rebuild, returning how many were marked. Used when
+    /// the table's rows changed without index maintenance (WAL crash recovery,
+    /// issue #6787): storage cannot evaluate expressions or predicates, so the
+    /// executor's `rebuild_pending_expression_indexes` repopulates them, and
+    /// until then the planner declines them (issue #5784).
+    pub fn mark_expression_and_partial_indexes_pending(&mut self, table_name: &str) -> usize {
+        self.snapshot_operations_for_mutation();
+        self.operations.mark_expression_and_partial_indexes_pending(table_name)
+    }
+
     /// Drop an index
     pub fn drop_index(&mut self, index_name: &str) -> Result<(), StorageError> {
         self.snapshot_operations_for_mutation();

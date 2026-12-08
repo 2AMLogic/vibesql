@@ -31,7 +31,7 @@
 // uncommitted transactions (those without TxnCommit before crash) are ignored.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::BufReader,
     path::{Path, PathBuf},
@@ -359,7 +359,12 @@ impl RecoveryManager {
         // Step 2: Replay WAL entries after the checkpoint LSN
         if let Some(ref wal_path) = self.wal_path {
             if wal_path.exists() {
-                self.replay_wal(&mut db, wal_path, checkpoint_lsn, &mut stats)?;
+                let mut dml_tables = BTreeSet::new();
+                self.replay_wal(&mut db, wal_path, checkpoint_lsn, &mut stats, &mut dml_tables)?;
+                // Replayed DML bypassed index maintenance: rebuild the bodies
+                // of the user indexes on every table it touched (issue #6787).
+                // Runs before the deferred spatial / vector build below.
+                rebuild_indexes_for_replayed_tables(&mut db, &dml_tables);
             }
         }
 
@@ -620,6 +625,7 @@ impl RecoveryManager {
         wal_path: &Path,
         start_lsn: Lsn,
         stats: &mut RecoveryStats,
+        dml_tables: &mut BTreeSet<String>,
     ) -> Result<(), StorageError> {
         let file = File::open(wal_path)
             .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
@@ -653,6 +659,7 @@ impl RecoveryManager {
                             // Apply all buffered operations for this transaction
                             let ops = tracker.commit_transaction(*txn_id);
                             for (lsn, op) in ops {
+                                note_dml_table(&op, dml_tables);
                                 self.apply_op(db, lsn, op, stats)?;
                             }
                             if current_txn_id == Some(*txn_id) {
@@ -705,6 +712,7 @@ impl RecoveryManager {
                                 }
                             } else {
                                 // Standalone operation (auto-commit mode) - apply immediately
+                                note_dml_table(op, dml_tables);
                                 self.apply_op(db, entry.lsn, op.clone(), stats)?;
                             }
                         }
@@ -986,6 +994,52 @@ impl RecoveryManager {
             }
         }
         Ok(())
+    }
+}
+
+/// Record the table a replayed row mutation targets (issue #6787).
+fn note_dml_table(op: &WalOp, dml_tables: &mut BTreeSet<String>) {
+    match op {
+        WalOp::Insert { table_name, .. }
+        | WalOp::Update { table_name, .. }
+        | WalOp::Delete { table_name, .. }
+            if !table_name.is_empty() =>
+        {
+            dml_tables.insert(table_name.clone());
+        }
+        _ => {}
+    }
+}
+
+/// Rebuild the user index bodies of every table that replayed DML touched
+/// (issue #6787).
+///
+/// `apply_op` replays `Insert` / `Update` / `Delete` straight into the `Table`
+/// without `Database`-level index maintenance, so after replay every user
+/// index on such a table is stale: a body loaded from the checkpoint (or built
+/// by a replayed `CREATE INDEX`) lacks rows inserted later in the WAL, still
+/// carries keys that were later updated or deleted, and so returns wrong
+/// results through the planner and mis-enforces UNIQUE. Rebuilding once, after
+/// all replay, from the final rows fixes the bodies (and is cheaper than
+/// per-row maintenance during replay):
+///
+/// - plain-column B-tree and IVFFlat/HNSW bodies are rebuilt here, skipping replayed-DELETE
+///   tombstones (rows keep their physical slots so later WAL row ids still line up);
+/// - expression and partial bodies need the executor to evaluate keys / predicates, so they are
+///   emptied and marked pending-rebuild, which `rebuild_pending_expression_indexes` (run by every
+///   CLI open path after recovery) resolves; until then the planner declines them (full scan,
+///   correct results).
+///
+/// Spatial (R-tree) bodies created by replay are built afterwards by
+/// [`build_deferred_spatial_and_vector_indexes`].
+fn rebuild_indexes_for_replayed_tables(db: &mut Database, dml_tables: &BTreeSet<String>) {
+    for table_name in dml_tables {
+        if db.get_table(table_name).is_none() {
+            // Dropped later in the WAL segment.
+            continue;
+        }
+        db.rebuild_indexes(table_name);
+        db.mark_expression_and_partial_indexes_pending(table_name);
     }
 }
 
@@ -3711,3 +3765,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_index_rebuild_tests.rs"]
+mod index_rebuild_tests;
