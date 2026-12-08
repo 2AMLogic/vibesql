@@ -1870,3 +1870,68 @@ fn test_range_scan_limit_larger_than_result() {
     let result = index_data.range_scan_limit(None, None, false, false, Some(100));
     assert_eq!(result.len(), 3, "Should return all 3 rows when limit > result size");
 }
+
+/// Issue #6900 review: an index whose column no longer exists in its table
+/// cannot be rebuilt. It used to be emptied but kept, so the planner could
+/// pick it and lookups silently returned no rows. It is now dropped from the
+/// storage layer and the catalog (queries fall back to a scan), the error
+/// names it, and the table's other indexes are still rebuilt.
+#[test]
+fn test_unrebuildable_index_is_dropped_not_kept_empty() {
+    use vibesql_ast::{IndexColumn, OrderDirection};
+    use vibesql_catalog::{
+        ColumnSchema, IndexMetadata, IndexType, IndexedColumn, SortOrder, TableSchema,
+    };
+    use vibesql_types::DataType;
+
+    let schema = |b_name: &str| {
+        TableSchema::new(
+            "t".to_string(),
+            vec![
+                ColumnSchema::new("a".to_string(), DataType::Integer, true),
+                ColumnSchema::new(b_name.to_string(), DataType::Integer, true),
+            ],
+        )
+    };
+    let mut db = crate::Database::new();
+    db.create_table(schema("b")).unwrap();
+    for i in 0..3 {
+        db.insert_row("t", crate::Row::new(vec![SqlValue::Integer(i), SqlValue::Integer(i * 10)]))
+            .unwrap();
+    }
+    for (name, col) in [("ia", "a"), ("ib", "b")] {
+        db.create_index(
+            name.to_string(),
+            "t".to_string(),
+            false,
+            vec![IndexColumn::new_column(col.to_string(), OrderDirection::Asc)],
+        )
+        .unwrap();
+        db.catalog
+            .add_index(IndexMetadata::new(
+                name.to_string(),
+                "t".to_string(),
+                IndexType::BTree,
+                vec![IndexedColumn::new_column(col.to_string(), SortOrder::Ascending)],
+                false,
+            ))
+            .unwrap();
+    }
+
+    // The table's column `b` is now `z`, but index `ib` still names `b`.
+    let rows = db.get_table("t").unwrap().scan().to_vec();
+    db.replace_table_for_recovery("t", schema("z"), Some(rows)).unwrap();
+
+    let err = db.try_rebuild_indexes("t").unwrap_err().to_string();
+    assert!(err.contains("ib") && err.contains("dropped"), "{err}");
+    assert!(!db.index_exists("ib"), "unusable index must be dropped from storage");
+    assert!(db.catalog.find_index_by_name("ib").is_none(), "and from the catalog");
+
+    // The other index survives and was rebuilt against the rows.
+    assert!(db.catalog.find_index_by_name("ia").is_some());
+    let hits = db.lookup_by_index("ia", &[SqlValue::Integer(2)]).unwrap();
+    assert_eq!(hits.map(|h| h.len()), Some(1));
+
+    // A second rebuild has nothing left to report.
+    assert!(db.try_rebuild_indexes("t").is_ok());
+}

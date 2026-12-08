@@ -102,6 +102,12 @@ impl AlterTableExecutor {
 
         PrivilegeChecker::check_alter(database, table_name)?;
 
+        // The ALTER is logged as a whole-table image (issue #6900); refuse,
+        // before changing anything, an ALTER whose image no WAL entry can hold.
+        database
+            .check_wal_table_image_fits(table_name)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+
         let result = match stmt {
             AlterTableStmt::AddColumn(add_column) => {
                 columns::execute_add_column(add_column, database)
@@ -137,7 +143,9 @@ impl AlterTableExecutor {
                     // the rows below the logged paths: log the renamed
                     // table's full image so crash recovery restores its rows
                     // (issue #6900).
-                    database.emit_wal_replace_table(new_name);
+                    database
+                        .emit_wal_replace_table(new_name)
+                        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
                 }
                 return result;
             }
@@ -172,7 +180,9 @@ impl AlterTableExecutor {
             // ALTER rewrites the schema and rows directly on the storage
             // `Table`, outside every WAL-logged row path, so log the table's
             // full post-ALTER image for crash recovery (issue #6900).
-            database.emit_wal_replace_table(table_name);
+            database
+                .emit_wal_replace_table(table_name)
+                .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
         }
 
         result

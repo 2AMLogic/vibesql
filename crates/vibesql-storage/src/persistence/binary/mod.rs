@@ -26,6 +26,7 @@ pub mod data;
 pub mod expression;
 pub mod format;
 pub mod io;
+pub mod schema_record;
 pub mod value;
 
 // Re-export public API

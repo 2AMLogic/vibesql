@@ -93,7 +93,8 @@ pub use engine::{
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_FLUSH_COUNT, DEFAULT_FLUSH_INTERVAL_MS,
 };
 pub use entry::{
-    Lsn, WalEntry, WalIndexDefinition, WalIndexKind, WalIndexOwner, WalOp, WalOpTag, WalTableRow,
+    Lsn, WalEntry, WalIndexDefinition, WalIndexImage, WalIndexKind, WalIndexOwner, WalOp, WalOpTag,
+    WalTableRow,
 };
 pub use format::{WalHeader, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION};
 pub use reader::{find_recovery_point, ReadResult, RecoveryInfo, WalIterator, WalReader};

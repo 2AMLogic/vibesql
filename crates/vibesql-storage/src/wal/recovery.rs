@@ -989,26 +989,39 @@ impl RecoveryManager {
                     log::warn!("Failed to drop table {} during recovery: {}", table_name, e);
                 }
             }
-            WalOp::ReplaceTable { table_id: _, table_name, schema_data, rows } => {
+            WalOp::ReplaceTable { table_id: _, table_name, schema_data, indexes, rows } => {
                 // Whole-table image logged after an ALTER TABLE (WAL format
-                // v8, issue #6900). Same schema decoding + constraint
-                // rehydration as `CreateTable`; a blob that cannot be decoded
-                // is a hard recovery error, since every later row op on the
-                // table would replay against the pre-ALTER shape.
-                locator.forget_table(&table_name);
-                let mut schema = deserialize_table_schema(&schema_data)?;
-                let parents = parent_column_lookup(db, &schema, &table_name);
-                rehydrate_constraints_from_sql_source(&mut schema, &parents)?;
-                let rows = rows
-                    .into_iter()
-                    .map(|r| {
-                        let mut row = crate::row::Row::new(r.values);
-                        row.row_id = Some(r.rowid);
-                        row
-                    })
-                    .collect();
+                // v8, issue #6900). The schema is the complete record of the
+                // live schema (constraints, rowid alias, ... stored directly,
+                // not rebuilt from source text); a blob that cannot be
+                // decoded is a hard recovery error, since every later row op
+                // on the table would replay against the pre-ALTER shape.
+                if rows.is_some() {
+                    locator.forget_table(&table_name);
+                }
+                let schema = crate::persistence::binary::schema_record::read_table_schema_record(
+                    &mut &schema_data[..],
+                )
+                .map_err(|e| {
+                    StorageError::IoError(format!(
+                        "WAL recovery: unreadable ALTER TABLE image of '{}': {}",
+                        table_name, e
+                    ))
+                })?;
+                let rows = rows.map(|rows| {
+                    rows.into_iter()
+                        .map(|r| {
+                            let mut row = crate::row::Row::new(r.values);
+                            row.row_id = Some(r.rowid);
+                            row
+                        })
+                        .collect()
+                });
                 match db.replace_table_for_recovery(&table_name, schema, rows) {
-                    Ok(()) => stats.tables_replaced += 1,
+                    Ok(()) => {
+                        stats.tables_replaced += 1;
+                        replay_table_index_images(db, &table_name, indexes)?;
+                    }
                     Err(e) => {
                         log::warn!(
                             "Failed to apply ALTER TABLE image of {} during recovery: {}",
@@ -1211,6 +1224,8 @@ fn rebuild_indexes_for_replayed_tables(db: &mut Database, dml_tables: &BTreeSet<
             // Dropped later in the WAL segment.
             continue;
         }
+        // An unrebuildable index is dropped and reported on stderr by
+        // `try_rebuild_indexes`; recovery itself carries on.
         db.rebuild_indexes(table_name);
         db.mark_expression_and_partial_indexes_pending(table_name);
     }
@@ -1279,6 +1294,7 @@ fn replay_create_index(
             &schema,
             &columns,
             kind,
+            sql_source,
         ));
     }
 
@@ -1351,6 +1367,7 @@ fn replay_create_spatial_or_vector_index(
     schema: &str,
     columns: &[vibesql_ast::IndexColumn],
     kind: WalIndexKind,
+    sql_source: Option<String>,
 ) -> bool {
     use vibesql_catalog::{IndexType, IndexedColumn, SortOrder};
 
@@ -1400,7 +1417,8 @@ fn replay_create_spatial_or_vector_index(
         vec![IndexedColumn::new_column(column_name.clone(), SortOrder::Ascending)],
         false,
     )
-    .with_schema(schema.to_string());
+    .with_schema(schema.to_string())
+    .with_sql_source(sql_source);
     if let Err(e) = db.catalog.add_index(catalog_meta) {
         return skip(format!("catalog metadata rejected: {}", e));
     }
@@ -1417,7 +1435,9 @@ fn catalog_metric(m: vibesql_ast::VectorDistanceMetric) -> vibesql_catalog::Vect
     }
 }
 
-fn ast_metric(m: &vibesql_catalog::VectorDistanceMetric) -> vibesql_ast::VectorDistanceMetric {
+pub(crate) fn ast_metric(
+    m: &vibesql_catalog::VectorDistanceMetric,
+) -> vibesql_ast::VectorDistanceMetric {
     match m {
         vibesql_catalog::VectorDistanceMetric::L2 => vibesql_ast::VectorDistanceMetric::L2,
         vibesql_catalog::VectorDistanceMetric::Cosine => vibesql_ast::VectorDistanceMetric::Cosine,
@@ -1562,6 +1582,75 @@ fn build_spatial_or_vector_body(
 /// (issue #6741): drop exactly that index from the catalog and the storage
 /// index manager, mirroring `DropIndexExecutor`. An index that is already
 /// absent (e.g. never captured by the loaded checkpoint) is a no-op.
+/// Re-register table `table_name`'s B-tree indexes from a `ReplaceTable`
+/// image: drop the ones replay currently holds for the table and create
+/// exactly the image's set. The image carries the definitions as the live
+/// engine held them after the ALTER, so an index retargeted by RENAME COLUMN
+/// or RENAME TO comes back retargeted (issue #6900 review). Bodies are
+/// rebuilt after replay (the table is noted as DML-touched).
+fn replay_table_index_images(
+    db: &mut Database,
+    table_name: &str,
+    images: Vec<crate::wal::WalIndexImage>,
+) -> Result<(), StorageError> {
+    let bare = |t: &str| t.rsplit_once('.').map_or(t, |(_, b)| b).to_string();
+    let (image_schema, image_table) = images
+        .first()
+        .map(|i| (i.definition.schema.clone(), bare(&i.definition.table_name)))
+        .unwrap_or_else(|| {
+            let (s, t) = table_name.split_once('.').unwrap_or(("main", table_name));
+            (s.to_string(), t.to_string())
+        });
+    let image_names: Vec<(String, String)> = images
+        .iter()
+        .map(|i| (i.definition.schema.to_lowercase(), i.index_name.to_lowercase()))
+        .collect();
+
+    // Everything replay currently holds that the image supersedes:
+    // - every index (any kind) on this table, and
+    // - any index carrying one of the image's names in its schema, whatever table it points at.
+    //   After `RENAME TO`, replay still holds the index under the OLD table name (the logged
+    //   DropTable does not drop it); left in place it would make the image's copy look like a
+    //   duplicate and be skipped (issue #6909).
+    let mut existing: Vec<(String, WalIndexOwner)> = Vec::new();
+    let mut note = |name: &str, schema: &str, table: &str| {
+        let owner = WalIndexOwner { schema: schema.to_string(), table_name: table.to_string() };
+        if !existing.iter().any(|(n, o)| {
+            n.eq_ignore_ascii_case(name) && o.schema.eq_ignore_ascii_case(&owner.schema)
+        }) {
+            existing.push((name.to_string(), owner));
+        }
+    };
+    let supersedes = |name: &str, schema: &str, table: &str| {
+        (schema.eq_ignore_ascii_case(&image_schema)
+            && bare(table).eq_ignore_ascii_case(&image_table))
+            || image_names
+                .iter()
+                .any(|(s, n)| s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name))
+    };
+    for key in db.list_indexes() {
+        if let Some(meta) = db.get_index(&key) {
+            if meta.matches_table(table_name)
+                || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
+            {
+                note(&meta.index_name, &meta.schema, &meta.table_name);
+            }
+        }
+    }
+    for meta in db.catalog.list_all_indexes() {
+        if supersedes(&meta.name, &meta.schema, &meta.table_name) {
+            note(&meta.name, &meta.schema, &meta.table_name);
+        }
+    }
+    for (name, owner) in &existing {
+        replay_drop_index(db, name, owner);
+    }
+    for image in images {
+        replay_create_index(db, &image.index_name, image.is_unique, image.definition)?;
+    }
+    Ok(())
+}
+
 fn replay_drop_index(db: &mut Database, index_name: &str, owner: &WalIndexOwner) {
     let qualified_table = format!("{}.{}", owner.schema, owner.table_name);
     let qualified_index = format!("{}.{}", owner.schema, index_name);

@@ -120,7 +120,16 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   treats absence as "no spatial/vector indexes" (their vector indexes still reload as B-tree,
 ///   exactly as before). A v20 file opened by a v19 binary is rejected cleanly by `read_header`
 ///   (version > VERSION). Issues #6758 / #6786.
-pub const VERSION: u8 = 20;
+/// - v21: Added the complete-schema section (written last, after the spatial/vector index section):
+///   a count, then per table with no verbatim `CREATE TABLE` text (`sql_source` cleared by ALTER
+///   TABLE) its catalog name and the complete schema record of `schema_record.rs` (constraints,
+///   rowid alias, AUTOINCREMENT, STRICT, key collations, column defaults/collations/generated
+///   expressions). The reader installs each record over the schema rebuilt from the table record,
+///   which can only recover those properties from source text the table no longer has; before v21
+///   they were silently dropped on reload. v20 and earlier files remain readable (the read path is
+///   gated on `version >= 21`; absence keeps the prior behavior). A v21 file opened by a v20 binary
+///   is rejected cleanly by `read_header` (version > VERSION). Issue #6900.
+pub const VERSION: u8 = 21;
 
 /// Type tags for binary serialization
 #[repr(u8)]

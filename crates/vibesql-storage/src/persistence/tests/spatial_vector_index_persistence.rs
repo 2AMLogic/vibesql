@@ -238,6 +238,11 @@ fn v19_bytes(db: &Database) -> Vec<u8> {
     header[5] = 19;
     let mut catalog = Vec::new();
     write_catalog(&mut catalog, db).unwrap();
+    // Drop the trailing v21 complete-schema section first.
+    let mut v21_section = Vec::new();
+    crate::persistence::binary::catalog::write_full_schema_section(&mut v21_section, db).unwrap();
+    assert!(catalog.ends_with(&v21_section), "v21 section expected at the end");
+    catalog.truncate(catalog.len() - v21_section.len());
     let section_start = catalog.len() - 4;
     assert_eq!(&catalog[section_start..], &[0, 0, 0, 0], "empty v20 section expected at the end");
     catalog.truncate(section_start);

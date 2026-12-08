@@ -554,6 +554,37 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // `version >= 20`.
     write_spatial_and_vector_indexes(writer, db)?;
 
+    // Write the complete-schema section (v21+, issue #6900): the full schema
+    // record of every table that has no verbatim CREATE TABLE text (cleared
+    // by ALTER TABLE). The table record above can only rebuild constraints,
+    // the rowid alias, AUTOINCREMENT, STRICT and key collations from that
+    // text, so without this they were dropped on reload. Written last so
+    // v20-and-earlier readers are unaffected; the read path gates on
+    // `version >= 21`.
+    write_full_schema_section(writer, db)?;
+
+    Ok(())
+}
+
+/// Write the v21 complete-schema section (see [`write_catalog`]).
+pub(crate) fn write_full_schema_section<W: Write>(
+    writer: &mut W,
+    db: &Database,
+) -> Result<(), StorageError> {
+    let current_schema = db.catalog.get_current_schema().to_string();
+    let table_names = db.catalog.list_tables();
+    let full_schemas: Vec<(&String, &vibesql_catalog::TableSchema)> = table_names
+        .iter()
+        .filter_map(|name| {
+            let table = db.get_table(&format!("{}.{}", current_schema, name))?;
+            table.schema.sql_source.is_none().then_some((name, &table.schema))
+        })
+        .collect();
+    write_u32(writer, full_schemas.len() as u32)?;
+    for (name, schema) in full_schemas {
+        write_string(writer, name)?;
+        super::schema_record::write_table_schema_record(writer, schema)?;
+    }
     Ok(())
 }
 
@@ -1203,6 +1234,19 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
     // spatial indexes were never written at all.
     if version >= 20 {
         read_spatial_and_vector_indexes(reader, &mut db)?;
+    }
+
+    // Read the complete-schema section (v21+, issue #6900) and install each
+    // record over the schema rebuilt from the table record, which could not
+    // restore what only the missing CREATE TABLE text described. The tables
+    // hold no rows yet (the data section follows the catalog).
+    if version >= 21 {
+        let count = read_u32(reader)?;
+        for _ in 0..count {
+            let name = read_string(reader)?;
+            let schema = super::schema_record::read_table_schema_record(reader)?;
+            db.replace_table_for_recovery(&name, schema, Some(Vec::new()))?;
+        }
     }
 
     for (key, seq) in creation_seq_entries {

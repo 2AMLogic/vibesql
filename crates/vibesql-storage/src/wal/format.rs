@@ -70,9 +70,13 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 ///   stable identity instead of by physical position, which table compaction and checkpoints
 ///   (tombstones are not written) both renumber (issue #6893). The post-update rowid makes `UPDATE
 ///   ... SET rowid = N` crash-recoverable (issue #6900). Adds the `ReplaceTable` op (tag 0x14), a
-///   full schema + rows image logged after every `ALTER TABLE` so recovery reproduces the ALTER's
-///   schema change and row rewrite (issue #6900). v1-v7 `Update`/`Delete` entries decode without
-///   the rowids and replay by physical position, as before.
+///   table image logged after every `ALTER TABLE` so recovery reproduces the ALTER's schema change
+///   and row rewrite (issue #6900): the complete schema record (constraints and rowid alias stored
+///   directly, not rebuilt from `CREATE TABLE` text), the table's index definitions (B-tree,
+///   spatial, vector), and optionally its live rows with their rowids (omitted for the schema-only
+///   image logged for an FK child whose `REFERENCES` clause a parent rename rewrote). v1-v7
+///   `Update`/`Delete` entries decode without the rowids and replay by physical position, as
+///   before.
 pub const WAL_VERSION: u32 = 8;
 
 /// Size of the WAL header in bytes

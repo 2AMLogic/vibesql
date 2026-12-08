@@ -479,6 +479,20 @@ pub(super) fn execute_rename_table(
         }
         restored_table.insert(row).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
+    // Skipping deleted rows renumbers the survivors' physical positions, but
+    // the index bodies reattached above still hold the old positions: rebuild
+    // every index body (plain, expression and partial) against the new rows.
+    if new_table.deleted_count() > 0 {
+        database.rebuild_indexes(&qualified_new_table_name);
+        crate::expression_index_maintenance::rebuild_expression_indexes_after_compaction(
+            database,
+            &qualified_new_table_name,
+        );
+        crate::partial_index_maintenance::rebuild_partial_indexes_after_compaction(
+            database,
+            &qualified_new_table_name,
+        );
+    }
 
     // Retarget this table's `sqlite_sequence` row (if any) from the old name to
     // the new one, so an AUTOINCREMENT table's high-water mark survives the
@@ -643,6 +657,9 @@ fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: 
             table.schema.clone()
         };
         database.catalog.replace_table_schema(&tbl, updated_schema);
+        // Log the rewritten child schema with the parent's rename, or crash
+        // recovery restores a child still referencing the old parent name.
+        database.emit_wal_replace_table_schema(&tbl);
     }
 }
 
@@ -1191,6 +1208,9 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
             table.schema.clone()
         };
         database.catalog.replace_table_schema(&tbl, updated_schema);
+        // Log the rewritten child schema with the parent's ALTER, or crash
+        // recovery restores a child still referencing the old column.
+        database.emit_wal_replace_table_schema(&tbl);
     }
 }
 

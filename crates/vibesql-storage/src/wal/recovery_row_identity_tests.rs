@@ -21,7 +21,7 @@ use crate::{
     wal::{
         checkpoint::CheckpointWriter,
         engine::{PersistenceConfig, PersistenceEngine},
-        entry::{WalEntry, WalOpTag, WalTableRow},
+        entry::{WalEntry, WalIndexImage, WalOpTag, WalTableRow},
     },
     Row,
 };
@@ -209,7 +209,7 @@ fn test_replace_table_image_replays_schema_rows_and_later_ops() {
     }
     let schema = db.get_table("main.t").unwrap().schema.clone();
     db.catalog.replace_table_schema("main.t", schema);
-    db.emit_wal_replace_table("main.t");
+    db.emit_wal_replace_table("main.t").unwrap();
     set_v(&mut db, 3, "after-alter");
 
     let recovered = crash_and_recover(db, &checkpoint_dir, &wal_path);
@@ -234,28 +234,116 @@ fn test_replace_table_image_replays_schema_rows_and_later_ops() {
     assert_eq!(catalog_cols, 3, "the catalog copy of the schema must be replaced too");
 }
 
-/// `ReplaceTable` serializes and decodes losslessly.
+/// `ReplaceTable` (full and schema-only) serializes and decodes losslessly.
 #[test]
 fn test_replace_table_op_roundtrip() {
-    let entry = WalEntry::new(
-        9,
-        1,
-        WalOp::ReplaceTable {
-            table_id: 3,
-            table_name: "main.t".into(),
-            schema_data: crate::database::serialize_table_schema(&kv_schema()),
-            rows: vec![
-                WalTableRow { rowid: 2, values: vec![SqlValue::Integer(2), text("b")] },
-                WalTableRow {
-                    rowid: u64::MAX,
-                    values: vec![SqlValue::Integer(-1), SqlValue::Null],
-                },
-            ],
+    let mut schema_data = Vec::new();
+    crate::persistence::binary::schema_record::write_table_schema_record(
+        &mut schema_data,
+        &kv_schema(),
+    )
+    .unwrap();
+    let index = WalIndexImage {
+        index_name: "i_v".into(),
+        is_unique: true,
+        definition: crate::wal::WalIndexDefinition {
+            table_name: "t".into(),
+            qualified_table_name: "main.t".into(),
+            schema: "main".into(),
+            columns: vec![vibesql_ast::IndexColumn::Column {
+                column_name: "v".into(),
+                direction: vibesql_ast::OrderDirection::Desc,
+                prefix_length: None,
+                collation: Some("nocase".into()),
+                is_quoted: false,
+            }],
+            where_clause: None,
+            sql_source: Some("CREATE UNIQUE INDEX i_v ON t(v COLLATE nocase DESC)".into()),
+            kind: crate::wal::WalIndexKind::BTree,
         },
+    };
+    for rows in [
+        Some(vec![
+            WalTableRow { rowid: 2, values: vec![SqlValue::Integer(2), text("b")] },
+            WalTableRow { rowid: u64::MAX, values: vec![SqlValue::Integer(-1), SqlValue::Null] },
+        ]),
+        None,
+    ] {
+        let entry = WalEntry::new(
+            9,
+            1,
+            WalOp::ReplaceTable {
+                table_id: 3,
+                table_name: "main.t".into(),
+                schema_data: schema_data.clone(),
+                indexes: vec![index.clone()],
+                rows,
+            },
+        );
+        let mut buf = Vec::new();
+        entry.serialize(&mut buf).unwrap();
+        assert_eq!(WalEntry::deserialize(&mut &buf[..]).unwrap(), entry);
+    }
+}
+
+/// Issue #6900 review (5): an ALTER image too large for one WAL entry is
+/// refused with an error and nothing is logged.
+#[test]
+fn test_oversized_table_image_is_refused_and_not_logged() {
+    let temp = TempDir::new().unwrap();
+    let checkpoint_dir = temp.path().join("checkpoints");
+    let wal_path = temp.path().join("t.wal");
+    let mut db = persisted_db(&wal_path, 3);
+    checkpoint(&db, &checkpoint_dir);
+    {
+        let table = db.get_table_mut("t").unwrap();
+        table.rows_mut()[0].values[1] = text("changed-without-logging");
+    }
+    // The pre-ALTER size check computes the exact entry size without copying
+    // the rows.
+    let mut full = Vec::new();
+    WalEntry::new(1, 1, db.build_wal_table_image("main.t", true).unwrap().unwrap())
+        .serialize(&mut full)
+        .unwrap();
+    assert_eq!(db.wal_table_image_entry_len("main.t").unwrap(), Some(full.len()));
+
+    let err = db.emit_wal_table_image("main.t", true, 64).unwrap_err();
+    assert!(err.to_string().contains("exceeds the maximum entry size"), "{err}");
+    assert!(db.emit_wal_table_image("main.t", true, usize::MAX).is_ok());
+
+    let recovered = crash_and_recover(db, &checkpoint_dir, &wal_path);
+    assert_eq!(
+        recovered.get_table("main.t").unwrap().schema.columns.len(),
+        2,
+        "the image accepted under the real limit replays normally"
     );
-    let mut buf = Vec::new();
-    entry.serialize(&mut buf).unwrap();
-    assert_eq!(WalEntry::deserialize(&mut &buf[..]).unwrap(), entry);
+}
+
+/// Issue #6900 review (6): a storage-API insert without a rowid is assigned
+/// a fresh one, never `position + 1`, which after a compaction can repeat a
+/// survivor's rowid.
+#[test]
+fn test_storage_insert_after_compaction_gets_unique_rowid() {
+    let temp = TempDir::new().unwrap();
+    let wal_path = temp.path().join("t.wal");
+    let mut db = persisted_db(&wal_path, 5);
+    // Delete 3 of 5 rows: once the table compacts, survivors k=3 and k=5 keep
+    // rowids 3 and 5 at positions 0 and 1, so the next position + 1 is 3.
+    for k in [1, 2, 4] {
+        delete_k(&mut db, k);
+    }
+    db.get_table_mut("main.t").unwrap().compact_if_needed();
+    assert_eq!(db.get_table("main.t").unwrap().row_count(), 2, "table must have compacted");
+    db.insert_row("main.t", Row::new(vec![SqlValue::Integer(9), text("new")])).unwrap();
+    let rowids: Vec<u64> = {
+        let table = db.get_table("main.t").unwrap();
+        table.scan_live().map(|(pos, _)| table.effective_rowid_at(pos).unwrap()).collect()
+    };
+    let mut unique = rowids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), rowids.len(), "duplicate rowids: {rowids:?}");
+    assert_eq!(rowid_of(&db, 9), 6, "next rowid after the maximum ever assigned");
 }
 
 /// Wrap `op_bytes` in a WAL record (`[len][crc][lsn][ts][op]`).

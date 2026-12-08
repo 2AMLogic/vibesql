@@ -315,25 +315,38 @@ impl Database {
     }
 
     /// Replace table `name`'s schema and contents with `schema` and `rows`
-    /// (each carrying its rowid), keeping the table's registration and its
-    /// `Database`-level indexes. Only for crash-recovery replay of a
-    /// `WalOp::ReplaceTable` (#6900); nothing is logged. The caller rebuilds
-    /// the index bodies afterwards. The table is swapped only once every row
-    /// has been accepted, so a failure leaves it untouched.
+    /// (each carrying its rowid), or only its schema when `rows` is `None`.
+    /// Only for crash-recovery replay of a `WalOp::ReplaceTable` (#6900);
+    /// nothing is logged. The caller re-registers the table's indexes from
+    /// the image and rebuilds their bodies afterwards. The table is swapped
+    /// only once every row has been accepted, so a failure leaves it
+    /// untouched.
     pub(crate) fn replace_table_for_recovery(
         &mut self,
         name: &str,
         schema: TableSchema,
-        rows: Vec<Row>,
+        rows: Option<Vec<Row>>,
     ) -> Result<(), StorageError> {
         let key = self
             .resolve_table_key_for_write(name)
             .ok_or_else(|| StorageError::TableNotFound(name.to_string()))?;
-        let mut table = Table::new(schema.clone());
-        for row in rows {
-            table.insert(row)?;
+        match rows {
+            Some(rows) => {
+                let mut table = Table::new(schema.clone());
+                for row in rows {
+                    table.insert(row)?;
+                }
+                self.tables.insert(key.clone(), table);
+            }
+            // Schema-only image: the rows are unchanged.
+            None => {
+                let table = self
+                    .tables
+                    .get_mut(&key)
+                    .ok_or_else(|| StorageError::TableNotFound(name.to_string()))?;
+                *table.schema_mut() = schema.clone();
+            }
         }
-        self.tables.insert(key.clone(), table);
         self.catalog.replace_table_schema(&key, schema);
         self.columnar_cache.invalidate(&key);
         Ok(())
@@ -520,9 +533,13 @@ impl Database {
                 table_name: table_name.to_string(),
                 row_id: row_index as u64,
                 values: row.values.to_vec(),
-                // Effective SQLite rowid (issue #5835): explicit when the row
-                // carries one, else the implicit physical position + 1.
-                rowid: Some(row.row_id.unwrap_or(row_index as u64 + 1)),
+                // Effective SQLite rowid as stored (issue #5835): the table
+                // assigns one to a row inserted without it.
+                rowid: Some(
+                    self.get_table(table_name)
+                        .and_then(|t| t.effective_rowid_at(row_index))
+                        .unwrap_or(row_index as u64 + 1),
+                ),
             });
         }
 
@@ -636,8 +653,12 @@ impl Database {
                     table_name: table_name.to_string(),
                     row_id: row_index as u64,
                     values: row.values.to_vec(),
-                    // Effective SQLite rowid (issue #5835).
-                    rowid: Some(row.row_id.unwrap_or(row_index as u64 + 1)),
+                    // Effective SQLite rowid as stored (issue #5835).
+                    rowid: Some(
+                        self.get_table(table_name)
+                            .and_then(|t| t.effective_rowid_at(row_index))
+                            .unwrap_or(row_index as u64 + 1),
+                    ),
                 });
             }
 

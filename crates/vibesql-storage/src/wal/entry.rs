@@ -95,11 +95,26 @@ pub enum WalOp {
     /// #6900).
     ///
     /// Logged after every `ALTER TABLE`, which rewrites the schema and rows
-    /// outside the logged row paths. `schema_data` uses the `CreateTable`
-    /// schema-blob encoding; `rows` are the table's live rows with their
-    /// effective rowids. Replay swaps the table for this image, keeping the
-    /// table's registered indexes (their bodies are rebuilt after replay).
-    ReplaceTable { table_id: u32, table_name: String, schema_data: Vec<u8>, rows: Vec<WalTableRow> },
+    /// outside the logged row paths, and (without rows) for every FK child
+    /// table whose `REFERENCES` clause a parent rename rewrote.
+    ///
+    /// `schema_data` is the complete schema record
+    /// (`persistence::binary::schema_record`): constraints, rowid alias and
+    /// the other properties are stored directly, never rebuilt from the
+    /// `CREATE TABLE` text, which several ALTERs clear. `indexes` are the
+    /// table's index definitions (B-tree, spatial, vector) as the live engine
+    /// holds them after the ALTER; replay drops the table's indexes and any
+    /// same-named index (after RENAME TO it still sits on the old table name,
+    /// #6909) and re-registers exactly these (their bodies are rebuilt after
+    /// replay). `rows` are the table's live rows with their effective
+    /// rowids, or `None` for a schema-only image (rows unchanged).
+    ReplaceTable {
+        table_id: u32,
+        table_name: String,
+        schema_data: Vec<u8>,
+        indexes: Vec<WalIndexImage>,
+        rows: Option<Vec<WalTableRow>>,
+    },
 
     // DDL Operations
     /// Create a new table
@@ -216,6 +231,17 @@ pub struct WalTableRow {
     pub rowid: u64,
     /// Column values, in the image schema's column order.
     pub values: Vec<SqlValue>,
+}
+
+/// One index of a [`WalOp::ReplaceTable`] image (WAL format v8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalIndexImage {
+    /// The index name, in its original case.
+    pub index_name: String,
+    /// Whether the index enforces uniqueness.
+    pub is_unique: bool,
+    /// The full index definition.
+    pub definition: WalIndexDefinition,
 }
 
 /// Full definition of a B-tree index, carried by [`WalOp::CreateIndex`] as of
@@ -409,17 +435,30 @@ impl WalOp {
                 // WAL format v8 (issue #6893): row identity trailer.
                 write_optional_u64(writer, *rowid)?;
             }
-            WalOp::ReplaceTable { table_id, table_name, schema_data, rows } => {
+            WalOp::ReplaceTable { table_id, table_name, schema_data, indexes, rows } => {
                 writer
                     .write_all(&[WalOpTag::ReplaceTable as u8])
                     .map_err(|e| StorageError::IoError(e.to_string()))?;
                 write_u32(writer, *table_id)?;
                 write_string(writer, table_name)?;
                 write_bytes(writer, schema_data)?;
-                write_u64(writer, rows.len() as u64)?;
-                for row in rows {
-                    write_u64(writer, row.rowid)?;
-                    write_sql_values(writer, &row.values)?;
+                write_u32(writer, indexes.len() as u32)?;
+                for index in indexes {
+                    write_string(writer, &index.index_name)?;
+                    writer
+                        .write_all(&[index.is_unique as u8])
+                        .map_err(|e| StorageError::IoError(e.to_string()))?;
+                    write_index_definition(writer, &index.definition)?;
+                }
+                writer
+                    .write_all(&[rows.is_some() as u8])
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                if let Some(rows) = rows {
+                    write_u64(writer, rows.len() as u64)?;
+                    for row in rows {
+                        write_u64(writer, row.rowid)?;
+                        write_sql_values(writer, &row.values)?;
+                    }
                 }
             }
             WalOp::CreateTable { table_id, table_name, schema_data } => {
@@ -622,15 +661,28 @@ impl WalOp {
                 let table_id = read_u32(reader)?;
                 let table_name = read_string(reader)?;
                 let schema_data = read_bytes(reader)?;
-                let count = read_u64(reader)? as usize;
-                // Cap the pre-allocation: `count` comes from disk.
-                let mut rows = Vec::with_capacity(count.min(4096));
-                for _ in 0..count {
-                    let rowid = read_u64(reader)?;
-                    let values = read_sql_values(reader)?;
-                    rows.push(WalTableRow { rowid, values });
+                let index_count = read_u32(reader)? as usize;
+                let mut indexes = Vec::with_capacity(index_count.min(256));
+                for _ in 0..index_count {
+                    let index_name = read_string(reader)?;
+                    let is_unique = read_bool(reader)?;
+                    let definition = read_index_definition(reader, version)?;
+                    indexes.push(WalIndexImage { index_name, is_unique, definition });
                 }
-                Ok(WalOp::ReplaceTable { table_id, table_name, schema_data, rows })
+                let rows = if read_bool(reader)? {
+                    let count = read_u64(reader)? as usize;
+                    // Cap the pre-allocation: `count` comes from disk.
+                    let mut rows = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        let rowid = read_u64(reader)?;
+                        let values = read_sql_values(reader)?;
+                        rows.push(WalTableRow { rowid, values });
+                    }
+                    Some(rows)
+                } else {
+                    None
+                };
+                Ok(WalOp::ReplaceTable { table_id, table_name, schema_data, indexes, rows })
             }
             WalOpTag::CreateTable => {
                 let table_id = read_u32(reader)?;
@@ -720,7 +772,10 @@ impl WalOp {
 
 // Helper functions for serialization
 
-fn write_sql_values<W: Write>(writer: &mut W, values: &[SqlValue]) -> Result<(), StorageError> {
+pub(crate) fn write_sql_values<W: Write>(
+    writer: &mut W,
+    values: &[SqlValue],
+) -> Result<(), StorageError> {
     write_u32(writer, values.len() as u32)?;
     for value in values {
         write_sql_value(writer, value)?;

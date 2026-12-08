@@ -416,6 +416,21 @@ impl Table {
         self.native_columnar.is_some()
     }
 
+    /// Give a row that arrives without a rowid (and whose table has neither a
+    /// rowid alias nor WITHOUT ROWID) the next allocated rowid.
+    fn assign_missing_rowid(&self, row: &mut Row) -> Result<(), StorageError> {
+        if row.row_id.is_none()
+            && self.schema.rowid_alias_column.is_none()
+            && !self.schema.without_rowid
+        {
+            let rowid = self.allocate_rowid_u64().map_err(|_| {
+                StorageError::Other("database or disk is full: no unused rowid".to_string())
+            })?;
+            row.row_id = Some(rowid);
+        }
+        Ok(())
+    }
+
     /// Insert a row into the table
     ///
     /// For row-oriented tables, rows are stored directly in a Vec.
@@ -425,7 +440,14 @@ impl Table {
         // Normalize and validate row (column count, type checking, NULL checking, value
         // normalization)
         let normalizer = RowNormalizer::new(&self.schema);
-        let normalized_row = normalizer.normalize_and_validate(row)?;
+        let mut normalized_row = normalizer.normalize_and_validate(row)?;
+
+        // A row inserted without a rowid (storage-API callers; the SQL INSERT
+        // path always assigns one) gets the next allocated rowid, never the
+        // implicit `position + 1`: after a compaction renumbered positions,
+        // `position + 1` can repeat a rowid a surviving row already carries,
+        // giving two rows the same identity (WAL replay locates rows by it).
+        self.assign_missing_rowid(&mut normalized_row)?;
 
         // Detect sequential append pattern before inserting
         if let Some(pk_indices) = self.schema.get_primary_key_indices() {
@@ -549,7 +571,9 @@ impl Table {
         let start_index = self.rows.len();
 
         // Phase 3: Insert all rows into storage
-        for row in normalized_rows {
+        for mut row in normalized_rows {
+            // Same rowid assignment as `insert` (never `position + 1`).
+            self.assign_missing_rowid(&mut row)?;
             // Track the largest effective rowid ever assigned (issue #5835).
             self.track_effective_rowid(&row, self.rows.len());
             self.rows.push(row);
