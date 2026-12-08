@@ -453,9 +453,54 @@ impl Database {
     }
 
     /// Rebuild user-defined indexes after bulk operations that change row indices
+    ///
+    /// An index that cannot be rebuilt (an indexed column is missing from the
+    /// table schema) is dropped and reported on stderr; see
+    /// [`try_rebuild_indexes`](Self::try_rebuild_indexes).
     pub fn rebuild_indexes(&mut self, table_name: &str) {
+        let _ = self.try_rebuild_indexes(table_name);
+    }
+
+    /// [`rebuild_indexes`](Self::rebuild_indexes), also returning an error
+    /// naming the indexes that could not be rebuilt.
+    ///
+    /// Such an index's definition no longer matches its table, so it can hold
+    /// no correct entries. Keeping it (even emptied) would let the planner
+    /// pick it and silently return no rows, so it is dropped from both the
+    /// storage layer and the catalog: queries fall back to a table scan, which
+    /// is correct, and the database still opens. Every caller (checkpoint
+    /// load, WAL recovery, compaction, MVCC GC, live DML) goes through here,
+    /// so the drop is announced on stderr on every path — a `log` warning
+    /// alone is invisible in the CLI. The other indexes are rebuilt normally.
+    pub fn try_rebuild_indexes(&mut self, table_name: &str) -> Result<(), StorageError> {
         self.snapshot_operations_for_mutation();
-        self.operations.rebuild_indexes(&self.catalog, &self.tables, table_name);
+        let unresolvable = self.operations.rebuild_indexes(&self.catalog, &self.tables, table_name);
+        if unresolvable.is_empty() {
+            return Ok(());
+        }
+        let mut dropped = Vec::new();
+        for key in unresolvable {
+            let Some(meta) = self.get_index(&key).cloned() else { continue };
+            let bare_table =
+                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
+            let qualified_table = format!("{}.{}", meta.schema, bare_table);
+            if let Err(e) = self.catalog.drop_index(&qualified_table, &meta.index_name) {
+                log::debug!("no catalog entry for unusable index {}: {}", meta.index_name, e);
+            }
+            if let Err(e) = self.drop_index(&key) {
+                log::warn!("failed to drop unusable index {}: {}", meta.index_name, e);
+            }
+            dropped.push(meta.index_name);
+        }
+        let message = format!(
+            "index(es) {} on table '{}' could not be rebuilt (an indexed column no longer exists) \
+             and were dropped; queries use a table scan instead. Re-create them with CREATE INDEX.",
+            dropped.join(", "),
+            table_name
+        );
+        log::warn!("{}", message);
+        eprintln!("warning: {}", message);
+        Err(StorageError::InvalidIndexColumn(message))
     }
 
     /// Empty the body of every expression and partial index on `table_name`

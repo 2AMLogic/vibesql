@@ -561,8 +561,9 @@ fn test_mixed_explicit_and_auto_rowid() {
     // First row: explicit rowid 10
     assert_eq!(result[0].values[0], vibesql_types::SqlValue::Bigint(10));
     assert_eq!(result[0].values[1], vibesql_types::SqlValue::Integer(100));
-    // Second row: auto-assigned rowid 2 (physical index 1 + 1)
-    assert_eq!(result[1].values[0], vibesql_types::SqlValue::Bigint(2));
+    // Second row: auto-assigned rowid 11 (largest rowid so far + 1, as in
+    // SQLite; never the physical index + 1, which can repeat a rowid)
+    assert_eq!(result[1].values[0], vibesql_types::SqlValue::Bigint(11));
     assert_eq!(result[1].values[1], vibesql_types::SqlValue::Integer(200));
     // Third row: explicit rowid 20
     assert_eq!(result[2].values[0], vibesql_types::SqlValue::Bigint(20));

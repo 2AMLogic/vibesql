@@ -133,6 +133,37 @@ pub struct WalWriter<W: Write + Seek> {
     entry_count: u64,
 }
 
+/// Largest serialized entry the WAL can frame: the length prefix is a `u32`.
+pub const MAX_WAL_ENTRY_SIZE: usize = u32::MAX as usize;
+
+/// The `u32` length prefix for an entry of `len` bytes, or an error when it
+/// exceeds `max`. A plain `as u32` cast silently wrapped past 4 GiB, framing a
+/// corrupt entry that replay would misread.
+pub(crate) fn checked_entry_len(len: usize, max: usize) -> Result<u32, StorageError> {
+    if len > max.min(MAX_WAL_ENTRY_SIZE) {
+        return Err(StorageError::IoError(format!(
+            "WAL entry of {} bytes exceeds the maximum entry size of {} bytes",
+            len,
+            max.min(MAX_WAL_ENTRY_SIZE)
+        )));
+    }
+    Ok(len as u32)
+}
+
+/// Counts bytes written, discarding them (sizes an entry without buffering).
+#[derive(Default)]
+pub(crate) struct ByteCounter(pub usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl<W: Write + Seek> WalWriter<W> {
     /// Create a new WAL file with header
     pub fn create(mut writer: W) -> Result<Self, StorageError> {
@@ -158,7 +189,7 @@ impl<W: Write + Seek> WalWriter<W> {
         let mut entry_buf = Vec::new();
         entry.serialize(&mut entry_buf)?;
 
-        let len = entry_buf.len() as u32;
+        let len = checked_entry_len(entry_buf.len(), MAX_WAL_ENTRY_SIZE)?;
         let checksum = crc32(&entry_buf);
 
         // Write: [len:u32][crc:u32][data:...]
@@ -271,6 +302,19 @@ mod tests {
 
     use super::*;
     use crate::wal::entry::WalOp;
+
+    /// An entry too large for the `u32` length prefix is refused, never
+    /// framed with a wrapped length.
+    #[test]
+    fn test_oversized_entry_is_refused() {
+        assert_eq!(checked_entry_len(100, 100).unwrap(), 100);
+        let err = checked_entry_len(101, 100).unwrap_err();
+        assert!(err.to_string().contains("exceeds the maximum entry size"), "{err}");
+        // The real limit applies even when a larger one is requested.
+        assert!(checked_entry_len(MAX_WAL_ENTRY_SIZE, usize::MAX).is_ok());
+        #[cfg(target_pointer_width = "64")]
+        assert!(checked_entry_len(MAX_WAL_ENTRY_SIZE + 1, usize::MAX).is_err());
+    }
 
     #[test]
     fn test_create_wal_file() {

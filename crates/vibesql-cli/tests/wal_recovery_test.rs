@@ -1695,3 +1695,340 @@ fn test_fk_update_actions_survive_crash_replay() {
         &["[cc=1]", "[cn=2]", "[cd=3]", "[cx=4]"],
     );
 }
+
+// ----------------------------------------------------------------------------
+// Row identity across compaction (issue #6893)
+// ----------------------------------------------------------------------------
+//
+// A table compacts once more than half its rows are deleted, renumbering the
+// physical positions of the survivors. Replay never compacts, so WAL row ops
+// logged after a compaction used to carry positions that pointed at a
+// different (or a deleted) row during recovery. WAL format v8 keys
+// `Update`/`Delete` on the row's rowid instead.
+
+/// Compaction inside an explicit transaction: nothing checkpoints until
+/// COMMIT, so the compacting DELETE and the later UPDATE / DELETE all live in
+/// one WAL segment. Before the fix recovery printed `[5=e][6=f]`: the UPDATE
+/// hit a tombstone and the DELETE re-deleted an already-deleted slot.
+#[cfg(unix)]
+#[test]
+fn test_row_ops_after_compaction_in_transaction_survive_crash() {
+    assert_update_survives_crash(
+        "compact_txn.vbsql",
+        "CREATE TABLE t(a INT, b TEXT);\nINSERT INTO t VALUES(1,'a');\n\
+         INSERT INTO t VALUES(2,'b');\nINSERT INTO t VALUES(3,'c');\n\
+         INSERT INTO t VALUES(4,'d');\nINSERT INTO t VALUES(5,'e');\n\
+         INSERT INTO t VALUES(6,'f');\n",
+        "BEGIN;\nDELETE FROM t WHERE a<=4;\nUPDATE t SET b='X' WHERE a=6;\n\
+         DELETE FROM t WHERE a=5;\nCOMMIT;\n",
+        "SELECT '[' || a || '=' || b || ']' FROM t ORDER BY a;\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n",
+        &["[6=X]", "[n=1]"],
+        &["[5=", "[6=f]"],
+    );
+}
+
+/// Autocommit statements after a compacting DELETE (the CLI checkpoint after
+/// each statement fails, so they all stay in the WAL), on a table with an
+/// index and with an INTEGER PRIMARY KEY whose value — the rowid — is itself
+/// changed by an UPDATE.
+#[cfg(unix)]
+#[test]
+fn test_row_ops_after_autocommit_compaction_survive_crash() {
+    assert_update_survives_crash(
+        "compact_auto.vbsql",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT);\nCREATE INDEX t_b ON t(b);\n\
+         INSERT INTO t VALUES(1,'a');\nINSERT INTO t VALUES(2,'b');\n\
+         INSERT INTO t VALUES(3,'c');\nINSERT INTO t VALUES(4,'d');\n",
+        "DELETE FROM t WHERE id<=3;\nINSERT INTO t VALUES(5,'e');\n\
+         UPDATE t SET id=40 WHERE id=4;\nUPDATE t SET b='E' WHERE id=5;\n\
+         DELETE FROM t WHERE id=40;\nINSERT INTO t VALUES(6,'f');\n",
+        "SELECT '[' || id || '=' || b || ']' FROM t ORDER BY id;\n\
+         SELECT '[E=' || id || ']' FROM t WHERE b='E';\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n",
+        &["[5=E]", "[6=f]", "[E=5]", "[n=2]"],
+        &["[4=", "[40=", "[5=e]"],
+    );
+}
+
+// ----------------------------------------------------------------------------
+// UPDATE ... SET rowid and ALTER TABLE rewrites (issue #6900)
+// ----------------------------------------------------------------------------
+
+/// `UPDATE t SET rowid = N` on a table without an INTEGER PRIMARY KEY: the
+/// new rowid lives only in `Row::row_id`, which WAL v7's `Update` did not
+/// carry, so recovery restored the old rowid.
+#[cfg(unix)]
+#[test]
+fn test_update_set_rowid_survives_crash() {
+    assert_update_survives_crash(
+        "set_rowid.vbsql",
+        "CREATE TABLE t(a TEXT);\nINSERT INTO t VALUES('x');\nINSERT INTO t VALUES('y');\n",
+        "UPDATE t SET rowid=10 WHERE a='x';\nUPDATE t SET a='z' WHERE rowid=10;\n",
+        "SELECT '[' || rowid || '=' || a || ']' FROM t ORDER BY rowid;\n\
+         SELECT '[r10=' || a || ']' FROM t WHERE rowid=10;\n",
+        &["[2=y]", "[10=z]", "[r10=z]"],
+        &["[1=", "=x]"],
+    );
+}
+
+/// ALTER TABLE ADD COLUMN with a default rewrites every row and changes the
+/// schema outside the logged row paths. Before the fix the whole ALTER was
+/// lost on a crash (the column did not exist after recovery) and the INSERT
+/// after it failed to replay against the old column count.
+#[cfg(unix)]
+#[test]
+fn test_alter_add_column_with_default_survives_crash() {
+    assert_update_survives_crash(
+        "alter_add.vbsql",
+        "CREATE TABLE t(a INT);\nCREATE INDEX t_a ON t(a);\nINSERT INTO t VALUES(1);\n\
+         INSERT INTO t VALUES(2);\n",
+        "ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'dflt';\nINSERT INTO t(a) VALUES(3);\n\
+         UPDATE t SET b='u' WHERE a=2;\n",
+        // The probe's INSERT also checks the default itself survived.
+        "INSERT INTO t(a) SELECT 4 WHERE NOT EXISTS (SELECT 1 FROM t WHERE a=4);\n\
+         SELECT '[' || a || '=' || coalesce(b,'NULL') || ']' FROM t ORDER BY a;\n\
+         SELECT '[i3=' || b || ']' FROM t WHERE a=3;\n",
+        &["[1=dflt]", "[2=u]", "[3=dflt]", "[4=dflt]", "[i3=dflt]"],
+        &["NULL"],
+    );
+}
+
+/// ALTER TABLE DROP COLUMN removes a value from every row; RENAME COLUMN only
+/// edits the schema. Both must come back from a crash, along with the rows
+/// written against the new shape.
+#[cfg(unix)]
+#[test]
+fn test_alter_drop_and_rename_column_survive_crash() {
+    assert_update_survives_crash(
+        "alter_drop.vbsql",
+        "CREATE TABLE t(a INT, b TEXT, c INT);\nINSERT INTO t VALUES(1,'p',10);\n",
+        "ALTER TABLE t DROP COLUMN b;\nINSERT INTO t VALUES(2,20);\n\
+         ALTER TABLE t RENAME COLUMN c TO cc;\nUPDATE t SET cc=11 WHERE a=1;\n",
+        "SELECT '[' || a || ',' || cc || ']' FROM t ORDER BY a;\n\
+         SELECT '[sql=' || sql || ']' FROM sqlite_master WHERE name='t';\n",
+        &["[1,11]", "[2,20]", "[sql=CREATE TABLE t(a INT, cc INT)]"],
+        &["'p'", "[1,10]"],
+    );
+}
+
+/// ALTER TABLE RENAME TO is logged as DropTable + CreateTable, but the rows
+/// are re-inserted below the logged paths: before the fix the renamed table
+/// came back from a crash empty except for rows written after the rename.
+#[cfg(unix)]
+#[test]
+fn test_alter_rename_table_keeps_rows_across_crash() {
+    assert_update_survives_crash(
+        "alter_rename.vbsql",
+        "CREATE TABLE t(a INT);\nINSERT INTO t VALUES(1);\nINSERT INTO t VALUES(2);\n",
+        "DELETE FROM t WHERE a=2;\nALTER TABLE t RENAME TO u;\nINSERT INTO u VALUES(3);\n\
+         UPDATE u SET a=10 WHERE a=1;\n",
+        "SELECT '[u' || a || ']' FROM u ORDER BY a;\n\
+         SELECT '[n=' || count(*) || ']' FROM u;\n",
+        &["[u3]", "[u10]", "[n=2]"],
+        &["[u1]", "[u2]"],
+    );
+}
+
+/// An ALTER rolled back with its transaction must not reappear after a crash
+/// (the `ReplaceTable` image is buffered with the transaction and discarded).
+#[cfg(unix)]
+#[test]
+fn test_rolled_back_alter_not_replayed() {
+    assert_update_survives_crash(
+        "alter_rollback.vbsql",
+        "CREATE TABLE t(a INT);\nINSERT INTO t VALUES(1);\n",
+        "BEGIN;\nALTER TABLE t ADD COLUMN z INT DEFAULT 5;\nROLLBACK;\nINSERT INTO t VALUES(2);\n",
+        "SELECT '[sql=' || sql || ']' FROM sqlite_master WHERE name='t';\n\
+         SELECT '[' || a || ']' FROM t ORDER BY a;\n",
+        &["[sql=CREATE TABLE t(a INT)]", "[1]", "[2]"],
+        &["z INT"],
+    );
+}
+
+/// Issue #6900 review (1): RENAME COLUMN on an indexed column. Replay used to
+/// keep the index definitions naming the old column, and the post-replay
+/// index rebuild panicked ("Index column should exist"), so the database
+/// could not be opened at all. The image now carries the retargeted index
+/// definitions (single- and multi-column).
+#[cfg(unix)]
+#[test]
+fn test_alter_rename_indexed_column_survives_crash() {
+    assert_update_survives_crash(
+        "alter_rename_indexed.vbsql",
+        "CREATE TABLE t(a INT, b INT, c INT);\nCREATE INDEX iab ON t(a, b);\n\
+         CREATE INDEX ia ON t(a);\nINSERT INTO t VALUES(1,2,3),(4,5,6);\n",
+        "ALTER TABLE t RENAME COLUMN a TO z;\nINSERT INTO t VALUES(7,8,9);\n",
+        "SELECT '[' || z || ',' || b || ',' || c || ']' FROM t WHERE z=4;\n\
+         SELECT '[' || z || ']' FROM t WHERE z=7 AND b=8;\n\
+         SELECT '[idx=' || sql || ']' FROM sqlite_master WHERE type='index' ORDER BY name;\n",
+        &["[4,5,6]", "[7]", "[idx=CREATE INDEX ia ON t(z)]", "[idx=CREATE INDEX iab ON t(z, b)]"],
+        &["panicked", "[1,"],
+    );
+}
+
+/// Issue #6900 review (2): an ALTER that clears the verbatim CREATE TABLE
+/// text (ALTER COLUMN ... SET DEFAULT) used to lose every constraint
+/// rebuilt from that text — CHECK, UNIQUE, FOREIGN KEY and the INTEGER
+/// PRIMARY KEY rowid alias — both on WAL replay and on every later
+/// checkpoint reload.
+#[cfg(unix)]
+#[test]
+fn test_alter_clearing_sql_source_keeps_constraints_across_crash() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("alter_constraints.vbsql");
+    let bin = vibesql_binary();
+    let Some(()) = crash_after(
+        bin,
+        &db_path,
+        home.path(),
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE p(id INTEGER PRIMARY KEY);\nINSERT INTO p VALUES(1);\n\
+         CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT CHECK(b>0), u INT UNIQUE, \
+         f INT REFERENCES p(id));\nINSERT INTO t VALUES(5,1,1,1,1);\n",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT 7;\n",
+    ) else {
+        return;
+    };
+    for when in ["recovery session", "after post-recovery checkpoint"] {
+        // CHECK and UNIQUE violations are skipped by OR IGNORE; the rowid
+        // alias makes the auto-assigned id equal the rowid.
+        let probe = "PRAGMA foreign_keys=ON;\nDELETE FROM t WHERE id<>5;\n\
+                     INSERT OR IGNORE INTO t(b,u) VALUES(-1,50);\n\
+                     INSERT OR IGNORE INTO t(b,u) VALUES(2,1);\n\
+                     INSERT INTO t(b,u) VALUES(3,70);\n\
+                     SELECT '[' || (rowid = id) || ',' || a || ',' || b || ',' || u || ']' \
+                     FROM t ORDER BY id;\n";
+        let (ok, out) = run_raw_script(bin, &db_path, home.path(), probe);
+        assert!(ok, "{when}: probe must succeed; got:\n{out}");
+        // `rowid = id` is 1 only while id is still the rowid alias.
+        assert!(out.contains("[1,1,1,1]") && out.contains("[1,7,3,70]"), "{when}:\n{out}");
+        assert!(
+            !out.contains(",-1,") && !out.contains(",2,1]"),
+            "{when}: CHECK/UNIQUE lost:\n{out}"
+        );
+
+        let (ok, out) = run_raw_script(
+            bin,
+            &db_path,
+            home.path(),
+            "PRAGMA foreign_keys=ON;\nINSERT INTO t(b,u,f) VALUES(2,60,99);\n",
+        );
+        assert!(!ok && out.contains("FOREIGN KEY"), "{when}: FK must be enforced; got:\n{out}");
+    }
+}
+
+/// Issue #6900 review (3): RENAME TO re-inserts only the live rows, which
+/// renumbers their positions, so the reattached index bodies (plain,
+/// expression and partial) must be rebuilt — before the fix `WHERE a=3`
+/// returned the row that used to sit at a=3's old position. Checked live (the
+/// same session) and after a crash.
+#[cfg(unix)]
+#[test]
+fn test_alter_rename_table_after_delete_keeps_indexes_correct() {
+    let setup = "CREATE TABLE t(a INT, b TEXT);\nCREATE INDEX ia ON t(a);\n\
+                 CREATE INDEX ie ON t(a+0);\nCREATE INDEX ip ON t(a) WHERE a>2;\n\
+                 INSERT INTO t VALUES(1,'one'),(2,'two'),(3,'three'),(4,'four'),(5,'five');\n";
+    let change = "DELETE FROM t WHERE a=1;\nALTER TABLE t RENAME TO u;\n";
+    let probe = "SELECT '[' || b || ']' FROM u WHERE a=3;\n\
+                 SELECT '[e' || b || ']' FROM u WHERE a+0=4;\n\
+                 SELECT '[p' || b || ']' FROM u WHERE a>2 AND a=5;\n";
+    let want = ["[three]", "[efour]", "[pfive]"];
+    let reject = ["[two]", "[four]", "[efive]", "[one]"];
+
+    let home = tempfile::tempdir().unwrap();
+    let (ok, out) = run_raw_script(
+        vibesql_binary(),
+        &home.path().join("live.vbsql"),
+        home.path(),
+        &format!("{setup}{change}{probe}"),
+    );
+    assert!(ok, "live: {out}");
+    for w in want {
+        assert!(out.contains(w), "live: expected `{w}` in:\n{out}");
+    }
+    for r in reject {
+        assert!(!out.contains(r), "live: unexpected `{r}` in:\n{out}");
+    }
+
+    assert_update_survives_crash("alter_rename_idx.vbsql", setup, change, probe, &want, &reject);
+}
+
+/// Issue #6900 review (4): renaming an FK parent (RENAME COLUMN, RENAME TO)
+/// rewrites the child's REFERENCES clause. Only the parent used to be logged,
+/// so after a crash the child still referenced the old names and every
+/// insert into it failed with "foreign key mismatch".
+#[cfg(unix)]
+#[test]
+fn test_fk_parent_renames_survive_crash() {
+    assert_update_survives_crash(
+        "alter_fk_parent.vbsql",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE p(id INTEGER PRIMARY KEY, k INT UNIQUE);\n\
+         CREATE TABLE c(x INT REFERENCES p(k));\nINSERT INTO p VALUES(1,10);\n",
+        "PRAGMA foreign_keys=ON;\nALTER TABLE p RENAME COLUMN k TO kk;\nALTER TABLE p RENAME TO pp;\n",
+        "PRAGMA foreign_keys=ON;\nDELETE FROM c;\nINSERT INTO c VALUES(10);\n\
+         SELECT '[c' || x || ']' FROM c;\n\
+         SELECT '[sql=' || sql || ']' FROM sqlite_master WHERE name='c';\n",
+        &["[c10]", "[sql=CREATE TABLE c(x INT REFERENCES \"pp\"(kk))]"],
+        &["mismatch", "REFERENCES p(k)"],
+    );
+}
+
+/// Issue #6909: `ALTER TABLE ... RENAME TO` followed by a crash. Replay
+/// restored the rows under the new name but left every index attached to the
+/// old table: UNIQUE was no longer enforced, `sqlite_master` listed the
+/// indexes on the old name, the planner scanned, and spatial/vector indexes
+/// warned "table main.g not found" on every open. The image's copy of each
+/// index was skipped as a duplicate of the stale old-name index; replay now
+/// drops any same-named index before re-creating it from the image.
+#[cfg(unix)]
+#[test]
+fn test_alter_rename_table_moves_indexes_across_crash() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("rename_indexes.vbsql");
+    let bin = vibesql_binary();
+    let Some(()) = crash_after(
+        bin,
+        &db_path,
+        home.path(),
+        "CREATE TABLE g(id INTEGER, v TEXT, geom TEXT, e VECTOR(3));\n\
+         CREATE UNIQUE INDEX ux ON g(id);\nCREATE SPATIAL INDEX gs ON g(geom);\n\
+         CREATE INDEX gv ON g USING hnsw (e) WITH (m = 8, ef_construction = 32);\n\
+         INSERT INTO g VALUES(1,'a','POINT(1 2)',NULL);\n\
+         INSERT INTO g VALUES(2,'b','POINT(3 4)',NULL);\n",
+        "ALTER TABLE g RENAME TO g2;\n",
+    ) else {
+        return;
+    };
+    for when in ["recovery session", "after post-recovery checkpoint"] {
+        let (ok, out) = run_raw_script(
+            bin,
+            &db_path,
+            home.path(),
+            "SELECT '[' || name || ',' || tbl_name || ']' FROM sqlite_master \
+             WHERE type='index' ORDER BY name;\n\
+             EXPLAIN QUERY PLAN SELECT v FROM g2 WHERE id=2;\n\
+             SHOW INDEX FROM g2;\n\
+             SELECT '[n=' || count(*) || ']' FROM g2;\n",
+        );
+        assert!(ok, "{when}: probe must succeed; got:\n{out}");
+        for want in ["[gs,g2]", "[gv,g2]", "[ux,g2]", "USING INDEX ux", "SPATIAL", "HNSW", "[n=2]"]
+        {
+            assert!(out.contains(want), "{when}: expected `{want}` in:\n{out}");
+        }
+        assert!(!out.contains("could not rebuild"), "{when}: index warning on open:\n{out}");
+
+        let (ok, out) =
+            run_raw_script(bin, &db_path, home.path(), "INSERT INTO g2(id,v) VALUES(1,'dup');\n");
+        assert!(
+            !ok && out.contains("UNIQUE constraint failed"),
+            "{when}: UNIQUE index must be enforced on the renamed table; got:\n{out}"
+        );
+        // The spatial and vector indexes exist on g2 (re-creating them fails).
+        for create in
+            ["CREATE SPATIAL INDEX gs ON g2(geom);\n", "CREATE INDEX gv ON g2 USING hnsw (e);\n"]
+        {
+            let (ok, out) = run_raw_script(bin, &db_path, home.path(), create);
+            assert!(!ok && out.contains("already exists"), "{when}: `{create}` got:\n{out}");
+        }
+    }
+}

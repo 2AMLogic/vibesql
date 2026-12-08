@@ -994,12 +994,13 @@ fn test_row_id_roundtrip_v13() {
     db.create_table(schema).unwrap();
 
     let table = db.get_table_mut("rowid_rt").unwrap();
-    // Implicit rowid (physical position 0 → rowid 1).
+    // No rowid given: allocated (empty table → rowid 1).
     table.insert(crate::Row::new(vec![SqlValue::Integer(10)])).unwrap();
     // Explicit rowid well past the physical count.
     table.insert(crate::Row::with_row_id(vec![SqlValue::Integer(20)], 42)).unwrap();
-    // Tombstoned row: dropped at save, but the following row's implicit
-    // rowid (physical position 3 → rowid 4) must NOT shift down to 3.
+    // Tombstoned row: dropped at save, but the following row's rowid (the
+    // allocator's max + 1 = 44; never its physical position + 1, issue #6900
+    // review) must NOT shift.
     table.insert(crate::Row::new(vec![SqlValue::Integer(30)])).unwrap();
     table.insert(crate::Row::new(vec![SqlValue::Integer(40)])).unwrap();
     assert!(table.mark_deleted_inplace(2));
@@ -1019,12 +1020,12 @@ fn test_row_id_roundtrip_v13() {
             .and_then(|(_, r)| r.row_id)
             .unwrap_or_else(|| panic!("row x={x} must carry a persisted rowid after reload"))
     };
-    assert_eq!(rowid_of(10), 1, "implicit rowid materialized from physical position");
+    assert_eq!(rowid_of(10), 1, "first allocated rowid");
     assert_eq!(rowid_of(20), 42, "explicit rowid preserved");
-    assert_eq!(rowid_of(40), 4, "rowid must not shift when a tombstone is dropped at save");
+    assert_eq!(rowid_of(40), 44, "rowid must not shift when a tombstone is dropped at save");
 
     // Allocation continuity: the next rowid must exceed every persisted one.
-    assert_eq!(loaded.next_rowid(), 43);
+    assert_eq!(loaded.next_rowid(), 45);
 }
 
 /// Negative rowids round-trip and never poison allocation (PR #5891 judge

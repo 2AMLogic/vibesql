@@ -314,6 +314,44 @@ impl Database {
         Some(table)
     }
 
+    /// Replace table `name`'s schema and contents with `schema` and `rows`
+    /// (each carrying its rowid), or only its schema when `rows` is `None`.
+    /// Only for crash-recovery replay of a `WalOp::ReplaceTable` (#6900);
+    /// nothing is logged. The caller re-registers the table's indexes from
+    /// the image and rebuilds their bodies afterwards. The table is swapped
+    /// only once every row has been accepted, so a failure leaves it
+    /// untouched.
+    pub(crate) fn replace_table_for_recovery(
+        &mut self,
+        name: &str,
+        schema: TableSchema,
+        rows: Option<Vec<Row>>,
+    ) -> Result<(), StorageError> {
+        let key = self
+            .resolve_table_key_for_write(name)
+            .ok_or_else(|| StorageError::TableNotFound(name.to_string()))?;
+        match rows {
+            Some(rows) => {
+                let mut table = Table::new(schema.clone());
+                for row in rows {
+                    table.insert(row)?;
+                }
+                self.tables.insert(key.clone(), table);
+            }
+            // Schema-only image: the rows are unchanged.
+            None => {
+                let table = self
+                    .tables
+                    .get_mut(&key)
+                    .ok_or_else(|| StorageError::TableNotFound(name.to_string()))?;
+                *table.schema_mut() = schema.clone();
+            }
+        }
+        self.catalog.replace_table_schema(&key, schema);
+        self.columnar_cache.invalidate(&key);
+        Ok(())
+    }
+
     /// Install, refresh, or clear the WAL update hook on table `key` (#6892).
     ///
     /// This is what makes `Table::update_row*` / `update_column_inplace` a
@@ -495,9 +533,13 @@ impl Database {
                 table_name: table_name.to_string(),
                 row_id: row_index as u64,
                 values: row.values.to_vec(),
-                // Effective SQLite rowid (issue #5835): explicit when the row
-                // carries one, else the implicit physical position + 1.
-                rowid: Some(row.row_id.unwrap_or(row_index as u64 + 1)),
+                // Effective SQLite rowid as stored (issue #5835): the table
+                // assigns one to a row inserted without it.
+                rowid: Some(
+                    self.get_table(table_name)
+                        .and_then(|t| t.effective_rowid_at(row_index))
+                        .unwrap_or(row_index as u64 + 1),
+                ),
             });
         }
 
@@ -611,8 +653,12 @@ impl Database {
                     table_name: table_name.to_string(),
                     row_id: row_index as u64,
                     values: row.values.to_vec(),
-                    // Effective SQLite rowid (issue #5835).
-                    rowid: Some(row.row_id.unwrap_or(row_index as u64 + 1)),
+                    // Effective SQLite rowid as stored (issue #5835).
+                    rowid: Some(
+                        self.get_table(table_name)
+                            .and_then(|t| t.effective_rowid_at(row_index))
+                            .unwrap_or(row_index as u64 + 1),
+                    ),
                 });
             }
 
@@ -953,6 +999,17 @@ impl Database {
 ///   `[without_rowid: u8]`
 ///   `[has_sql_source: u8]` — if 1: `[len: u32 LE][utf8 bytes]`
 ///
+/// Trailer version 2 (issue #6900) appends, per column in column order, the
+/// per-column fields the checkpoint catalog persists and the v1 blob dropped:
+///   `[has_default: u8]` — if 1: binary expression (`persistence::binary::expression`)
+///   `[has_collation: u8]` — if 1: `[len: u32 LE][utf8 bytes]`
+///   `[has_generated: u8]` — if 1: binary expression
+///   `[is_exact_integer_type: u8]`
+/// Without it, a column `DEFAULT` from a `CREATE TABLE` (or an `ALTER TABLE
+/// ADD COLUMN`, logged as `ReplaceTable`) replayed from the WAL was lost, and
+/// later inserts stored NULL instead of the default. A v1 reader stops after
+/// the v1 fields, so it ignores the v2 section.
+///
 /// Compatibility: the blob is length-prefixed inside the WAL entry, and the
 /// legacy deserializer stops after the column list (ignoring trailing bytes),
 /// so old binaries read new blobs fine; new binaries treat a blob ending at
@@ -985,8 +1042,8 @@ pub(crate) fn serialize_table_schema(schema: &vibesql_catalog::TableSchema) -> V
         data.push(if col.nullable { 1 } else { 0 });
     }
 
-    // ---- Constraint/durability trailer, version 1 (issue #5883) ----
-    data.push(1); // trailer version
+    // ---- Constraint/durability trailer (issue #5883), version 2 (#6900) ----
+    data.push(2); // trailer version
 
     match &schema.primary_key {
         Some(pk_cols) => {
@@ -1011,5 +1068,37 @@ pub(crate) fn serialize_table_schema(schema: &vibesql_catalog::TableSchema) -> V
         None => data.push(0),
     }
 
+    // ---- Trailer version 2 (issue #6900): per-column fields ----
+    for col in &schema.columns {
+        push_optional_expression(&mut data, col.default_value.as_ref());
+        match &col.collation {
+            Some(coll) => {
+                data.push(1);
+                data.extend_from_slice(&(coll.len() as u32).to_le_bytes());
+                data.extend_from_slice(coll.as_bytes());
+            }
+            None => data.push(0),
+        }
+        push_optional_expression(&mut data, col.generated_expr.as_ref());
+        data.push(if col.is_exact_integer_type { 1 } else { 0 });
+    }
+
     data
+}
+
+/// Append a present-flag byte plus the binary-encoded expression (schema
+/// blob trailer v2). An expression the binary codec cannot encode is written
+/// as absent, so the blob stays well-formed.
+fn push_optional_expression(data: &mut Vec<u8>, expr: Option<&vibesql_ast::Expression>) {
+    let encoded = expr.and_then(|e| {
+        let mut buf = Vec::new();
+        crate::persistence::binary::write_expression(&mut buf, e).ok().map(|_| buf)
+    });
+    match encoded {
+        Some(buf) => {
+            data.push(1);
+            data.extend_from_slice(&buf);
+        }
+        None => data.push(0),
+    }
 }

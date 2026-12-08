@@ -81,6 +81,28 @@ fn columnar_index_in(deleted: &[bool], physical_index: usize) -> usize {
     physical_index - deleted_before
 }
 
+/// Effective SQLite rowid of `row` stored at physical `position`, as the u64
+/// bit pattern: the INTEGER PRIMARY KEY alias value when the table has one,
+/// else the row's explicit `row_id`, else the implicit `position + 1`.
+///
+/// This is the same rule the checkpoint writer materializes
+/// (`persistence/binary/data.rs`) and that `Table::compact` stamps onto
+/// surviving rows before shifting them, so a row keeps this identity across
+/// compaction, checkpoints and WAL replay. WAL `Update`/`Delete` ops are keyed
+/// on it (WAL format v8, #6893) because physical positions do not survive
+/// either compaction or a checkpoint (which drops tombstones).
+pub(crate) fn effective_rowid(
+    schema: &vibesql_catalog::TableSchema,
+    row: &Row,
+    position: usize,
+) -> u64 {
+    let alias = schema.rowid_alias_column.and_then(|i| match row.values.get(i) {
+        Some(SqlValue::Integer(v)) | Some(SqlValue::Bigint(v)) => Some(*v as u64),
+        _ => None,
+    });
+    alias.or(row.row_id).unwrap_or(position as u64 + 1)
+}
+
 /// Result of a delete operation, indicating how many rows were deleted
 /// and whether table compaction occurred.
 ///
@@ -327,6 +349,29 @@ impl Table {
         self.wal_hook.as_ref().filter(|h| h.is_live())
     }
 
+    /// Emit a `WalOp::Update` for the row now stored at `index` (#6892),
+    /// keyed on the row's stable rowid identity (#6893): `old_rowid` is the
+    /// effective rowid the row had before the update, and the new one is
+    /// derived from the stored row, so `UPDATE ... SET rowid = N` replays
+    /// with the new rowid (#6900).
+    fn log_wal_update(&self, index: usize, old_row: &Row, old_rowid: u64) {
+        if let Some(hook) = self.live_wal_hook() {
+            let new_row = &self.rows[index];
+            let new_rowid = effective_rowid(&self.schema, new_row, index);
+            hook.log_update(index, old_row, new_row, old_rowid, new_rowid);
+        }
+    }
+
+    /// Effective rowid of the live row at physical `position`, or `None`
+    /// when the position is out of bounds or the row is deleted.
+    ///
+    /// This is the stable row identity WAL `Update`/`Delete` ops are keyed on
+    /// (#6893): unlike the physical position it survives compaction and the
+    /// tombstone-dropping checkpoint writer. See [`effective_rowid`].
+    pub fn effective_rowid_at(&self, position: usize) -> Option<u64> {
+        self.get_row(position).map(|row| effective_rowid(&self.schema, row, position))
+    }
+
     /// Track a row's effective *signed* rowid for allocation (issue #5835,
     /// extended by issue #6173).
     ///
@@ -371,6 +416,21 @@ impl Table {
         self.native_columnar.is_some()
     }
 
+    /// Give a row that arrives without a rowid (and whose table has neither a
+    /// rowid alias nor WITHOUT ROWID) the next allocated rowid.
+    fn assign_missing_rowid(&self, row: &mut Row) -> Result<(), StorageError> {
+        if row.row_id.is_none()
+            && self.schema.rowid_alias_column.is_none()
+            && !self.schema.without_rowid
+        {
+            let rowid = self.allocate_rowid_u64().map_err(|_| {
+                StorageError::Other("database or disk is full: no unused rowid".to_string())
+            })?;
+            row.row_id = Some(rowid);
+        }
+        Ok(())
+    }
+
     /// Insert a row into the table
     ///
     /// For row-oriented tables, rows are stored directly in a Vec.
@@ -380,7 +440,14 @@ impl Table {
         // Normalize and validate row (column count, type checking, NULL checking, value
         // normalization)
         let normalizer = RowNormalizer::new(&self.schema);
-        let normalized_row = normalizer.normalize_and_validate(row)?;
+        let mut normalized_row = normalizer.normalize_and_validate(row)?;
+
+        // A row inserted without a rowid (storage-API callers; the SQL INSERT
+        // path always assigns one) gets the next allocated rowid, never the
+        // implicit `position + 1`: after a compaction renumbered positions,
+        // `position + 1` can repeat a rowid a surviving row already carries,
+        // giving two rows the same identity (WAL replay locates rows by it).
+        self.assign_missing_rowid(&mut normalized_row)?;
 
         // Detect sequential append pattern before inserting
         if let Some(pk_indices) = self.schema.get_primary_key_indices() {
@@ -504,7 +571,9 @@ impl Table {
         let start_index = self.rows.len();
 
         // Phase 3: Insert all rows into storage
-        for row in normalized_rows {
+        for mut row in normalized_rows {
+            // Same rowid assignment as `insert` (never `position + 1`).
+            self.assign_missing_rowid(&mut row)?;
             // Track the largest effective rowid ever assigned (issue #5835).
             self.track_effective_rowid(&row, self.rows.len());
             self.rows.push(row);
@@ -1103,8 +1172,9 @@ impl Table {
         }
 
         // WAL chokepoint (#6892).
-        if let Some(hook) = self.live_wal_hook() {
-            hook.log_update(index, &old_row, &normalized_row);
+        if self.live_wal_hook().is_some() {
+            let old_rowid = effective_rowid(&self.schema, &old_row, index);
+            self.log_wal_update(index, &old_row, old_rowid);
         }
 
         Ok(())
@@ -1169,8 +1239,9 @@ impl Table {
         }
 
         // WAL chokepoint (#6892).
-        if let Some(hook) = self.live_wal_hook() {
-            hook.log_update(index, &old_row, &self.rows[index]);
+        if self.live_wal_hook().is_some() {
+            let old_rowid = effective_rowid(&self.schema, &old_row, index);
+            self.log_wal_update(index, &old_row, old_rowid);
         }
 
         Ok(())
@@ -1204,6 +1275,11 @@ impl Table {
         // Update affected indexes BEFORE replacing row
         self.indexes.update_selective(&self.schema, old_row, &new_row, index, &affected_indexes);
 
+        // WAL row identity (#6893): taken from the stored row before it is
+        // overwritten (the caller's `old_row` may be a copy).
+        let wal_old_rowid =
+            self.live_wal_hook().map(|_| effective_rowid(&self.schema, &self.rows[index], index));
+
         // Update the row (direct move, no validation)
         self.rows[index] = new_row;
 
@@ -1216,8 +1292,8 @@ impl Table {
         }
 
         // WAL chokepoint (#6892).
-        if let Some(hook) = self.live_wal_hook() {
-            hook.log_update(index, old_row, &self.rows[index]);
+        if let Some(old_rowid) = wal_old_rowid {
+            self.log_wal_update(index, old_row, old_rowid);
         }
     }
 
@@ -1262,8 +1338,9 @@ impl Table {
             }
         }
 
-        if let (Some(hook), Some(old_row)) = (self.live_wal_hook(), wal_old_row) {
-            hook.log_update(row_index, &old_row, &self.rows[row_index]);
+        if let Some(old_row) = wal_old_row {
+            let old_rowid = effective_rowid(&self.schema, &old_row, row_index);
+            self.log_wal_update(row_index, &old_row, old_rowid);
         }
     }
 
