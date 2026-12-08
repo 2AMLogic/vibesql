@@ -205,7 +205,7 @@ impl MemoryMonitor {
         Self {
             threshold_percent,
             high_water_mark_bytes: AtomicU64::new(0),
-            system: System::new_all(),
+            system: System::new_all().expect("failed to initialize sysinfo System"),
         }
     }
 
@@ -214,7 +214,7 @@ impl MemoryMonitor {
         Self {
             threshold_percent: threshold_percent.clamp(10.0, 99.0),
             high_water_mark_bytes: AtomicU64::new(0),
-            system: System::new_all(),
+            system: System::new_all().expect("failed to initialize sysinfo System"),
         }
     }
 
