@@ -192,6 +192,107 @@ fn test_uncommitted_dml_not_replayed() {
     assert_eq!(rows[0].values[0], SqlValue::Integer(1));
 }
 
+/// Sorted integer ids of every live row in the (single) table whose name
+/// contains `needle`.
+fn recovered_ids(db: &Database, needle: &str) -> Vec<i64> {
+    let name = db
+        .list_tables()
+        .into_iter()
+        .find(|t| t.to_lowercase().contains(needle))
+        .unwrap_or_else(|| panic!("table {needle} should be recovered"));
+    let mut ids: Vec<i64> = db
+        .get_table(&name)
+        .unwrap()
+        .scan_live()
+        .map(|(_, r)| match &r.values[0] {
+            SqlValue::Integer(i) => *i,
+            other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// #6774: a `DURABLE` transaction is acknowledged (its `COMMIT` returns) only
+/// after the WAL is synced to stable storage, so it is recoverable from the
+/// WAL alone — no checkpoint, and with the engine still running (no
+/// shutdown flush that could mask a missing barrier). A later transaction
+/// that never commits is not recovered.
+///
+/// This asserts acknowledgement ordering and WAL-only recovery; the fsync
+/// itself is verified by the storage crate's fault-injection tests (a
+/// process-level test cannot observe power-loss durability).
+#[test]
+fn test_acknowledged_durable_transaction_recovers_from_wal_only() {
+    use vibesql_storage::wal::TransactionDurability;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("durable_txn.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+
+    let mut db = Database::new();
+    db.enable_persistence(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap());
+    assert!(db.persistence_provides_durable_sync(), "file-backed WAL must claim fsync");
+
+    db.create_table(simple_schema("ledger")).unwrap();
+    db.begin_transaction_with_durability(TransactionDurability::ForceDurable).unwrap();
+    db.insert_row("ledger", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
+    db.commit_transaction().unwrap();
+    let syncs = db.persistence_stats().unwrap().durable_syncs;
+    assert!(syncs >= 1, "a DURABLE commit must perform a storage sync");
+
+    // Uncommitted work at "crash" time. Push it to the file so recovery
+    // definitely sees (and must discard) it.
+    db.begin_transaction().unwrap();
+    db.insert_row("ledger", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
+    db.sync_persistence().unwrap();
+
+    // Recover while the engine is still alive.
+    let (recovered, _) =
+        RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+    assert_eq!(recovered_ids(&recovered, "ledger"), vec![1]);
+    drop(db);
+}
+
+/// #6801: commits made after a checkpoint truncated the WAL must keep
+/// reaching the current WAL pathname. Before the fix the live engine kept
+/// appending to the old, renamed-over inode, so B was lost on crash.
+#[test]
+fn test_commits_after_checkpoint_truncation_recover_from_current_wal() {
+    use vibesql_storage::wal::CheckpointWriter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("post_ckpt.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+
+    let mut db = Database::new();
+    db.enable_persistence(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap());
+    let mut checkpoints = CheckpointWriter::new(&checkpoint_dir).unwrap();
+
+    db.create_table(simple_schema("post")).unwrap();
+    for round in 0..3i64 {
+        // A — then checkpoint + truncate exactly like `WalState::checkpoint`.
+        db.insert_row("post", Row::from_vec(vec![SqlValue::Integer(round * 10 + 1)])).unwrap();
+        db.sync_persistence().unwrap();
+        let lsn = db.persistence_next_lsn().unwrap() - 1;
+        checkpoints.create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 1).unwrap();
+        db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+
+        // B — synced, but no further checkpoint.
+        db.insert_row("post", Row::from_vec(vec![SqlValue::Integer(round * 10 + 2)])).unwrap();
+        db.sync_persistence().unwrap();
+
+        let (recovered, _) =
+            RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+        let ids = recovered_ids(&recovered, "post");
+        assert!(
+            ids.contains(&(round * 10 + 1)) && ids.contains(&(round * 10 + 2)),
+            "round {round}: A and B must both be recovered, got {ids:?}"
+        );
+    }
+    drop(db);
+}
+
 // ----------------------------------------------------------------------------
 // End-to-end subprocess SIGKILL test (exercises the real CLI wiring)
 // ----------------------------------------------------------------------------
@@ -300,12 +401,22 @@ fn test_subprocess_ddl_survives_sigkill_with_wal() {
 #[cfg(unix)]
 #[test]
 fn test_subprocess_committed_rows_survive_sigkill() {
-    use std::{io::Write, thread, time::Duration};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    // Printed by a SELECT issued after the last INSERT. Script mode runs the
+    // statements in order and performs each modifying statement's WAL-active
+    // save before moving on, so seeing this marker on stdout means all three
+    // inserts have been executed AND checkpointed — a readiness signal instead
+    // of a fixed sleep that could be too short on a loaded machine.
+    const READY: &str = "rows_crash_ready_marker";
 
     let home = tempfile::tempdir().unwrap();
     let db_path = home.path().join("rows_crash.vbsql");
     let db_str = db_path.to_string_lossy().to_string();
-    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
 
     // --- Session 1: create a table and insert rows over stdin (each auto-commit
     // modification statement drives the WAL-active save path), then SIGKILL.
@@ -314,7 +425,7 @@ fn test_subprocess_committed_rows_survive_sigkill() {
         .arg(&db_str)
         .env("HOME", home.path())
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn vibesql");
@@ -325,23 +436,32 @@ fn test_subprocess_committed_rows_survive_sigkill() {
         writeln!(stdin, "INSERT INTO survivors VALUES (1, 'alpha');").unwrap();
         writeln!(stdin, "INSERT INTO survivors VALUES (2, 'beta');").unwrap();
         writeln!(stdin, "INSERT INTO survivors VALUES (3, 'gamma');").unwrap();
+        writeln!(stdin, "SELECT '{READY}' AS ready;").unwrap();
         stdin.flush().unwrap();
         // Drop stdin (EOF) so script mode processes the statements and runs the
         // per-statement WAL-active save for each.
     }
 
-    // Wait until the WAL-active save path has produced sibling files on disk.
-    let mut waited = Duration::ZERO;
-    let step = Duration::from_millis(50);
-    while !(wal_path.exists() || checkpoint_dir.exists()) && waited < Duration::from_secs(10) {
-        thread::sleep(step);
-        waited += step;
-    }
-    // Give the script a moment to finish applying all three inserts.
-    thread::sleep(Duration::from_millis(300));
+    // Wait (generously) for the readiness marker on the child's stdout.
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) if line.contains(READY) => {
+                    let _ = tx.send(());
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(60)).is_ok();
 
     let _ = child.kill();
     let _ = child.wait();
+    assert!(ready, "vibesql never reported that all inserts were executed and saved");
 
     // --- Session 2: reopen and confirm all three committed rows are present.
     let output = Command::new(vibesql_binary())

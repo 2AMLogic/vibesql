@@ -21,10 +21,16 @@
 //
 // ## Batching Strategy
 //
-// Entries are batched before writing to reduce fsync overhead:
+// Entries are batched before writing to reduce write-syscall overhead:
 // - Time-based: flush every N ms (default 50ms)
 // - Count-based: flush every M entries (default 1000)
 // - Whichever threshold is reached first triggers a flush
+//
+// A batch flush hands bytes to the OS only (no fsync): it survives a process
+// crash but not a power loss / kernel crash. Storage-level sync
+// (`File::sync_data`) happens only at durability barriers — an explicit
+// `PersistenceEngine::sync` (used by checkpoints and by sync-on-commit
+// transactions) and shutdown — so Lazy batching never pays for fsync (#6774).
 //
 // ## WASM Compatibility
 //
@@ -34,7 +40,6 @@
 use super::{
     durability::{DurabilityConfig, DurabilityMode},
     entry::{Lsn, WalEntry, WalOp},
-    writer::WalWriter,
 };
 use crate::StorageError;
 
@@ -143,12 +148,20 @@ impl PersistenceConfig {
 pub enum WalMessage {
     /// A WAL entry to persist
     Entry(WalEntry),
-    /// Force an immediate flush
+    /// Force an immediate flush (hand buffered bytes to the OS; no fsync)
     Flush,
-    /// Flush and send completion notification
+    /// Durability barrier: write and flush every queued entry, sync the WAL
+    /// to stable storage, then report the result through the notifier.
     FlushAndNotify(FlushNotifier),
-    /// Shutdown the writer thread
-    Shutdown,
+    /// Write and flush every queued entry to the OS (no storage sync), then
+    /// report the result through the notifier.
+    WriteAndNotify(FlushNotifier),
+    /// Truncate the live WAL after a checkpoint and redirect the writer to the
+    /// replacement file (#6801).
+    #[cfg(not(target_arch = "wasm32"))]
+    TruncateWal(TruncateRequest),
+    /// Durability barrier, then shut down the writer thread
+    Shutdown(FlushNotifier),
 }
 
 // ============================================================================
@@ -158,9 +171,9 @@ pub enum WalMessage {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::{
-        fs::{self, OpenOptions},
-        io::{BufWriter, Seek, Write},
-        path::Path,
+        fs::{self, File, OpenOptions},
+        io::{self, BufWriter},
+        path::{Path, PathBuf},
         sync::{
             mpsc::{self, RecvTimeoutError, SyncSender},
             Arc,
@@ -172,62 +185,77 @@ mod native {
     use parking_lot::Mutex;
 
     use super::*;
-    use crate::wal::format::WAL_HEADER_SIZE;
+    use crate::wal::{
+        durable_fs::{self, FailPoint},
+        format::WAL_HEADER_SIZE,
+        truncate::{self, TruncateResult, WalReplacement},
+        writer::{WalSink, WalWriter},
+    };
 
-    /// Flush completion notifier using a condition variable
-    #[derive(Clone)]
-    pub struct FlushNotifier {
-        completed: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    /// Error reported when the writer thread is gone without a recorded cause.
+    fn terminated() -> StorageError {
+        StorageError::IoError("WAL writer thread terminated".to_string())
     }
 
-    impl std::fmt::Debug for FlushNotifier {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FlushNotifier").finish()
-        }
+    /// Writer-thread side of a durability barrier: carries the barrier's
+    /// result back to the waiting caller (#6774).
+    ///
+    /// If the notifier is dropped without completing (writer thread exited,
+    /// panicked, or the message was discarded), the waiting side observes a
+    /// "writer terminated" error instead of hanging.
+    #[derive(Debug)]
+    pub struct FlushNotifier {
+        tx: SyncSender<Result<(), StorageError>>,
+    }
+
+    /// Caller side of a durability barrier created by [`FlushNotifier::channel`].
+    #[derive(Debug)]
+    pub struct FlushWaiter {
+        rx: mpsc::Receiver<Result<(), StorageError>>,
     }
 
     impl FlushNotifier {
-        pub fn new() -> Self {
-            Self {
-                completed: Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new())),
-            }
+        /// Create a connected notifier/waiter pair.
+        pub fn channel() -> (FlushNotifier, FlushWaiter) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (FlushNotifier { tx }, FlushWaiter { rx })
         }
 
-        /// Signal that the flush is complete
-        pub fn notify(&self) {
-            let (lock, cvar) = &*self.completed;
-            let mut completed = lock.lock();
-            *completed = true;
-            cvar.notify_all();
-        }
-
-        /// Wait for the flush to complete
-        pub fn wait(&self) {
-            let (lock, cvar) = &*self.completed;
-            let mut completed = lock.lock();
-            while !*completed {
-                cvar.wait(&mut completed);
-            }
-        }
-
-        /// Wait for the flush to complete with a timeout
-        pub fn wait_timeout(&self, timeout: Duration) -> bool {
-            let (lock, cvar) = &*self.completed;
-            let mut completed = lock.lock();
-            while !*completed {
-                let result = cvar.wait_for(&mut completed, timeout);
-                if result.timed_out() {
-                    return false;
-                }
-            }
-            true
+        /// Report the barrier's result to the waiter.
+        pub fn complete(self, result: Result<(), StorageError>) {
+            // The waiter may have timed out and gone away; that is fine.
+            let _ = self.tx.try_send(result);
         }
     }
 
-    impl Default for FlushNotifier {
-        fn default() -> Self {
-            Self::new()
+    impl FlushWaiter {
+        /// Block until the barrier completes and return its result.
+        pub fn wait(self) -> Result<(), StorageError> {
+            self.rx.recv().unwrap_or_else(|_| Err(terminated()))
         }
+
+        /// Wait up to `timeout`.
+        ///
+        /// * `Ok(true)` — the barrier completed successfully (durability acknowledged).
+        /// * `Ok(false)` — the timeout elapsed first. This is **not** a durability acknowledgement
+        ///   and not an I/O failure; the barrier may still complete later.
+        /// * `Err(_)` — the barrier failed or the writer terminated.
+        pub fn wait_timeout(&self, timeout: Duration) -> Result<bool, StorageError> {
+            match self.rx.recv_timeout(timeout) {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(e)) => Err(e),
+                Err(RecvTimeoutError::Timeout) => Ok(false),
+                Err(RecvTimeoutError::Disconnected) => Err(terminated()),
+            }
+        }
+    }
+
+    /// Request to truncate the live WAL on the writer thread (#6801).
+    #[derive(Debug)]
+    pub struct TruncateRequest {
+        checkpoint_lsn: Lsn,
+        safety_buffer: Option<u64>,
+        reply: SyncSender<Result<TruncateResult, StorageError>>,
     }
 
     /// Statistics about the persistence engine
@@ -247,6 +275,9 @@ mod native {
         pub count_flushes: u64,
         /// Number of explicit flushes
         pub explicit_flushes: u64,
+        /// Number of storage-level syncs (`fsync`/`sync_data`) performed by
+        /// durability barriers (#6774)
+        pub durable_syncs: u64,
         /// Number of entries discarded in volatile mode
         pub volatile_discards: u64,
         /// Number of sync-on-commit flushes (Durable/Paranoid mode)
@@ -282,7 +313,28 @@ mod native {
         }
     }
 
+    /// Reopens the WAL pathname for appending after it was replaced.
+    type ReopenFn<W> = Box<dyn Fn(&Path) -> io::Result<W> + Send>;
+
+    /// The pathname a file-backed engine writes to, plus how to reopen it.
+    struct FileTarget<W> {
+        path: PathBuf,
+        reopen: ReopenFn<W>,
+    }
+
     /// Persistence engine that manages async WAL writing
+    ///
+    /// ## Durability contract (#6774)
+    ///
+    /// * Entries are appended and periodically flushed to the OS in batches (time/count
+    ///   thresholds). A flush alone survives a process crash but **not** a power loss or kernel
+    ///   crash.
+    /// * [`PersistenceEngine::sync`] is a durability barrier: when it returns `Ok`, every entry
+    ///   sent before the call has been written, flushed, and synced to stable storage
+    ///   (`File::sync_data`) — provided the sink supports it, see
+    ///   [`PersistenceEngine::provides_durable_sync`].
+    /// * Any append/flush/sync failure is terminal for the writer: it is reported by every later
+    ///   barrier, and further `send`s are rejected, so a later success can never hide a lost entry.
     pub struct PersistenceEngine {
         /// Sender for WAL messages
         sender: SyncSender<WalMessage>,
@@ -294,6 +346,12 @@ mod native {
         next_lsn: Arc<Mutex<Lsn>>,
         /// Whether the engine has been shut down
         shutdown: Arc<Mutex<bool>>,
+        /// Terminal writer error, if the writer thread has failed
+        failure: Arc<Mutex<Option<StorageError>>>,
+        /// Whether `sync` reaches stable storage for this engine's sink
+        durable_sync: bool,
+        /// WAL pathname for file-backed engines
+        wal_path: Option<PathBuf>,
         /// Configuration (stored for durability mode checks)
         config: PersistenceConfig,
     }
@@ -304,6 +362,7 @@ mod native {
                 .field("next_lsn", &*self.next_lsn.lock())
                 .field("shutdown", &*self.shutdown.lock())
                 .field("stats", &*self.stats.lock())
+                .field("wal_path", &self.wal_path)
                 .finish_non_exhaustive()
         }
     }
@@ -336,16 +395,22 @@ mod native {
         /// If the WAL file already contains a header, this appends to it rather
         /// than writing a second header (which would corrupt the log and break
         /// post-restart WAL replay).
+        ///
+        /// When the WAL file has no header yet (newly created, or a 0-byte file
+        /// left by an earlier open that crashed), its parent directory is
+        /// fsynced before this returns so the directory entry is durable
+        /// (#6774).
         pub fn open_with_start_lsn<P: AsRef<Path>>(
             path: P,
             config: PersistenceConfig,
             start_lsn: Lsn,
         ) -> Result<Self, StorageError> {
+            let path = path.as_ref().to_path_buf();
+
             // Does a valid (header-bearing) WAL already exist? If so we must NOT
             // write a fresh header on top of it.
-            let has_header = fs::metadata(path.as_ref())
-                .map(|m| m.len() >= WAL_HEADER_SIZE as u64)
-                .unwrap_or(false);
+            let has_header =
+                fs::metadata(&path).map(|m| m.len() >= WAL_HEADER_SIZE as u64).unwrap_or(false);
 
             // An existing WAL written by an older binary must be rewritten at
             // the current format version before we append to it: the reader
@@ -354,274 +419,132 @@ mod native {
             // version-gated trailer (e.g. a v6 `CreateIndex` definition, issue
             // #6741). Atomic (temp + rename); a no-op for a current-version WAL.
             if has_header {
-                crate::wal::truncate::upgrade_wal_to_current_version(path.as_ref())?;
+                crate::wal::truncate::upgrade_wal_to_current_version(&path)?;
             }
 
             let file = OpenOptions::new()
                 .create(true)
                 .read(true)
                 .append(true)
-                .open(path.as_ref())
+                .open(&path)
                 .map_err(|e| StorageError::IoError(e.to_string()))?;
 
-            let writer = BufWriter::new(file);
-            Self::with_writer_opts(writer, config, start_lsn, !has_header)
+            // Make the directory entry durable whenever we are about to write
+            // a fresh header — not only when we created the file just now. A
+            // 0-byte (or header-less) WAL left behind by an earlier open that
+            // crashed before its first barrier may never have had its
+            // directory entry synced.
+            if !has_header {
+                durable_fs::sync_dir(&durable_fs::parent_dir(&path))?;
+            }
+
+            let reopen: ReopenFn<BufWriter<File>> = Box::new(|p: &Path| {
+                durable_fs::fail_point(FailPoint::Reopen, p)?;
+                let file = OpenOptions::new().read(true).append(true).open(p)?;
+                Ok(BufWriter::new(file))
+            });
+
+            Self::spawn(
+                BufWriter::new(file),
+                config,
+                start_lsn,
+                !has_header,
+                Some(FileTarget { path, reopen }),
+            )
         }
 
         /// Create a new persistence engine with a custom writer.
         ///
-        /// Writes a fresh WAL header and starts LSN numbering at 1.
-        pub fn with_writer<W: Write + Seek + Send + 'static>(
+        /// Writes a fresh WAL header and starts LSN numbering at 1. The sink's
+        /// [`WalSink`] implementation defines what [`PersistenceEngine::sync`]
+        /// guarantees; in-memory sinks report
+        /// [`PersistenceEngine::provides_durable_sync`] as `false`. A custom
+        /// writer has no pathname, so [`PersistenceEngine::truncate_wal`] is
+        /// unsupported.
+        pub fn with_writer<W: WalSink + Send + 'static>(
             writer: W,
             config: PersistenceConfig,
         ) -> Result<Self, StorageError> {
-            Self::with_writer_opts(writer, config, 1, true)
+            Self::spawn(writer, config, 1, true, None)
         }
 
-        /// Create a persistence engine over a custom writer with explicit
-        /// starting LSN and header-writing behavior.
+        /// Initialize the WAL writer (synchronously, so a failure reaches the
+        /// caller) and start the background writer thread.
         ///
         /// * `start_lsn` — the first LSN this engine will assign.
         /// * `write_header` — when `true`, write a fresh WAL header (new file); when `false`,
         ///   append to an existing header-bearing WAL.
-        fn with_writer_opts<W: Write + Seek + Send + 'static>(
+        fn spawn<W: WalSink + Send + 'static>(
             writer: W,
             config: PersistenceConfig,
             start_lsn: Lsn,
             write_header: bool,
+            target: Option<FileTarget<W>>,
         ) -> Result<Self, StorageError> {
-            let (sender, receiver) = mpsc::sync_channel(config.channel_capacity);
-            let stats = Arc::new(Mutex::new(PersistenceStats::default()));
-            let next_lsn = Arc::new(Mutex::new(start_lsn.max(1)));
-            let shutdown = Arc::new(Mutex::new(false));
-
-            let stats_clone = stats.clone();
-            let flush_interval = Duration::from_millis(config.flush_interval_ms);
-            let flush_count = config.flush_count;
             let resume_lsn = start_lsn.max(1);
 
-            let handle = thread::spawn(move || {
-                Self::writer_loop(
-                    writer,
-                    receiver,
-                    stats_clone,
-                    flush_interval,
-                    flush_count,
-                    write_header,
-                    resume_lsn,
-                );
-            });
-
-            Ok(Self { sender, handle: Some(handle), stats, next_lsn, shutdown, config })
-        }
-
-        /// The main writer loop running in the background thread
-        fn writer_loop<W: Write + Seek>(
-            writer: W,
-            receiver: mpsc::Receiver<WalMessage>,
-            stats: Arc<Mutex<PersistenceStats>>,
-            flush_interval: Duration,
-            flush_count: usize,
-            write_header: bool,
-            resume_lsn: Lsn,
-        ) {
             // For a brand-new WAL we write a header (`create`); for an existing
             // header-bearing WAL we append without a second header (`open`).
-            let wal_writer_result = if write_header {
-                WalWriter::create(writer)
+            let wal_writer = if write_header {
+                WalWriter::create(writer)?
             } else {
-                WalWriter::open(writer, resume_lsn)
+                WalWriter::open(writer, resume_lsn)?
             };
-            let mut wal_writer = match wal_writer_result {
-                Ok(w) => w,
-                Err(e) => {
-                    log::error!("Failed to create WAL writer: {}", e);
-                    return;
-                }
-            };
+            let durable_sync = wal_writer.provides_durable_sync();
+
+            let (sender, receiver) = mpsc::sync_channel(config.channel_capacity);
+            let stats = Arc::new(Mutex::new(PersistenceStats::default()));
+            let failure = Arc::new(Mutex::new(None));
+            let wal_path = target.as_ref().map(|t| t.path.clone());
 
             // Cap batch capacity at a reasonable size to prevent allocation overflow
-            let batch_capacity = flush_count.min(DEFAULT_FLUSH_COUNT);
-            let mut batch: Vec<WalEntry> = Vec::with_capacity(batch_capacity);
-            let mut last_flush = Instant::now();
-            let mut pending_notifiers: Vec<FlushNotifier> = Vec::new();
+            let batch_capacity = config.flush_count.min(DEFAULT_FLUSH_COUNT);
+            let worker = Worker {
+                wal_writer,
+                // A fresh header (or bytes left unsynced by a previous process)
+                // must be covered by the first barrier.
+                dirty: true,
+                pending_dir_sync: false,
+                failed: None,
+                failure: failure.clone(),
+                stats: stats.clone(),
+                target,
+                batch: Vec::with_capacity(batch_capacity),
+                flush_count: config.flush_count.max(1),
+            };
+            let flush_interval = Duration::from_millis(config.flush_interval_ms);
 
-            loop {
-                // Calculate timeout until next time-based flush
-                let elapsed = last_flush.elapsed();
-                let timeout = flush_interval.saturating_sub(elapsed);
+            let handle = thread::Builder::new()
+                .name("vibesql-wal-writer".to_string())
+                .spawn(move || worker.run(receiver, flush_interval))
+                .map_err(|e| {
+                    StorageError::IoError(format!("Failed to spawn WAL writer thread: {}", e))
+                })?;
 
-                match receiver.recv_timeout(timeout) {
-                    Ok(WalMessage::Entry(entry)) => {
-                        batch.push(entry);
-
-                        // Count-based flush
-                        if batch.len() >= flush_count {
-                            Self::flush_batch(
-                                &mut wal_writer,
-                                &mut batch,
-                                &stats,
-                                &mut pending_notifiers,
-                                true,
-                                false,
-                            );
-                            last_flush = Instant::now();
-                        }
-                    }
-                    Ok(WalMessage::Flush) => {
-                        Self::flush_batch(
-                            &mut wal_writer,
-                            &mut batch,
-                            &stats,
-                            &mut pending_notifiers,
-                            false,
-                            true,
-                        );
-                        last_flush = Instant::now();
-                    }
-                    Ok(WalMessage::FlushAndNotify(notifier)) => {
-                        pending_notifiers.push(notifier);
-                        Self::flush_batch(
-                            &mut wal_writer,
-                            &mut batch,
-                            &stats,
-                            &mut pending_notifiers,
-                            false,
-                            true,
-                        );
-                        last_flush = Instant::now();
-                    }
-                    Ok(WalMessage::Shutdown) => {
-                        // Flush remaining entries before shutdown
-                        Self::flush_batch(
-                            &mut wal_writer,
-                            &mut batch,
-                            &stats,
-                            &mut pending_notifiers,
-                            false,
-                            false,
-                        );
-                        break;
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        // Time-based flush
-                        if !batch.is_empty() {
-                            Self::flush_batch(
-                                &mut wal_writer,
-                                &mut batch,
-                                &stats,
-                                &mut pending_notifiers,
-                                false,
-                                false,
-                            );
-                            stats.lock().time_flushes += 1;
-                        }
-                        last_flush = Instant::now();
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        // Channel closed, flush and exit
-                        Self::flush_batch(
-                            &mut wal_writer,
-                            &mut batch,
-                            &stats,
-                            &mut pending_notifiers,
-                            false,
-                            false,
-                        );
-                        break;
-                    }
-                }
-            }
-
-            log::debug!("WAL writer thread shutting down");
+            Ok(Self {
+                sender,
+                handle: Some(handle),
+                stats,
+                next_lsn: Arc::new(Mutex::new(resume_lsn)),
+                shutdown: Arc::new(Mutex::new(false)),
+                failure,
+                durable_sync,
+                wal_path,
+                config,
+            })
         }
 
-        /// Flush a batch of entries to disk
-        ///
-        /// `is_explicit_flush` indicates the flush was triggered by an explicit
-        /// `WalMessage::Flush` or `WalMessage::FlushAndNotify`. The
-        /// `explicit_flushes` counter is incremented under the same stats-lock
-        /// acquisition that updates the other counters, and crucially BEFORE
-        /// waiters are notified. This guarantees that any caller waking from
-        /// `FlushNotifier::wait()` observes the updated counter on a subsequent
-        /// `stats.lock()`.
-        fn flush_batch<W: Write + Seek>(
-            writer: &mut WalWriter<W>,
-            batch: &mut Vec<WalEntry>,
-            stats: &Arc<Mutex<PersistenceStats>>,
-            pending_notifiers: &mut Vec<FlushNotifier>,
-            is_count_flush: bool,
-            is_explicit_flush: bool,
-        ) {
-            if batch.is_empty() {
-                // An explicit sync on an empty WAL still counts as an explicit
-                // flush. Increment the counter under the stats lock BEFORE
-                // notifying waiters so the happens-before edge into the caller
-                // includes the counter update.
-                if is_explicit_flush {
-                    // Flush the underlying writer even though no entries are
-                    // pending. For a brand-new WAL the 32-byte header written by
-                    // `WalWriter::create` is still sitting in the BufWriter and
-                    // has not reached the OS file. Skipping the flush here left
-                    // the on-disk WAL at 0 bytes, so the very next checkpoint's
-                    // `truncate_wal` opened a header-less file and failed the
-                    // header `read_exact` with a confusing short read
-                    // ("failed to fill whole buffer"). An explicit sync promises
-                    // durability, so it must push buffered bytes (including the
-                    // header) to disk regardless of whether new entries were
-                    // batched. See issue #5785.
-                    if let Err(e) = writer.flush() {
-                        log::error!("Failed to flush WAL on empty explicit sync: {}", e);
-                    }
-                    stats.lock().explicit_flushes += 1;
-                }
-                // Still notify waiters even if batch is empty
-                for notifier in pending_notifiers.drain(..) {
-                    notifier.notify();
-                }
-                return;
-            }
+        /// The error to report when the writer cannot accept a message: the
+        /// recorded terminal failure if there is one, else "terminated".
+        fn unavailable(&self) -> StorageError {
+            self.failure.lock().clone().unwrap_or_else(terminated)
+        }
 
-            let mut bytes_written = 0u64;
-            let entries_count = batch.len() as u64;
-
-            // Start timing the flush operation
-            let flush_start = Instant::now();
-
-            for entry in batch.drain(..) {
-                // Estimate bytes (actual size varies with entry content)
-                bytes_written += 32; // Approximate overhead per entry
-                if let Err(e) = writer.append(&entry) {
-                    log::error!("Failed to write WAL entry: {}", e);
-                    // Continue trying to write other entries
-                }
-            }
-
-            if let Err(e) = writer.flush() {
-                log::error!("Failed to flush WAL: {}", e);
-            }
-
-            // Measure flush latency
-            let flush_duration = flush_start.elapsed();
-
-            // Update stats
-            {
-                let mut stats = stats.lock();
-                stats.entries_written += entries_count;
-                stats.batches_written += 1;
-                stats.bytes_written += bytes_written;
-                if is_count_flush {
-                    stats.count_flushes += 1;
-                }
-                if is_explicit_flush {
-                    stats.explicit_flushes += 1;
-                }
-                stats.record_flush_latency(flush_duration);
-            }
-
-            // Notify all waiters
-            for notifier in pending_notifiers.drain(..) {
-                notifier.notify();
+        /// Reject new work once the writer has failed.
+        fn check_writer(&self) -> Result<(), StorageError> {
+            match &*self.failure.lock() {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
             }
         }
 
@@ -631,30 +554,32 @@ mod native {
         /// Returns the LSN assigned to the entry.
         ///
         /// In volatile mode, entries are not sent to the WAL - just an LSN is returned.
+        /// Once the writer has failed, this returns that failure.
         pub fn send(&self, op: WalOp) -> Result<Lsn, StorageError> {
-            let lsn = {
-                let mut next_lsn = self.next_lsn.lock();
-                let lsn = *next_lsn;
-                *next_lsn += 1;
-                lsn
-            };
-
             // In volatile mode, skip WAL entirely
             if !self.config.writes_wal() {
+                let lsn = self.allocate_lsn();
                 self.stats.lock().volatile_discards += 1;
                 return Ok(lsn);
             }
 
+            self.check_writer()?;
+            let lsn = self.allocate_lsn();
             let timestamp_ms = current_timestamp_ms();
             let entry = WalEntry::new(lsn, timestamp_ms, op);
 
-            self.sender
-                .send(WalMessage::Entry(entry))
-                .map_err(|_| StorageError::IoError("WAL writer thread terminated".to_string()))?;
+            self.sender.send(WalMessage::Entry(entry)).map_err(|_| self.unavailable())?;
 
             self.stats.lock().entries_sent += 1;
 
             Ok(lsn)
+        }
+
+        fn allocate_lsn(&self) -> Lsn {
+            let mut next_lsn = self.next_lsn.lock();
+            let lsn = *next_lsn;
+            *next_lsn += 1;
+            lsn
         }
 
         /// Send a pre-built WAL entry to be persisted
@@ -677,9 +602,8 @@ mod native {
                 return Ok(lsn);
             }
 
-            self.sender
-                .send(WalMessage::Entry(entry))
-                .map_err(|_| StorageError::IoError("WAL writer thread terminated".to_string()))?;
+            self.check_writer()?;
+            self.sender.send(WalMessage::Entry(entry)).map_err(|_| self.unavailable())?;
 
             self.stats.lock().entries_sent += 1;
 
@@ -689,34 +613,121 @@ mod native {
         /// Trigger an immediate flush of pending entries
         ///
         /// This is non-blocking - it signals the writer thread to flush
-        /// but doesn't wait for completion.
+        /// but doesn't wait for completion. A flush hands bytes to the OS; it
+        /// is not a durability barrier (use [`PersistenceEngine::sync`]).
         pub fn flush(&self) -> Result<(), StorageError> {
-            self.sender
-                .send(WalMessage::Flush)
-                .map_err(|_| StorageError::IoError("WAL writer thread terminated".to_string()))
+            self.sender.send(WalMessage::Flush).map_err(|_| self.unavailable())
         }
 
-        /// Flush pending entries and wait for completion
+        /// Durability barrier: write, flush, and sync every entry sent before
+        /// this call, then return.
         ///
-        /// This blocks until all pending entries have been written to disk.
+        /// Returns `Ok(())` only after the storage sync (`File::sync_data` for a
+        /// file-backed engine) covering those entries has succeeded. Returns an
+        /// error if that barrier fails, if any earlier batch failed (errors are
+        /// sticky), or if the writer thread has terminated.
         pub fn sync(&self) -> Result<(), StorageError> {
-            let notifier = FlushNotifier::new();
+            let (notifier, waiter) = FlushNotifier::channel();
             self.sender
-                .send(WalMessage::FlushAndNotify(notifier.clone()))
-                .map_err(|_| StorageError::IoError("WAL writer thread terminated".to_string()))?;
-            notifier.wait();
-            Ok(())
+                .send(WalMessage::FlushAndNotify(notifier))
+                .map_err(|_| self.unavailable())?;
+            waiter.wait()
         }
 
-        /// Flush pending entries and wait for completion with timeout
+        /// Write and flush every entry sent before this call to the OS and wait
+        /// for it, **without** a storage sync.
         ///
-        /// Returns true if the flush completed within the timeout, false otherwise.
-        pub fn sync_timeout(&self, timeout: Duration) -> Result<bool, StorageError> {
-            let notifier = FlushNotifier::new();
+        /// After `Ok(())` the entries are readable from the WAL file (and survive
+        /// a process crash) but are not power-loss durable. Used by checkpoints,
+        /// whose own fsynced checkpoint file makes the WAL sync redundant
+        /// (see [`PersistenceEngine::truncate_wal`]). Errors are reported like
+        /// [`PersistenceEngine::sync`], including sticky earlier failures.
+        pub fn flush_wait(&self) -> Result<(), StorageError> {
+            let (notifier, waiter) = FlushNotifier::channel();
             self.sender
-                .send(WalMessage::FlushAndNotify(notifier.clone()))
-                .map_err(|_| StorageError::IoError("WAL writer thread terminated".to_string()))?;
-            Ok(notifier.wait_timeout(timeout))
+                .send(WalMessage::WriteAndNotify(notifier))
+                .map_err(|_| self.unavailable())?;
+            waiter.wait()
+        }
+
+        /// [`PersistenceEngine::sync`] with a timeout.
+        ///
+        /// Returns `Ok(true)` if the barrier succeeded within the timeout,
+        /// `Ok(false)` if the timeout elapsed first (this is *not* a durability
+        /// acknowledgement), and `Err` if the barrier failed or the writer
+        /// terminated.
+        pub fn sync_timeout(&self, timeout: Duration) -> Result<bool, StorageError> {
+            let (notifier, waiter) = FlushNotifier::channel();
+            self.sender
+                .send(WalMessage::FlushAndNotify(notifier))
+                .map_err(|_| self.unavailable())?;
+            waiter.wait_timeout(timeout)
+        }
+
+        /// Truncate this engine's WAL after a checkpoint and keep writing to
+        /// the replacement file (#6801).
+        ///
+        /// **Caller contract:** a checkpoint covering every entry
+        /// `<= checkpoint_lsn` must already be durably published. The WAL
+        /// itself is only flushed (not fsynced) before truncation; entries
+        /// at or below the checkpoint LSN rely on that checkpoint, and every
+        /// entry the truncation retains is fsynced before this returns `Ok`.
+        ///
+        /// Runs on the writer thread, so it is ordered after every entry
+        /// already sent: those entries are written and flushed first. Then:
+        ///
+        /// * if entries newer than `checkpoint_lsn - safety_buffer` remain, the WAL is rewritten
+        ///   without the covered entries and durably published (temp file fsync → rename →
+        ///   directory fsync, see [`truncate_wal`](crate::wal::truncate_wal)), and the writer is
+        ///   reopened on the new file so later appends reach the current WAL pathname;
+        /// * if every entry is covered, the file is cut back to its header in place (same inode, so
+        ///   the writer keeps appending to the current pathname); the cut is made durable by the
+        ///   next barrier, and losing it in a crash is harmless because the removed entries are all
+        ///   covered by the caller's (already durable) checkpoint.
+        ///
+        /// LSN assignment is unaffected.
+        ///
+        /// Errors are propagated. A failure before the replacement leaves the
+        /// old WAL and writer in place. If the writer cannot be reopened after
+        /// the replacement, the engine is marked failed and rejects further
+        /// writes; every entry acknowledged so far is in the replacement WAL.
+        ///
+        /// Only file-backed engines (constructed from a path) support this.
+        pub fn truncate_wal(
+            &self,
+            checkpoint_lsn: Lsn,
+            safety_buffer: Option<u64>,
+        ) -> Result<TruncateResult, StorageError> {
+            if self.wal_path.is_none() {
+                return Err(StorageError::NotImplemented(
+                    "WAL truncation requires a file-backed persistence engine".to_string(),
+                ));
+            }
+            let (reply, rx) = mpsc::sync_channel(1);
+            self.sender
+                .send(WalMessage::TruncateWal(TruncateRequest {
+                    checkpoint_lsn,
+                    safety_buffer,
+                    reply,
+                }))
+                .map_err(|_| self.unavailable())?;
+            rx.recv().unwrap_or_else(|_| Err(self.unavailable()))
+        }
+
+        /// Whether [`PersistenceEngine::sync`] reaches stable storage (true for
+        /// file-backed engines, false for in-memory sinks).
+        pub fn provides_durable_sync(&self) -> bool {
+            self.durable_sync
+        }
+
+        /// The WAL pathname for a file-backed engine.
+        pub fn wal_path(&self) -> Option<&Path> {
+            self.wal_path.as_deref()
+        }
+
+        /// The terminal writer error, if the writer has failed.
+        pub fn writer_error(&self) -> Option<StorageError> {
+            self.failure.lock().clone()
         }
 
         /// Get the next LSN that will be assigned
@@ -741,7 +752,9 @@ mod native {
 
         /// Shutdown the persistence engine gracefully
         ///
-        /// This flushes all pending entries and waits for the writer thread to terminate.
+        /// This writes and syncs all pending entries (a final durability
+        /// barrier), waits for the writer thread to terminate, and returns the
+        /// barrier's result.
         pub fn shutdown(&mut self) -> Result<(), StorageError> {
             {
                 let mut shutdown = self.shutdown.lock();
@@ -752,7 +765,8 @@ mod native {
             }
 
             // Signal shutdown
-            let _ = self.sender.send(WalMessage::Shutdown);
+            let (notifier, waiter) = FlushNotifier::channel();
+            let sent = self.sender.send(WalMessage::Shutdown(notifier)).is_ok();
 
             // Wait for thread to finish
             if let Some(handle) = self.handle.take() {
@@ -761,7 +775,11 @@ mod native {
                     .map_err(|_| StorageError::IoError("WAL writer thread panicked".to_string()))?;
             }
 
-            Ok(())
+            if sent {
+                waiter.wait()
+            } else {
+                self.check_writer()
+            }
         }
 
         /// Check if the engine has been shut down
@@ -774,6 +792,292 @@ mod native {
         fn drop(&mut self) {
             if let Err(e) = self.shutdown() {
                 log::error!("Error during PersistenceEngine shutdown: {}", e);
+            }
+        }
+    }
+
+    /// State owned by the background writer thread.
+    struct Worker<W: WalSink> {
+        wal_writer: WalWriter<W>,
+        /// Bytes have been written since the last successful storage sync.
+        dirty: bool,
+        /// A WAL replacement was renamed into place but its directory fsync
+        /// failed; retried by the next barrier.
+        pending_dir_sync: bool,
+        /// Terminal error: once set, entries are dropped and every barrier
+        /// fails with it.
+        failed: Option<StorageError>,
+        /// Shared copy of `failed`, read by the engine to reject new sends.
+        failure: Arc<Mutex<Option<StorageError>>>,
+        stats: Arc<Mutex<PersistenceStats>>,
+        target: Option<FileTarget<W>>,
+        batch: Vec<WalEntry>,
+        flush_count: usize,
+    }
+
+    /// Why a batch is being written (for statistics).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FlushKind {
+        Count,
+        Time,
+        Explicit,
+        Background,
+    }
+
+    impl<W: WalSink> Worker<W> {
+        fn run(mut self, receiver: mpsc::Receiver<WalMessage>, flush_interval: Duration) {
+            let mut last_flush = Instant::now();
+            // A zero interval means "flush immediately": block for the next
+            // message instead of spinning on a zero timeout.
+            let immediate = flush_interval.is_zero();
+
+            loop {
+                let message = if immediate {
+                    receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    receiver.recv_timeout(flush_interval.saturating_sub(last_flush.elapsed()))
+                };
+
+                match message {
+                    Ok(WalMessage::Entry(entry)) => {
+                        if self.failed.is_some() {
+                            // The writer is unusable; the failure is reported
+                            // by every barrier and by `send`.
+                            continue;
+                        }
+                        self.batch.push(entry);
+                        if self.batch.len() >= self.flush_count {
+                            let _ = self.write_batch(FlushKind::Count);
+                            last_flush = Instant::now();
+                        } else if immediate {
+                            let _ = self.write_batch(FlushKind::Time);
+                            last_flush = Instant::now();
+                        }
+                    }
+                    Ok(WalMessage::Flush) => {
+                        let _ = self.write_batch(FlushKind::Explicit);
+                        self.stats.lock().explicit_flushes += 1;
+                        last_flush = Instant::now();
+                    }
+                    Ok(WalMessage::FlushAndNotify(notifier)) => {
+                        let result = self.barrier();
+                        notifier.complete(result);
+                        last_flush = Instant::now();
+                    }
+                    Ok(WalMessage::WriteAndNotify(notifier)) => {
+                        let result = self.write_batch(FlushKind::Explicit);
+                        self.stats.lock().explicit_flushes += 1;
+                        notifier.complete(result);
+                        last_flush = Instant::now();
+                    }
+                    Ok(WalMessage::TruncateWal(request)) => {
+                        let result = self.truncate(request.checkpoint_lsn, request.safety_buffer);
+                        let _ = request.reply.try_send(result);
+                        last_flush = Instant::now();
+                    }
+                    Ok(WalMessage::Shutdown(notifier)) => {
+                        let result = self.barrier();
+                        notifier.complete(result);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Time-based flush (no storage sync: Lazy batching)
+                        if !self.batch.is_empty() {
+                            let _ = self.write_batch(FlushKind::Time);
+                            self.stats.lock().time_flushes += 1;
+                        }
+                        last_flush = Instant::now();
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        // Engine dropped without shutdown: best-effort barrier.
+                        if let Err(e) = self.barrier() {
+                            log::error!("Final WAL sync failed: {}", e);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            log::debug!("WAL writer thread shutting down");
+        }
+
+        /// Record a terminal failure. Returns the (wrapped) error.
+        fn poison(&mut self, error: StorageError) -> StorageError {
+            let error = match self.failed.take() {
+                Some(existing) => existing,
+                None => StorageError::IoError(format!(
+                    "WAL writer failed; entries may be lost and further writes are rejected: {}",
+                    error
+                )),
+            };
+            log::error!("{}", error);
+            self.failed = Some(error.clone());
+            *self.failure.lock() = Some(error.clone());
+            self.batch.clear();
+            error
+        }
+
+        /// Append and flush the queued batch (hand bytes to the OS). Does not
+        /// sync to stable storage.
+        fn write_batch(&mut self, kind: FlushKind) -> Result<(), StorageError> {
+            if let Some(e) = &self.failed {
+                return Err(e.clone());
+            }
+            if self.batch.is_empty() {
+                return Ok(());
+            }
+
+            let entries_count = self.batch.len() as u64;
+            let flush_start = Instant::now();
+
+            let mut result = Ok(());
+            for entry in std::mem::take(&mut self.batch) {
+                if let Err(e) = self.wal_writer.append(&entry) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            // Any bytes reaching the sink need a later storage sync.
+            self.dirty = true;
+            if result.is_ok() {
+                result = self.wal_writer.flush();
+            }
+            if let Err(e) = result {
+                return Err(self.poison(e));
+            }
+
+            let flush_duration = flush_start.elapsed();
+            let mut stats = self.stats.lock();
+            stats.entries_written += entries_count;
+            stats.batches_written += 1;
+            // Approximate overhead per entry (actual size varies with content)
+            stats.bytes_written += 32 * entries_count;
+            if kind == FlushKind::Count {
+                stats.count_flushes += 1;
+            }
+            stats.record_flush_latency(flush_duration);
+            Ok(())
+        }
+
+        /// Durability barrier: write and flush the queued batch, then sync the
+        /// sink if anything was written since the last sync (#6774).
+        ///
+        /// Covers the empty-batch case: entries flushed earlier by a count or
+        /// time threshold (or a freshly written header) are still `dirty` and
+        /// get synced here.
+        fn barrier(&mut self) -> Result<(), StorageError> {
+            self.stats.lock().explicit_flushes += 1;
+            self.write_batch(FlushKind::Background)?;
+
+            if self.pending_dir_sync {
+                if let Some(target) = &self.target {
+                    durable_fs::sync_dir(&durable_fs::parent_dir(&target.path))?;
+                }
+                self.pending_dir_sync = false;
+            }
+
+            if self.dirty {
+                if let Err(e) = self.wal_writer.sync() {
+                    return Err(self.poison(e));
+                }
+                self.dirty = false;
+                self.stats.lock().durable_syncs += 1;
+            }
+            Ok(())
+        }
+
+        /// Truncate the live WAL and redirect the writer to the replacement.
+        fn truncate(
+            &mut self,
+            checkpoint_lsn: Lsn,
+            safety_buffer: Option<u64>,
+        ) -> Result<TruncateResult, StorageError> {
+            let path = match &self.target {
+                Some(target) => target.path.clone(),
+                None => {
+                    return Err(StorageError::NotImplemented(
+                        "WAL truncation requires a file-backed persistence engine".to_string(),
+                    ))
+                }
+            };
+
+            // Everything already sent must reach the file before it is read
+            // back and rewritten. A flush is enough — no WAL fsync here: the
+            // caller's checkpoint (fsynced and published before this call)
+            // covers every entry `<= checkpoint_lsn`, and every entry this
+            // truncation *keeps* is made durable below before success is
+            // acknowledged:
+            //   * Renamed: retained entries are copied into a temp file that is fsynced before the
+            //     rename (plus a directory fsync).
+            //   * TruncatedInPlace: nothing is retained.
+            //   * Unchanged with retained entries: explicit barrier below.
+            // This removes one fsync from the CLI's per-statement checkpoint.
+            self.write_batch(FlushKind::Explicit)?;
+            if self.pending_dir_sync {
+                durable_fs::sync_dir(&durable_fs::parent_dir(&path))?;
+                self.pending_dir_sync = false;
+            }
+
+            match truncate::truncate_wal_tracked(&path, checkpoint_lsn, safety_buffer, true) {
+                Ok((result, WalReplacement::Renamed)) => {
+                    // `path` now names a new inode: stop writing to the old,
+                    // unlinked one (#6801). The retained tail was fsynced in
+                    // the replacement before the rename.
+                    self.reopen(&path)?;
+                    Ok(result)
+                }
+                Ok((result, WalReplacement::TruncatedInPlace)) => {
+                    // Same inode, cut back to its header; our O_APPEND handle
+                    // keeps appending at the new end. The size change is
+                    // covered by the next barrier's sync.
+                    self.dirty = true;
+                    Ok(result)
+                }
+                Ok((result, WalReplacement::Unchanged)) => {
+                    // Nothing removed, so entries above the cutoff remain in
+                    // the old file, possibly only flushed: sync them before
+                    // acknowledging.
+                    if result.entries_kept > 0 {
+                        self.barrier()?;
+                    }
+                    Ok(result)
+                }
+                Err(e) if e.replaced => {
+                    // The rename happened but its directory fsync failed. The
+                    // writer must still follow the new file; the directory
+                    // sync is retried by the next barrier.
+                    self.reopen(&path)?;
+                    self.pending_dir_sync = true;
+                    Err(e.error)
+                }
+                Err(e) => Err(e.error),
+            }
+        }
+
+        /// Point the writer at the (replaced) WAL pathname, preserving LSN
+        /// state. A failure is terminal.
+        fn reopen(&mut self, path: &Path) -> Result<(), StorageError> {
+            let next_lsn = self.wal_writer.next_lsn();
+            let reopened = match &self.target {
+                Some(target) => (target.reopen)(path).map_err(|e| {
+                    StorageError::IoError(format!(
+                        "Failed to reopen WAL {} after truncation: {}",
+                        path.display(),
+                        e
+                    ))
+                }),
+                None => Err(StorageError::NotImplemented(
+                    "WAL reopen requires a file-backed persistence engine".to_string(),
+                )),
+            };
+            match reopened.and_then(|w| WalWriter::open(w, next_lsn)) {
+                Ok(writer) => {
+                    self.wal_writer = writer;
+                    // The replacement file was fsynced before it was renamed.
+                    self.dirty = false;
+                    Ok(())
+                }
+                Err(e) => Err(self.poison(e)),
             }
         }
     }
@@ -798,17 +1102,29 @@ mod wasm {
 
     use super::*;
 
-    /// Flush completion notifier (no-op for WASM)
+    /// Flush completion notifier (no-op for WASM: there is no writer thread)
     #[derive(Debug, Clone, Default)]
     pub struct FlushNotifier;
 
+    /// Caller side of a (no-op) WASM barrier
+    #[derive(Debug, Clone, Default)]
+    pub struct FlushWaiter;
+
     impl FlushNotifier {
-        pub fn new() -> Self {
-            Self
+        /// Create a connected notifier/waiter pair.
+        pub fn channel() -> (FlushNotifier, FlushWaiter) {
+            (FlushNotifier, FlushWaiter)
         }
 
-        pub fn notify(&self) {}
-        pub fn wait(&self) {}
+        /// Report the barrier's result (no-op).
+        pub fn complete(self, _result: Result<(), StorageError>) {}
+    }
+
+    impl FlushWaiter {
+        /// Wait for the barrier (completes immediately).
+        pub fn wait(self) -> Result<(), StorageError> {
+            Ok(())
+        }
     }
 
     /// Statistics about the persistence engine (WASM version)
@@ -828,6 +1144,8 @@ mod wasm {
         pub count_flushes: u64,
         /// Number of explicit flushes
         pub explicit_flushes: u64,
+        /// Number of storage-level syncs (always 0 for WASM)
+        pub durable_syncs: u64,
         /// Number of entries discarded in volatile mode
         pub volatile_discards: u64,
         /// Number of sync-on-commit flushes (Durable/Paranoid mode)
@@ -946,9 +1264,15 @@ mod wasm {
             Ok(())
         }
 
-        /// Sync (no-op in WASM)
+        /// Sync (no-op in WASM). Entries stay in memory: this is never a
+        /// durability acknowledgement, see `provides_durable_sync`.
         pub fn sync(&self) -> Result<(), StorageError> {
             self.flush()
+        }
+
+        /// Always `false`: the WASM engine buffers entries in memory only.
+        pub fn provides_durable_sync(&self) -> bool {
+            false
         }
 
         /// Get the next LSN that will be assigned
@@ -1008,9 +1332,11 @@ mod wasm {
 // ============================================================================
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{FlushNotifier, PersistenceEngine, PersistenceStats};
+pub use native::{
+    FlushNotifier, FlushWaiter, PersistenceEngine, PersistenceStats, TruncateRequest,
+};
 #[cfg(target_arch = "wasm32")]
-pub use wasm::{FlushNotifier, PersistenceEngine, PersistenceStats};
+pub use wasm::{FlushNotifier, FlushWaiter, PersistenceEngine, PersistenceStats};
 
 #[cfg(test)]
 mod tests {
@@ -1440,5 +1766,794 @@ mod tests {
             assert_eq!(engine.durability_mode(), mode);
             engine.shutdown().unwrap();
         }
+    }
+}
+
+// ============================================================================
+// Durability barrier tests (#6774) and live-WAL truncation tests (#6801)
+// ============================================================================
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod durability_tests {
+    use std::{
+        io::{self, Seek, SeekFrom, Write},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use vibesql_types::SqlValue;
+
+    use super::*;
+    use crate::wal::writer::WalSink;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        Write,
+        Flush,
+        Sync,
+    }
+
+    /// Shared control/recording state for [`RecordingSink`].
+    #[derive(Default)]
+    struct Probe {
+        events: Mutex<Vec<Event>>,
+        fail_write: AtomicBool,
+        fail_flush: AtomicBool,
+        fail_sync: AtomicBool,
+        /// When true, `sync_durable` blocks until the gate is opened.
+        gate_closed: Mutex<bool>,
+        gate: Condvar,
+        sync_entered: AtomicBool,
+    }
+
+    impl Probe {
+        fn events(&self) -> Vec<Event> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn count(&self, ev: Event) -> usize {
+            self.events().iter().filter(|e| **e == ev).count()
+        }
+
+        fn close_gate(&self) {
+            *self.gate_closed.lock().unwrap() = true;
+        }
+
+        fn open_gate(&self) {
+            *self.gate_closed.lock().unwrap() = false;
+            self.gate.notify_all();
+        }
+    }
+
+    /// Deterministic sink that records write/flush/sync ordering and can
+    /// inject failures or block inside the storage sync.
+    struct RecordingSink {
+        probe: Arc<Probe>,
+        len: u64,
+    }
+
+    impl RecordingSink {
+        fn new() -> (Self, Arc<Probe>) {
+            let probe = Arc::new(Probe::default());
+            (Self { probe: probe.clone(), len: 0 }, probe)
+        }
+    }
+
+    impl Write for RecordingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.probe.fail_write.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected write failure"));
+            }
+            self.probe.events.lock().unwrap().push(Event::Write);
+            self.len += buf.len() as u64;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.probe.fail_flush.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected flush failure"));
+            }
+            self.probe.events.lock().unwrap().push(Event::Flush);
+            Ok(())
+        }
+    }
+
+    impl Seek for RecordingSink {
+        fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+            Ok(self.len)
+        }
+    }
+
+    impl WalSink for RecordingSink {
+        fn sync_durable(&mut self) -> io::Result<()> {
+            self.flush()?;
+            self.probe.sync_entered.store(true, Ordering::SeqCst);
+            {
+                let mut closed = self.probe.gate_closed.lock().unwrap();
+                while *closed {
+                    closed = self.probe.gate.wait(closed).unwrap();
+                }
+            }
+            if self.probe.fail_sync.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected sync failure"));
+            }
+            self.probe.events.lock().unwrap().push(Event::Sync);
+            Ok(())
+        }
+
+        fn provides_durable_sync(&self) -> bool {
+            true
+        }
+    }
+
+    fn insert_op(i: i64) -> WalOp {
+        WalOp::Insert {
+            table_id: 1,
+            table_name: "main.t".to_string(),
+            row_id: i as u64,
+            values: vec![SqlValue::Integer(i)],
+            rowid: None,
+        }
+    }
+
+    /// Config with no automatic flushing, so only explicit barriers write.
+    fn manual_config() -> PersistenceConfig {
+        PersistenceConfig {
+            flush_interval_ms: 60_000,
+            flush_count: 1_000_000,
+            ..Default::default()
+        }
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < deadline, "condition not reached within 10s");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn test_sync_orders_write_then_flush_then_storage_sync() {
+        let (sink, probe) = RecordingSink::new();
+        let engine = PersistenceEngine::with_writer(sink, manual_config()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        engine.sync().unwrap();
+
+        let events = probe.events();
+        let last_write = events.iter().rposition(|e| *e == Event::Write).unwrap();
+        let last_flush = events.iter().rposition(|e| *e == Event::Flush).unwrap();
+        let sync = events.iter().position(|e| *e == Event::Sync).unwrap();
+        assert!(last_write < last_flush, "flush must follow the entry write: {events:?}");
+        assert!(last_flush < sync, "storage sync must follow the flush: {events:?}");
+        assert_eq!(*events.last().unwrap(), Event::Sync, "ack only after sync: {events:?}");
+        assert!(engine.provides_durable_sync());
+    }
+
+    #[test]
+    fn test_sync_does_not_return_before_storage_sync_completes() {
+        let (sink, probe) = RecordingSink::new();
+        let engine = Arc::new(PersistenceEngine::with_writer(sink, manual_config()).unwrap());
+        engine.send(insert_op(1)).unwrap();
+        probe.close_gate();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let engine = engine.clone();
+            let done = done.clone();
+            thread::spawn(move || {
+                let r = engine.sync();
+                done.store(true, Ordering::SeqCst);
+                r
+            })
+        };
+
+        wait_until(|| probe.sync_entered.load(Ordering::SeqCst));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!done.load(Ordering::SeqCst), "sync() returned while the fsync was blocked");
+
+        // A timed barrier queued behind the blocked one times out: that is
+        // neither an acknowledgement nor an I/O error.
+        assert!(!engine.sync_timeout(Duration::from_millis(20)).unwrap());
+
+        probe.open_gate();
+        handle.join().unwrap().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_header_only_wal_barrier_syncs() {
+        let (sink, probe) = RecordingSink::new();
+        let engine = PersistenceEngine::with_writer(sink, manual_config()).unwrap();
+        // No entries at all: the freshly written header still needs a sync.
+        engine.sync().unwrap();
+        assert_eq!(probe.count(Event::Sync), 1);
+        assert_eq!(engine.stats().durable_syncs, 1);
+
+        // Nothing new since the last sync: no redundant fsync.
+        engine.sync().unwrap();
+        assert_eq!(probe.count(Event::Sync), 1);
+    }
+
+    #[test]
+    fn test_empty_batch_barrier_after_count_flush_still_syncs() {
+        let (sink, probe) = RecordingSink::new();
+        let config =
+            PersistenceConfig { flush_interval_ms: 60_000, flush_count: 1, ..Default::default() };
+        let engine = PersistenceEngine::with_writer(sink, config).unwrap();
+        engine.sync().unwrap(); // header
+        let syncs_before = probe.count(Event::Sync);
+
+        engine.send(insert_op(1)).unwrap();
+        // The count threshold flushes the entry, emptying the batch, before
+        // the explicit barrier arrives.
+        wait_until(|| engine.stats().entries_written == 1);
+        assert_eq!(probe.count(Event::Sync), syncs_before, "count flush must not fsync");
+
+        engine.sync().unwrap();
+        assert_eq!(
+            probe.count(Event::Sync),
+            syncs_before + 1,
+            "an explicit barrier over an already-flushed (empty) batch must still sync"
+        );
+    }
+
+    #[test]
+    fn test_lazy_time_flush_does_not_fsync() {
+        let (sink, probe) = RecordingSink::new();
+        let config = PersistenceConfig { flush_interval_ms: 5, ..PersistenceConfig::lazy() };
+        let mut engine = PersistenceEngine::with_writer(sink, config).unwrap();
+        for i in 1..=10 {
+            engine.send(insert_op(i)).unwrap();
+        }
+        wait_until(|| engine.stats().entries_written == 10);
+        assert_eq!(probe.count(Event::Sync), 0, "Lazy batching must not pay for fsync");
+        assert_eq!(engine.stats().durable_syncs, 0);
+        engine.shutdown().unwrap();
+        assert_eq!(probe.count(Event::Sync), 1, "shutdown performs a final barrier");
+    }
+
+    #[test]
+    fn test_sync_failure_is_reported_and_sticky() {
+        let (sink, probe) = RecordingSink::new();
+        let engine = PersistenceEngine::with_writer(sink, manual_config()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        probe.fail_sync.store(true, Ordering::SeqCst);
+        assert!(engine.sync().is_err(), "a failed fsync must not be acknowledged");
+
+        // The device "recovers", but the lost barrier must stay visible.
+        probe.fail_sync.store(false, Ordering::SeqCst);
+        assert!(engine.sync().is_err(), "a later barrier must not hide the earlier failure");
+        assert!(engine.sync_timeout(Duration::from_secs(5)).is_err());
+        assert!(engine.send(insert_op(2)).is_err(), "a failed writer rejects further writes");
+        assert!(engine.writer_error().is_some());
+    }
+
+    #[test]
+    fn test_append_failure_in_automatic_batch_fails_later_barriers() {
+        let (sink, probe) = RecordingSink::new();
+        let config =
+            PersistenceConfig { flush_interval_ms: 60_000, flush_count: 1, ..Default::default() };
+        let engine = PersistenceEngine::with_writer(sink, config).unwrap();
+        engine.sync().unwrap();
+
+        probe.fail_write.store(true, Ordering::SeqCst);
+        // BufWriter-less sink: the append itself fails inside the count flush.
+        engine.send(insert_op(1)).unwrap();
+        wait_until(|| engine.writer_error().is_some());
+        probe.fail_write.store(false, Ordering::SeqCst);
+
+        assert!(engine.sync().is_err());
+        assert!(engine.sync_timeout(Duration::from_secs(5)).is_err());
+        assert!(engine.send(insert_op(2)).is_err());
+    }
+
+    #[test]
+    fn test_flush_failure_fails_barrier() {
+        let (sink, probe) = RecordingSink::new();
+        let engine = PersistenceEngine::with_writer(sink, manual_config()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        probe.fail_flush.store(true, Ordering::SeqCst);
+        assert!(engine.sync().is_err());
+        probe.fail_flush.store(false, Ordering::SeqCst);
+        assert!(engine.sync().is_err(), "flush failure is sticky");
+    }
+
+    #[test]
+    fn test_writer_initialization_failure_is_returned_by_constructor() {
+        let (sink, probe) = RecordingSink::new();
+        probe.fail_write.store(true, Ordering::SeqCst);
+        // Header write fails: the constructor reports it instead of spawning a
+        // writer whose barriers could hang or silently succeed.
+        assert!(PersistenceEngine::with_writer(sink, manual_config()).is_err());
+    }
+
+    #[test]
+    fn test_shutdown_reports_barrier_failure() {
+        let (sink, probe) = RecordingSink::new();
+        let mut engine = PersistenceEngine::with_writer(sink, manual_config()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        probe.fail_sync.store(true, Ordering::SeqCst);
+        assert!(engine.shutdown().is_err());
+    }
+
+    #[test]
+    fn test_in_memory_sink_does_not_claim_durability() {
+        let engine =
+            PersistenceEngine::with_writer(std::io::Cursor::new(Vec::new()), manual_config())
+                .unwrap();
+        assert!(!engine.provides_durable_sync());
+        assert!(engine.wal_path().is_none());
+        assert!(matches!(engine.truncate_wal(1, Some(0)), Err(StorageError::NotImplemented(_))));
+    }
+
+    #[test]
+    fn test_file_engine_claims_durability_and_syncs_new_wal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_path = dir.path().join("fresh.wal");
+        let engine = PersistenceEngine::new(&wal_path, manual_config()).unwrap();
+        assert!(engine.provides_durable_sync());
+        assert_eq!(engine.wal_path(), Some(wal_path.as_path()));
+        engine.sync().unwrap();
+        assert_eq!(engine.stats().durable_syncs, 1);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            crate::wal::format::WAL_HEADER_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn test_durable_transaction_commit_syncs_before_returning() {
+        use vibesql_catalog::{ColumnSchema, TableSchema};
+        use vibesql_types::DataType;
+
+        use crate::{wal::TransactionDurability, Database};
+
+        let (sink, probe) = RecordingSink::new();
+        let mut db = Database::new();
+        db.enable_persistence(PersistenceEngine::with_writer(sink, manual_config()).unwrap());
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, false)],
+        ))
+        .unwrap();
+
+        db.begin_transaction_with_durability(TransactionDurability::ForceDurable).unwrap();
+        db.insert_row("t", crate::Row::new(vec![SqlValue::Integer(1)])).unwrap();
+        let syncs_before = probe.count(Event::Sync);
+        db.commit_transaction().unwrap();
+        assert_eq!(probe.count(Event::Sync), syncs_before + 1, "durable commit must fsync");
+        assert_eq!(*probe.events().last().unwrap(), Event::Sync);
+
+        // A failing fsync surfaces as a commit error (it is not acknowledged).
+        db.begin_transaction_with_durability(TransactionDurability::ForceDurable).unwrap();
+        db.insert_row("t", crate::Row::new(vec![SqlValue::Integer(2)])).unwrap();
+        probe.fail_sync.store(true, Ordering::SeqCst);
+        assert!(db.commit_transaction().is_err());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod live_truncation_tests {
+    use std::{
+        fs::File,
+        io::BufReader,
+        path::{Path, PathBuf},
+    };
+
+    use tempfile::TempDir;
+    use vibesql_catalog::{ColumnSchema, TableSchema};
+    use vibesql_types::{DataType, SqlValue};
+
+    use super::*;
+    use crate::{
+        wal::{
+            durable_fs::{arm_fail_point, syncs_under, FailPoint},
+            entry::WalOp,
+            reader::WalReader,
+            CheckpointWriter, RecoveryManager,
+        },
+        Database,
+    };
+
+    struct Fixture {
+        _dir: TempDir,
+        dir: PathBuf,
+        wal_path: PathBuf,
+        checkpoint_dir: PathBuf,
+        checkpoints: CheckpointWriter,
+        db: Database,
+    }
+
+    fn fixture(config: PersistenceConfig) -> Fixture {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let wal_path = dir.join("live.wal");
+        let checkpoint_dir = dir.join("checkpoints");
+        let checkpoints = CheckpointWriter::new(&checkpoint_dir).unwrap();
+        let mut db = Database::new();
+        db.enable_persistence(PersistenceEngine::new(&wal_path, config).unwrap());
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, false)],
+        ))
+        .unwrap();
+        Fixture { _dir: tmp, dir, wal_path, checkpoint_dir, checkpoints, db }
+    }
+
+    fn insert_op(i: i64) -> WalOp {
+        WalOp::Insert {
+            table_id: 1,
+            table_name: "main.t".to_string(),
+            row_id: i as u64,
+            values: vec![SqlValue::Integer(i)],
+            rowid: None,
+        }
+    }
+
+    fn insert(db: &mut Database, v: i64) {
+        db.insert_row("t", crate::Row::new(vec![SqlValue::Integer(v)])).unwrap();
+    }
+
+    /// Mirror of the CLI's `WalState::checkpoint`: flush (no WAL fsync),
+    /// publish a checkpoint at the engine's current LSN — fsyncing the WAL
+    /// only if that fails — then truncate the live WAL through the engine.
+    fn checkpoint(f: &mut Fixture) -> Result<Lsn, StorageError> {
+        f.db.flush_persistence()?;
+        let lsn = f.db.persistence_next_lsn().unwrap().saturating_sub(1);
+        let published = f.db.to_uncompressed_bytes().and_then(|data| {
+            f.checkpoints.create_checkpoint(lsn, &data, f.db.list_tables().len() as u32)
+        });
+        if let Err(e) = published {
+            f.db.sync_persistence()?;
+            return Err(e);
+        }
+        f.db.truncate_persistence_wal(lsn, Some(0))?;
+        Ok(lsn)
+    }
+
+    /// The pre-change CLI sequence (WAL fsync before the checkpoint), kept
+    /// only to measure the fsync count it costs.
+    fn checkpoint_with_wal_sync(f: &mut Fixture) -> Lsn {
+        f.db.sync_persistence().unwrap();
+        let lsn = f.db.persistence_next_lsn().unwrap().saturating_sub(1);
+        let data = f.db.to_uncompressed_bytes().unwrap();
+        f.checkpoints.create_checkpoint(lsn, &data, 1).unwrap();
+        f.db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+        lsn
+    }
+
+    /// Total fsyncs so far: WAL-file syncs by the engine plus temp-file and
+    /// directory syncs issued under the fixture directory.
+    fn fsyncs(f: &Fixture) -> usize {
+        f.db.persistence_stats().unwrap().durable_syncs as usize + syncs_under(&f.dir)
+    }
+
+    /// Per-modifying-statement fsync budget of the CLI checkpoint path:
+    /// 3 with a WAL fsync before the checkpoint, 2 with the flush-only
+    /// pre-step (checkpoint temp file + checkpoint directory).
+    #[test]
+    fn test_checkpoint_fsync_count_per_statement() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 0);
+        checkpoint(&mut f).unwrap(); // warm-up: header, first checkpoint
+
+        insert(&mut f.db, 1);
+        let before = fsyncs(&f);
+        checkpoint_with_wal_sync(&mut f);
+        let old_cost = fsyncs(&f) - before;
+
+        insert(&mut f.db, 2);
+        let before = fsyncs(&f);
+        checkpoint(&mut f).unwrap();
+        let new_cost = fsyncs(&f) - before;
+
+        assert_eq!(old_cost, 3, "WAL sync + checkpoint temp file + checkpoint dir");
+        assert_eq!(new_cost, 2, "checkpoint temp file + checkpoint dir only");
+
+        // Repeated statements stay at 2 and everything remains recoverable.
+        for i in 3..=5 {
+            insert(&mut f.db, i);
+            let before = fsyncs(&f);
+            checkpoint(&mut f).unwrap();
+            assert_eq!(fsyncs(&f) - before, 2);
+        }
+        assert_eq!(recovered_ids(&f), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// When the checkpoint cannot be published, the flushed-but-unsynced WAL
+    /// is fsynced before the error is returned, so nothing that was only in
+    /// the WAL loses durability.
+    #[test]
+    fn test_failed_checkpoint_fsyncs_wal_before_returning() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        let wal_syncs = f.db.persistence_stats().unwrap().durable_syncs;
+        arm_fail_point(FailPoint::Rename, &f.checkpoint_dir.join("checkpoint_1.vchk"));
+        assert!(checkpoint(&mut f).is_err());
+        assert_eq!(
+            f.db.persistence_stats().unwrap().durable_syncs,
+            wal_syncs + 1,
+            "a failed checkpoint must fall back to fsyncing the WAL"
+        );
+        assert_eq!(recovered_ids(&f), vec![1]);
+    }
+
+    /// Rename path with a flush-only pre-step: the retained tail (entries
+    /// above the checkpoint LSN that were only flushed) is fsynced inside the
+    /// replacement file before truncation reports success.
+    #[test]
+    fn test_retained_tail_is_fsynced_before_truncation_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("tail.wal");
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.sync().unwrap();
+        for i in 1..=4 {
+            engine.send(insert_op(i)).unwrap();
+        }
+        engine.flush_wait().unwrap(); // in the file, not fsynced
+        let wal_syncs = engine.stats().durable_syncs;
+        let temp = wal_path.with_extension("wal.tmp");
+        let temp_syncs_before = syncs_under(dir.path());
+
+        let result = engine.truncate_wal(2, Some(0)).unwrap();
+        assert_eq!((result.entries_removed, result.entries_kept), (2, 2));
+        assert_eq!(engine.stats().durable_syncs, wal_syncs, "no WAL fsync on the rename path");
+        // Temp-file fsync + directory fsync covered the retained entries 3, 4.
+        assert_eq!(syncs_under(dir.path()) - temp_syncs_before, 2);
+        assert!(syncs_under(&temp) >= 1, "the replacement (temp) file was fsynced");
+        assert_eq!(wal_lsns(&wal_path), vec![3, 4]);
+    }
+
+    /// Unchanged path with retained, flushed-only entries: truncation syncs
+    /// them before acknowledging.
+    #[test]
+    fn test_unchanged_truncation_with_retained_entries_syncs_wal() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("unchanged.wal");
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        engine.flush_wait().unwrap();
+        let wal_syncs = engine.stats().durable_syncs;
+        let result = engine.truncate_wal(0, Some(0)).unwrap();
+        assert_eq!((result.entries_removed, result.entries_kept), (0, 1));
+        assert_eq!(engine.stats().durable_syncs, wal_syncs + 1);
+    }
+
+    /// A header-less WAL that already exists (0 bytes, left by an earlier open
+    /// that crashed before its first barrier) gets its directory entry fsynced
+    /// when the engine writes the fresh header.
+    #[test]
+    fn test_zero_byte_existing_wal_gets_directory_fsync() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("crashed.wal");
+        File::create(&wal_path).unwrap();
+        arm_fail_point(FailPoint::DirSync, dir.path());
+        assert!(
+            PersistenceEngine::new(&wal_path, PersistenceConfig::default()).is_err(),
+            "the parent directory must be fsynced for a header-less existing WAL"
+        );
+        // Without the injected failure it opens fine and is usable.
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        engine.send(insert_op(1)).unwrap();
+        engine.sync().unwrap();
+        assert_eq!(wal_lsns(&wal_path), vec![1]);
+    }
+
+    fn wal_lsns(path: &Path) -> Vec<Lsn> {
+        let mut reader = WalReader::open(BufReader::new(File::open(path).unwrap())).unwrap();
+        reader.read_all().unwrap().into_iter().map(|e| e.lsn).collect()
+    }
+
+    /// Recover through the current WAL pathname while the engine is still
+    /// running (so no shutdown flush or final checkpoint can mask a lost
+    /// entry), returning the sorted `id`s.
+    fn recovered_ids(f: &Fixture) -> Vec<i64> {
+        let (db, _) =
+            RecoveryManager::new(&f.checkpoint_dir).with_wal(&f.wal_path).recover().unwrap();
+        let table = db.get_table("main.t").or_else(|| db.get_table("t")).expect("table t");
+        let mut ids: Vec<i64> = table
+            .scan_live()
+            .map(|(_, r)| match &r.values[0] {
+                SqlValue::Integer(i) => *i,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// #6801 regression: A, checkpoint + truncate, B — recovery through the
+    /// current WAL pathname must return both without another checkpoint.
+    #[test]
+    fn test_writes_after_wal_truncation_reach_current_wal() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        checkpoint(&mut f).unwrap();
+        insert(&mut f.db, 2);
+        f.db.sync_persistence().unwrap();
+
+        assert!(!wal_lsns(&f.wal_path).is_empty(), "B must be in the WAL at the current path");
+        assert_eq!(recovered_ids(&f), vec![1, 2]);
+    }
+
+    /// Same as above, but the truncation retains entries above the cutoff,
+    /// forcing the rename + writer-reopen path rather than the in-place cut.
+    #[test]
+    fn test_writes_after_renamed_wal_reach_current_wal() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        insert(&mut f.db, 2);
+        f.db.sync_persistence().unwrap();
+        let before = wal_lsns(&f.wal_path);
+        assert_eq!(before.len(), 3, "CreateTable + 2 inserts");
+
+        // Keep the newest entry: rename-based replacement.
+        let cut = before[1];
+        let result = f.db.truncate_persistence_wal(cut, Some(0)).unwrap().unwrap();
+        assert_eq!(result.entries_removed, 2);
+        assert_eq!(result.entries_kept, 1);
+
+        insert(&mut f.db, 3);
+        f.db.sync_persistence().unwrap();
+        let after = wal_lsns(&f.wal_path);
+        assert_eq!(after.len(), 2, "retained entry + new entry at the current path: {after:?}");
+        assert_eq!(after[0], before[2], "retained entry is not overwritten");
+        assert!(after[1] > after[0], "appends continue with increasing LSNs");
+    }
+
+    #[test]
+    fn test_repeated_checkpoints_preserve_monotonic_lsns() {
+        let mut f = fixture(PersistenceConfig::default());
+        let mut last_checkpoint = 0;
+        for i in 1..=4 {
+            insert(&mut f.db, i);
+            let lsn = checkpoint(&mut f).unwrap();
+            assert!(lsn > last_checkpoint, "checkpoint LSNs must increase");
+            last_checkpoint = lsn;
+            // Header-only WAL after a full truncation, still readable.
+            assert!(wal_lsns(&f.wal_path).is_empty());
+            insert(&mut f.db, 100 + i);
+            f.db.sync_persistence().unwrap();
+            let lsns = wal_lsns(&f.wal_path);
+            assert_eq!(lsns.len(), 1);
+            assert!(lsns[0] > lsn, "post-checkpoint entry has an LSN above the checkpoint");
+        }
+        assert_eq!(recovered_ids(&f), vec![1, 2, 3, 4, 101, 102, 103, 104]);
+    }
+
+    #[test]
+    fn test_noop_and_header_only_truncation() {
+        let mut f = fixture(PersistenceConfig::default());
+        f.db.sync_persistence().unwrap();
+        // Checkpoint LSN 0 covers nothing.
+        let r = f.db.truncate_persistence_wal(0, Some(0)).unwrap().unwrap();
+        assert_eq!(r.entries_removed, 0);
+        insert(&mut f.db, 1);
+        f.db.sync_persistence().unwrap();
+        assert_eq!(wal_lsns(&f.wal_path).len(), 2);
+
+        // Remove everything, then truncate the now header-only WAL again.
+        checkpoint(&mut f).unwrap();
+        let r = f.db.truncate_persistence_wal(f.db.persistence_next_lsn().unwrap(), Some(0));
+        assert_eq!(r.unwrap().unwrap().entries_removed, 0);
+        insert(&mut f.db, 2);
+        f.db.sync_persistence().unwrap();
+        assert_eq!(recovered_ids(&f), vec![1, 2]);
+    }
+
+    /// Entries queued (not yet written) when the truncation request arrives
+    /// are written first, so the truncation is ordered after them.
+    #[test]
+    fn test_queued_writes_around_truncation_are_ordered() {
+        let config = PersistenceConfig {
+            flush_interval_ms: 60_000,
+            flush_count: 1_000_000,
+            ..Default::default()
+        };
+        let mut f = fixture(config);
+        for i in 1..=50 {
+            insert(&mut f.db, i);
+        }
+        // No sync: all 50 inserts are still queued in the writer's batch.
+        let mid = f.db.persistence_next_lsn().unwrap() - 10;
+        f.db.truncate_persistence_wal(mid, Some(0)).unwrap();
+        for i in 51..=60 {
+            insert(&mut f.db, i);
+        }
+        f.db.sync_persistence().unwrap();
+        let lsns = wal_lsns(&f.wal_path);
+        assert_eq!(lsns.len(), 9 + 10, "entries above the cutoff plus later writes: {lsns:?}");
+        assert!(lsns.windows(2).all(|w| w[0] < w[1]), "LSNs strictly increase: {lsns:?}");
+        assert!(lsns[0] > mid);
+    }
+
+    /// Pre-rename failures leave the old WAL and writer in place.
+    #[test]
+    fn test_truncation_failure_before_rename_keeps_writer_usable() {
+        for point in [FailPoint::TempSync, FailPoint::Rename] {
+            let mut f = fixture(PersistenceConfig::default());
+            insert(&mut f.db, 1);
+            insert(&mut f.db, 2);
+            f.db.sync_persistence().unwrap();
+            let lsns = wal_lsns(&f.wal_path);
+            let key = match point {
+                FailPoint::TempSync => f.wal_path.with_extension("wal.tmp"),
+                _ => f.wal_path.clone(),
+            };
+            arm_fail_point(point, &key);
+            // Retain one entry so the rename path is taken.
+            assert!(f.db.truncate_persistence_wal(lsns[1], Some(0)).is_err(), "{point:?}");
+            assert_eq!(wal_lsns(&f.wal_path), lsns, "old WAL untouched after {point:?}");
+            assert!(!f.wal_path.with_extension("wal.tmp").exists());
+
+            insert(&mut f.db, 3);
+            f.db.sync_persistence().unwrap();
+            assert_eq!(recovered_ids(&f), vec![1, 2, 3], "{point:?}");
+        }
+    }
+
+    /// A post-rename directory-fsync failure is reported, the writer still
+    /// follows the new file, and the next barrier retries the directory sync.
+    #[test]
+    fn test_truncation_dir_sync_failure_is_reported_and_retried() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        insert(&mut f.db, 2);
+        f.db.sync_persistence().unwrap();
+        let lsns = wal_lsns(&f.wal_path);
+
+        arm_fail_point(FailPoint::DirSync, &f.dir);
+        assert!(f.db.truncate_persistence_wal(lsns[1], Some(0)).is_err());
+        assert_eq!(wal_lsns(&f.wal_path), vec![lsns[2]], "rename already happened");
+
+        insert(&mut f.db, 3);
+        // Second failure of the retried directory sync fails the barrier...
+        arm_fail_point(FailPoint::DirSync, &f.dir);
+        assert!(f.db.sync_persistence().is_err());
+        // ...and a later successful retry acknowledges it.
+        f.db.sync_persistence().unwrap();
+        assert_eq!(wal_lsns(&f.wal_path).len(), 2, "B reached the current WAL path");
+    }
+
+    /// If the writer cannot be reopened after replacement, the engine rejects
+    /// further writes explicitly and every acknowledged entry above the cutoff
+    /// is in the replacement WAL at the current path.
+    #[test]
+    fn test_reopen_failure_rejects_writes_and_keeps_acknowledged_entries() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("reopen.wal");
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        for i in 1..=4 {
+            engine.send(insert_op(i)).unwrap();
+        }
+        engine.sync().unwrap();
+
+        arm_fail_point(FailPoint::Reopen, &wal_path);
+        assert!(engine.truncate_wal(2, Some(0)).is_err());
+        assert_eq!(wal_lsns(&wal_path), vec![3, 4], "acknowledged entries above the cutoff");
+
+        assert!(engine.sync().is_err(), "unusable writer fails barriers");
+        assert!(engine.send(insert_op(5)).is_err(), "unusable writer rejects new entries");
+        assert!(engine.writer_error().is_some());
+    }
+
+    /// A checkpoint-publication failure must not truncate the WAL.
+    #[test]
+    fn test_checkpoint_publication_failure_preserves_wal() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        f.db.sync_persistence().unwrap();
+        let before = std::fs::read(&f.wal_path).unwrap();
+        arm_fail_point(FailPoint::DirSync, &f.checkpoint_dir);
+        assert!(checkpoint(&mut f).is_err());
+        assert_eq!(std::fs::read(&f.wal_path).unwrap(), before, "WAL untouched");
+        insert(&mut f.db, 2);
+        f.db.sync_persistence().unwrap();
+        assert!(recovered_ids(&f).contains(&2));
     }
 }

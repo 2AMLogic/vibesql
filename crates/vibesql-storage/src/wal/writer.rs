@@ -4,7 +4,7 @@
 //
 // Append-only writer for WAL entries with CRC32 checksums.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
 #[cfg(test)]
 use super::format::WAL_HEADER_SIZE;
@@ -46,6 +46,82 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
         crc = (crc >> 8) ^ CRC32_TABLE[index];
     }
     crc ^ 0xFFFFFFFF
+}
+
+// ============================================================================
+// Durable-sync capability (#6774)
+// ============================================================================
+
+/// A WAL byte sink that can make previously written bytes durable.
+///
+/// `Write::flush` only moves application-buffered bytes into the OS; it does
+/// not survive a power loss or kernel crash. A WAL sink therefore has to
+/// expose a real synchronization barrier, and this trait is that capability
+/// contract (issue #6774):
+///
+/// * [`WalSink::sync_durable`] flushes every application buffer layered over the sink and then asks
+///   the storage layer to persist the bytes (`File::sync_data` for a native file).
+/// * [`WalSink::provides_durable_sync`] reports whether that barrier actually reaches stable
+///   storage. In-memory sinks implement the trait so tests and WASM builds keep working, but they
+///   report `false` so they never advertise power-loss durability they cannot provide.
+///
+/// There is intentionally **no blanket/default no-op implementation**: a new
+/// sink type must opt in explicitly, so a production file writer can never
+/// silently bypass the barrier.
+pub trait WalSink: Write + Seek {
+    /// Flush all application buffers, then make the written bytes durable on
+    /// stable storage (where the sink supports it).
+    fn sync_durable(&mut self) -> io::Result<()>;
+
+    /// `true` when [`WalSink::sync_durable`] persists bytes to stable storage
+    /// (i.e. survives power loss), `false` for volatile/in-memory sinks.
+    fn provides_durable_sync(&self) -> bool;
+}
+
+impl WalSink for std::fs::File {
+    fn sync_durable(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.sync_data()
+    }
+
+    fn provides_durable_sync(&self) -> bool {
+        true
+    }
+}
+
+impl<W: WalSink> WalSink for io::BufWriter<W> {
+    fn sync_durable(&mut self) -> io::Result<()> {
+        // Drain the BufWriter into the inner sink first, then sync the inner
+        // sink: the barrier must cover every byte appended so far.
+        self.flush()?;
+        self.get_mut().sync_durable()
+    }
+
+    fn provides_durable_sync(&self) -> bool {
+        self.get_ref().provides_durable_sync()
+    }
+}
+
+/// In-memory sink (tests, benchmarks, WASM). The barrier is a flush; the
+/// bytes live in process memory, so this sink never claims durability.
+impl WalSink for io::Cursor<Vec<u8>> {
+    fn sync_durable(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+
+    fn provides_durable_sync(&self) -> bool {
+        false
+    }
+}
+
+impl<W: WalSink + ?Sized> WalSink for Box<W> {
+    fn sync_durable(&mut self) -> io::Result<()> {
+        (**self).sync_durable()
+    }
+
+    fn provides_durable_sync(&self) -> bool {
+        (**self).provides_durable_sync()
+    }
 }
 
 /// WAL writer for appending entries to a WAL file
@@ -116,22 +192,42 @@ impl<W: Write + Seek> WalWriter<W> {
         self.entry_count
     }
 
-    /// Flush any buffered writes to the underlying storage
+    /// Flush any buffered writes to the underlying storage.
+    ///
+    /// This only hands bytes to the OS (they survive a process crash but not
+    /// a power loss / kernel crash). Use [`WalWriter::sync`] for a durability
+    /// barrier.
     pub fn flush(&mut self) -> Result<(), StorageError> {
         self.writer.flush().map_err(|e| StorageError::IoError(e.to_string()))
     }
 
-    /// Sync writes to disk (if supported by the underlying writer)
-    /// For maximum durability, this should be called after critical operations
-    pub fn sync(&mut self) -> Result<(), StorageError> {
-        self.flush()
-        // Note: For actual fsync behavior, the underlying writer would need
-        // to be a File. The StorageBackend trait would handle this in Phase 2.
+    /// Get a reference to the underlying writer
+    pub fn get_ref(&self) -> &W {
+        &self.writer
     }
 
     /// Consume the writer and return the underlying writer
     pub fn into_inner(self) -> W {
         self.writer
+    }
+}
+
+impl<W: WalSink> WalWriter<W> {
+    /// Durability barrier: flush application buffers, then sync the sink to
+    /// stable storage (`File::sync_data` for a native file, issue #6774).
+    ///
+    /// Returns an error if either the flush or the storage sync fails; a
+    /// successful return means every entry appended so far is durable on a
+    /// sink whose [`WalSink::provides_durable_sync`] is `true`.
+    pub fn sync(&mut self) -> Result<(), StorageError> {
+        self.writer
+            .sync_durable()
+            .map_err(|e| StorageError::IoError(format!("Failed to sync WAL: {}", e)))
+    }
+
+    /// Whether [`WalWriter::sync`] reaches stable storage for this sink.
+    pub fn provides_durable_sync(&self) -> bool {
+        self.writer.provides_durable_sync()
     }
 }
 
