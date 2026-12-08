@@ -225,6 +225,17 @@ pub struct ServerConfig {
     /// trusted-input-only risk for that endpoint.
     #[serde(default)]
     pub graphql_allow_raw_where: bool,
+    /// Busy timeout for the per-database single-writer lock, in milliseconds
+    /// (default: 5000; standalone mode, #6910).
+    ///
+    /// Each standalone database has one writer at a time: an autocommit
+    /// write holds the writer lock for its statement, and a write
+    /// transaction holds it from its first write until `COMMIT`/`ROLLBACK`.
+    /// Another session's write waits up to this long for the lock, then
+    /// fails with SQLSTATE `55006` (HTTP 409) and nothing is applied. `0`
+    /// fails at once. A session can override it with
+    /// `PRAGMA busy_timeout = <ms>`.
+    pub busy_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +368,7 @@ impl Default for ServerConfig {
             ssl_cert: None,
             ssl_key: None,
             graphql_allow_raw_where: false,
+            busy_timeout_ms: vibesql_executor::DEFAULT_BUSY_TIMEOUT_MS,
         }
     }
 }
@@ -475,6 +487,7 @@ impl Config {
     /// | `VIBESQL_SERVER_SSL_CERT` | `server.ssl_cert` |
     /// | `VIBESQL_SERVER_SSL_KEY` | `server.ssl_key` |
     /// | `VIBESQL_SERVER_GRAPHQL_ALLOW_RAW_WHERE` | `server.graphql_allow_raw_where` |
+    /// | `VIBESQL_SERVER_BUSY_TIMEOUT_MS` | `server.busy_timeout_ms` |
     /// | `VIBESQL_AUTH_METHOD` | `auth.method` |
     /// | `VIBESQL_AUTH_PASSWORD_FILE` | `auth.password_file` |
     /// | `VIBESQL_LOG_LEVEL` | `logging.level` |
@@ -528,6 +541,11 @@ impl Config {
         }
         if let Ok(val) = env::var("VIBESQL_SERVER_GRAPHQL_ALLOW_RAW_WHERE") {
             self.server.graphql_allow_raw_where = parse_bool(&val);
+        }
+        if let Ok(val) = env::var("VIBESQL_SERVER_BUSY_TIMEOUT_MS") {
+            if let Ok(ms) = val.parse() {
+                self.server.busy_timeout_ms = ms;
+            }
         }
 
         // Auth configuration
@@ -1129,6 +1147,24 @@ enabled = false
         config.apply_env_overrides();
         assert_eq!(config.server.max_connections, 500);
         env::remove_var("VIBESQL_SERVER_MAX_CONNECTIONS");
+    }
+
+    #[test]
+    fn test_busy_timeout_default_file_and_env_override() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap();
+        let mut config = Config::default();
+        assert_eq!(config.server.busy_timeout_ms, 5000);
+
+        let from_file: Config = toml::from_str("[server]\nbusy_timeout_ms = 250\n").unwrap();
+        assert_eq!(from_file.server.busy_timeout_ms, 250);
+
+        env::set_var("VIBESQL_SERVER_BUSY_TIMEOUT_MS", "1500");
+        config.apply_env_overrides();
+        assert_eq!(config.server.busy_timeout_ms, 1500);
+        env::set_var("VIBESQL_SERVER_BUSY_TIMEOUT_MS", "soon");
+        config.apply_env_overrides();
+        assert_eq!(config.server.busy_timeout_ms, 1500, "an invalid value is ignored");
+        env::remove_var("VIBESQL_SERVER_BUSY_TIMEOUT_MS");
     }
 
     #[test]

@@ -204,9 +204,9 @@ impl ConnectionHandler {
         let result = self.process_queries().await;
 
         // However the connection ended (Terminate, EOF, I/O error), roll
-        // back a transaction it left open: the database's transaction is
-        // shared, so an abandoned one would swallow every later write and
-        // block checkpoints (#6773 review).
+        // back a transaction it left open and release the database's
+        // single-writer lock: an abandoned write transaction would otherwise
+        // block every other writer and every checkpoint (#6773 review, #6910).
         if let Some(session) = self.session.as_mut() {
             session.close().await;
         }

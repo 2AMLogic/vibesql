@@ -125,8 +125,9 @@ pub struct Session {
     named_statements: HashMap<String, Arc<PreparedStatement>>,
     /// Cursor storage for DECLARE/OPEN/FETCH/CLOSE operations
     cursors: CursorStore,
-    /// Session-level transaction manager for READ COMMITTED isolation
-    /// Tracks uncommitted changes that should only be visible to this session
+    /// Whether this session is inside a transaction (explicit `BEGIN`, or an
+    /// implicit savepoint transaction). Per session (#6910): a deferred
+    /// transaction that has not written yet has no storage transaction.
     txn_manager: SessionTransactionManager,
     /// Replicated-mode state (#5383): `Some` when this session routes
     /// statements through consensus instead of the local executor.
@@ -137,8 +138,23 @@ pub struct Session {
     wal_engine: Option<Option<Arc<vibesql_storage::wal::PersistenceEngine>>>,
     /// Stateless sessions (one per HTTP request, #6773 review) reject
     /// transaction control: the session ends with the request, so a `BEGIN`
-    /// would leave the database's (shared) transaction open forever.
+    /// would leave a transaction (and the writer lock) open forever.
     stateless: bool,
+    /// The database's writer lock, while this session is the writer
+    /// (#6910, see [`crate::writer`]). Held for the duration of one
+    /// autocommit write, or from a transaction's first write until its
+    /// `COMMIT`/`ROLLBACK`. Invariant: the storage-layer transaction of the
+    /// database can only be open while some session holds this lock, and
+    /// only that session's statements are in it.
+    writer: Option<vibesql_executor::WriterPermit>,
+    /// Writer-gate generation observed before the first read of the
+    /// current deferred transaction, while it is not yet the writer. Its
+    /// first write upgrades to writer only if no other writer was active
+    /// since (see [`crate::writer::upgrade`]).
+    txn_read_generation: Option<u64>,
+    /// Per-session busy timeout (`PRAGMA busy_timeout = <ms>`); `None` uses
+    /// the database default (`[server] busy_timeout_ms`).
+    busy_timeout: Option<Duration>,
 }
 
 /// Simplified execution result for wire protocol
@@ -289,6 +305,9 @@ impl Session {
             replication: None,
             wal_engine: None,
             stateless: false,
+            writer: None,
+            txn_read_generation: None,
+            busy_timeout: None,
         }
     }
 
@@ -328,19 +347,112 @@ impl Session {
         self
     }
 
-    /// End the session: roll back a transaction it left open.
+    /// End the session: roll back a transaction it left open, then release
+    /// the writer lock it held.
     ///
-    /// The storage layer has one transaction context per database, so a
-    /// transaction abandoned by a disconnected client would otherwise stay
-    /// open, swallowing every later write and blocking checkpoints. Called by
-    /// the pgwire handler when a connection ends (cleanly or not); `Drop`
-    /// covers any other path.
+    /// A transaction abandoned by a disconnected client would otherwise keep
+    /// the database's writer lock (blocking every other writer until their
+    /// busy timeout) and block checkpoints. Called by the pgwire handler when
+    /// a connection ends (cleanly or not); `Drop` covers any other path.
     pub async fn close(&mut self) {
-        if self.replication.is_some() || !self.txn_manager.in_transaction() {
+        if self.replication.is_some() {
             return;
         }
-        let _ = self.txn_manager.rollback();
-        rollback_abandoned_transaction(&self.db).await;
+        self.txn_read_generation = None;
+        if self.txn_manager.in_transaction() {
+            let _ = self.txn_manager.rollback();
+        }
+        if let Some(permit) = self.writer.take() {
+            // Roll back *before* releasing the lock: the next writer must
+            // never find this session's transaction open.
+            rollback_abandoned_transaction(&self.db).await;
+            drop(permit);
+        }
+    }
+
+    /// The busy timeout this session's writes wait under.
+    fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
+            .unwrap_or_else(|| Duration::from_millis(self.db.writer_gate().busy_timeout_ms()))
+    }
+
+    /// Whether this session currently holds its database's writer lock.
+    pub fn holds_writer_lock(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Become the database's writer before applying a statement that may
+    /// write (#6910), and open this session's storage transaction if it is
+    /// inside an explicit transaction whose first write this is.
+    ///
+    /// - Already the writer: nothing to do.
+    /// - A deferred transaction that has read: upgrade without waiting, refused with a busy error
+    ///   if another writer was active since its first read ([`crate::writer::upgrade`]).
+    /// - Otherwise: wait for the lock under the busy timeout.
+    ///
+    /// The storage transaction begins only now, under the lock, so its
+    /// rollback snapshot contains every write acknowledged so far — a later
+    /// `ROLLBACK` undoes this session's changes and nothing else.
+    async fn prepare_write(&mut self) -> Result<()> {
+        if self.writer.is_none() {
+            let permit = match self.txn_read_generation {
+                Some(read_generation) => crate::writer::upgrade(&self.db, read_generation)?,
+                None => crate::writer::acquire(&self.db, self.busy_timeout()).await?,
+            };
+            self.writer = Some(permit);
+            self.txn_read_generation = None;
+        }
+        if self.txn_manager.in_transaction() {
+            let mut db = self.db.write().await;
+            if !db.in_transaction() {
+                db.begin_transaction()
+                    .map_err(|e| anyhow::anyhow!("Failed to begin transaction: {}", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record, before a read inside a deferred transaction that is not yet
+    /// the writer, the writer-gate generation its reads are based on.
+    fn note_transaction_read(&mut self) {
+        if self.txn_manager.in_transaction()
+            && self.writer.is_none()
+            && self.txn_read_generation.is_none()
+        {
+            self.txn_read_generation = Some(self.db.writer_gate().generation());
+        }
+    }
+
+    /// Release the writer lock after a statement that leaves the session
+    /// outside any transaction (an autocommit write, or the statement that
+    /// ended an implicit savepoint transaction).
+    async fn release_writer_if_autocommit(&mut self) {
+        if self.writer.is_none() || self.txn_manager.in_transaction() {
+            return;
+        }
+        // Never hand the lock on with a storage transaction open. Nothing
+        // should leave one open outside a session transaction; if something
+        // did, undo it rather than let the next writer's statements join it.
+        // `try_read`: while we are the writer, only a checkpoint or shutdown
+        // can hold the database lock (and neither opens a transaction); do
+        // not wait on them — shutdown keeps its lock until the process exits.
+        let stray = self.db.as_arc().try_read().map(|db| db.in_transaction()).unwrap_or(false);
+        if stray {
+            let mut db = self.db.write().await;
+            if db.in_transaction() {
+                tracing::error!(
+                    "a storage transaction was left open by an autocommit statement; rolling it \
+                     back before releasing the writer lock"
+                );
+                if let Err(e) = db.rollback_transaction() {
+                    tracing::error!("failed to roll back the stray transaction: {e}");
+                    // Keep the lock: releasing it would expose the open
+                    // transaction to other sessions' writes.
+                    return;
+                }
+            }
+        }
+        self.writer = None;
     }
 
     /// Whether this session routes statements through consensus.
@@ -386,6 +498,9 @@ impl Session {
             replication: None,
             wal_engine: None,
             stateless: false,
+            writer: None,
+            txn_read_generation: None,
+            busy_timeout: None,
         }
     }
 
@@ -1135,11 +1250,16 @@ impl Session {
     /// is queued behind this statement's WAL entries, so it still covers them
     /// — letting concurrent writers share one fsync. For an in-memory
     /// database the barrier is a no-op.
+    ///
+    /// The single-writer lock (#6910) of an autocommit write is released
+    /// before the barrier, for the same reason.
     async fn execute_statement(
         &mut self,
         statement: &vibesql_ast::Statement,
     ) -> Result<ExecutionResult> {
-        let result = self.execute_statement_inner(statement).await?;
+        let result = self.execute_statement_inner(statement).await;
+        self.release_writer_if_autocommit().await;
+        let result = result?;
         if statement_may_write(statement) && !self.txn_manager.in_transaction() {
             self.durability_barrier().await?;
         }
@@ -1176,8 +1296,10 @@ impl Session {
 
     /// Execute a parsed statement
     ///
-    /// This method uses read locks for SELECT queries to enable concurrent execution,
-    /// and write locks for mutations (INSERT/UPDATE/DELETE/DDL) to ensure data integrity.
+    /// Reads take the database read lock for the statement only. Mutations
+    /// (INSERT/UPDATE/DELETE/DDL/…) first become the database's single writer
+    /// ([`Self::prepare_write`], #6910), then take the write lock for the
+    /// statement only.
     async fn execute_statement_inner(
         &mut self,
         statement: &vibesql_ast::Statement,
@@ -1199,6 +1321,7 @@ impl Session {
         match statement {
             // Read-only operations use read lock for concurrent execution
             Statement::Select(select_stmt) => {
+                self.note_transaction_read();
                 let db = self.db.read().await;
                 let executor = vibesql_executor::SelectExecutor::new(&db);
                 // Resolve real column names from the SELECT list (aliases,
@@ -1221,7 +1344,8 @@ impl Session {
 
             // Write operations require exclusive write lock
             Statement::Insert(insert_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let affected = vibesql_executor::InsertExecutor::execute(&mut db, insert_stmt)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1232,7 +1356,8 @@ impl Session {
             }
 
             Statement::Update(update_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let affected = vibesql_executor::UpdateExecutor::execute(update_stmt, &mut db)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1243,7 +1368,8 @@ impl Session {
             }
 
             Statement::Delete(delete_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let affected = vibesql_executor::DeleteExecutor::execute(delete_stmt, &mut db)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1255,25 +1381,29 @@ impl Session {
 
             // DDL operations require exclusive write lock
             Statement::CreateTable(create_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::CreateTableExecutor::execute(create_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateTable)
             }
 
             Statement::CreateIndex(index_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::CreateIndexExecutor::execute(index_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateIndex)
             }
 
             Statement::CreateView(view_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::advanced_objects::execute_create_view(view_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateView)
             }
 
             Statement::DropTable(drop_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::DropTableExecutor::execute(drop_stmt, &mut db)?;
                 // Invalidate cache for dropped table
                 self.stmt_cache.invalidate_table(&drop_stmt.table_name);
@@ -1281,20 +1411,23 @@ impl Session {
             }
 
             Statement::DropIndex(drop_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::DropIndexExecutor::execute(drop_stmt, &mut db)?;
                 Ok(ExecutionResult::DropIndex)
             }
 
             Statement::DropView(drop_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 vibesql_executor::advanced_objects::execute_drop_view(drop_stmt, &mut db)?;
                 Ok(ExecutionResult::DropView)
             }
 
             // ANALYZE updates statistics, requires write lock
             Statement::Analyze(analyze_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let message = vibesql_executor::AnalyzeExecutor::execute(analyze_stmt, &mut db)?;
                 // Extract table count from message - the executor returns a message like
                 // "ANALYZE completed - N table(s) analyzed"
@@ -1310,7 +1443,8 @@ impl Session {
                 if vacuum_stmt.into_file.is_some() {
                     return Err(anyhow::anyhow!("VACUUM INTO is not supported in VibeSQL"));
                 }
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let _reclaimed = db.vacuum_mvcc().map_err(|e| anyhow::anyhow!("{}", e))?;
                 Ok(ExecutionResult::Other { message: "VACUUM".to_string() })
             }
@@ -1326,6 +1460,7 @@ impl Session {
 
             Statement::OpenCursor(open_stmt) => {
                 // OpenCursor needs read access to execute the cursor's query
+                self.note_transaction_read();
                 let db = self.db.read().await;
                 CursorExecutor::open(&mut self.cursors, open_stmt, &db)
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1352,7 +1487,8 @@ impl Session {
             // `txn_manager.sync_active` re-syncs the session-level active
             // flag the wire protocol's `ReadyForQuery` status reports.
             Statement::Savepoint(savepoint_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let message = vibesql_executor::SavepointExecutor::execute(savepoint_stmt, &mut db)
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
                 self.txn_manager.sync_active(db.in_transaction());
@@ -1360,7 +1496,8 @@ impl Session {
             }
 
             Statement::RollbackToSavepoint(savepoint_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let message =
                     vibesql_executor::RollbackToSavepointExecutor::execute(savepoint_stmt, &mut db)
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1369,12 +1506,21 @@ impl Session {
             }
 
             Statement::ReleaseSavepoint(release_stmt) => {
-                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
+                self.prepare_write().await?;
+                let mut db = self.db.write().await;
                 let message =
                     vibesql_executor::ReleaseSavepointExecutor::execute(release_stmt, &mut db)
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
                 self.txn_manager.sync_active(db.in_transaction());
                 Ok(ExecutionResult::Other { message })
+            }
+
+            // `PRAGMA busy_timeout [= <ms>]` (#6910): this session's wait
+            // for the writer lock, as in SQLite.
+            Statement::Pragma(pragma_stmt)
+                if pragma_stmt.name.eq_ignore_ascii_case("busy_timeout") =>
+            {
+                self.execute_busy_timeout_pragma(pragma_stmt)
             }
 
             // PRAGMA statements are SQLite-specific configuration commands
@@ -1385,6 +1531,7 @@ impl Session {
 
             // EXPLAIN and EXPLAIN QUERY PLAN
             Statement::Explain(explain_stmt) => {
+                self.note_transaction_read();
                 let db = self.db.read().await;
                 let result = vibesql_executor::ExplainExecutor::execute(explain_stmt, &db)?;
 
@@ -1509,60 +1656,101 @@ impl Session {
         self.stmt_cache.clear();
     }
 
-    /// Begin a transaction
+    /// Begin a transaction (SQLite `BEGIN DEFERRED` semantics, #6910).
     ///
-    /// Starts a new transaction for this session. While in a transaction:
-    /// - The storage layer manages transaction state (snapshots, savepoints, rollback)
-    /// - The session tracks only an "in a transaction" flag, which the wire protocol reports as the
-    ///   `ReadyForQuery` transaction status
+    /// Takes no lock: the session becomes the database's writer — and its
+    /// storage-layer transaction begins — at its first write
+    /// ([`Self::prepare_write`]). A transaction that only reads never blocks
+    /// or waits for anyone. The session tracks an "in a transaction" flag,
+    /// which the wire protocol reports as the `ReadyForQuery` status.
     pub async fn begin_transaction(&mut self) -> Result<ExecutionResult> {
-        // Track session-level transaction state
         self.txn_manager.begin().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Also start transaction in the shared database storage layer. On
-        // failure (e.g. another session's transaction is open) undo the
-        // session flag: a session that wrongly believes it is in a
-        // transaction would skip its durability barrier and its COMMIT would
-        // commit someone else's transaction.
-        let mut db = self.db.write().await;
-        if let Err(e) = db.begin_transaction() {
-            let _ = self.txn_manager.rollback();
-            return Err(anyhow::anyhow!("Failed to begin transaction: {}", e));
-        }
-
+        self.txn_read_generation = None;
         Ok(ExecutionResult::Begin)
     }
 
     /// Commit the current transaction
     ///
-    /// Commits all changes made during this transaction.
-    /// After commit, changes are permanent and visible to all sessions.
+    /// Commits the session's storage transaction (if it wrote) and releases
+    /// the writer lock. If the storage commit fails, the transaction stays
+    /// open (and the lock held) so the client can fix it or `ROLLBACK`.
     pub async fn commit(&mut self) -> Result<ExecutionResult> {
-        // Clear the session-level transaction-active flag
-        self.txn_manager.commit().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Commit in the shared database storage layer
-        let mut db = self.db.write().await;
-        db.commit_transaction()
-            .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {}", e))?;
-
+        if !self.txn_manager.in_transaction() {
+            return Err(anyhow::anyhow!(
+                "{}",
+                crate::transaction::TransactionError::NoActiveTransaction
+            ));
+        }
+        if self.writer.is_some() {
+            let mut db = self.db.write().await;
+            if db.in_transaction() {
+                db.commit_transaction()
+                    .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {}", e))?;
+            }
+        }
+        self.end_transaction();
         Ok(ExecutionResult::Commit)
     }
 
     /// Rollback the current transaction
     ///
-    /// Discards all changes made during this transaction.
-    /// The database state is restored to what it was before BEGIN.
+    /// Discards this session's changes: its storage transaction began under
+    /// the writer lock it still holds, so the restored state is exactly the
+    /// state before its first write, and no other session's write is undone.
     pub async fn rollback(&mut self) -> Result<ExecutionResult> {
-        // Rollback session-level transaction state
-        self.txn_manager.rollback().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Rollback in the shared database storage layer
-        let mut db = self.db.write().await;
-        db.rollback_transaction()
-            .map_err(|e| anyhow::anyhow!("Failed to rollback transaction: {}", e))?;
-
+        if !self.txn_manager.in_transaction() {
+            return Err(anyhow::anyhow!(
+                "{}",
+                crate::transaction::TransactionError::NoActiveTransaction
+            ));
+        }
+        if self.writer.is_some() {
+            let mut db = self.db.write().await;
+            if db.in_transaction() {
+                db.rollback_transaction()
+                    .map_err(|e| anyhow::anyhow!("Failed to rollback transaction: {}", e))?;
+            }
+        }
+        self.end_transaction();
         Ok(ExecutionResult::Rollback)
+    }
+
+    /// Clear the session's transaction state and release the writer lock
+    /// (after the storage transaction was committed or rolled back).
+    fn end_transaction(&mut self) {
+        let _ = self.txn_manager.rollback();
+        self.txn_read_generation = None;
+        self.writer = None;
+    }
+
+    /// `PRAGMA busy_timeout` (query) / `PRAGMA busy_timeout = <ms>` (set,
+    /// this session only). Like SQLite, a negative value means 0 (fail at
+    /// once) and the statement returns the timeout in effect.
+    fn execute_busy_timeout_pragma(
+        &mut self,
+        pragma: &vibesql_ast::PragmaStmt,
+    ) -> Result<ExecutionResult> {
+        use vibesql_ast::PragmaValue;
+        if let Some(value) = &pragma.value {
+            let text = match value {
+                PragmaValue::Number(s)
+                | PragmaValue::SignedNumber(s)
+                | PragmaValue::String(s)
+                | PragmaValue::Identifier(s) => s,
+            };
+            let ms: i64 = text.trim().parse().map_err(|_| {
+                SqlError::new(
+                    SQLSTATE_INVALID_PARAMETER,
+                    format!("busy_timeout expects an integer number of milliseconds, got {text:?}"),
+                )
+            })?;
+            self.busy_timeout = Some(Duration::from_millis(ms.max(0) as u64));
+        }
+        let ms = i64::try_from(self.busy_timeout().as_millis()).unwrap_or(i64::MAX);
+        Ok(ExecutionResult::Select {
+            rows: vec![Row { values: vec![SqlValue::Bigint(ms)] }],
+            columns: vec![Column { name: "timeout".to_string() }],
+        })
     }
 
     /// Execute DECLARE CURSOR statement
@@ -1598,37 +1786,19 @@ impl Session {
     }
 }
 
-/// Extract a string value from a `SET` statement's value expression.
-/// Take the database write lock for a statement of a session.
-///
-/// The storage layer has one transaction context per database. In durable
-/// mode an autocommit write must never be folded into *another* session's
-/// open transaction: it would be acknowledged after its fsync, yet be
-/// discarded by that transaction's ROLLBACK or by crash recovery if the
-/// transaction never commits (#6773 review, #6910). A statement of the session
-/// that owns the open transaction (`in_own_transaction`) proceeds; otherwise
-/// see [`crate::persistence::write_outside_foreign_transaction`]. In-memory
-/// databases keep the historical shared-transaction behavior.
-async fn autocommit_write(
-    db: &SharedDatabase,
-    in_own_transaction: bool,
-) -> Result<tokio::sync::RwLockWriteGuard<'_, vibesql_storage::Database>> {
-    if in_own_transaction {
-        return Ok(db.write().await);
-    }
-    Ok(crate::persistence::write_outside_foreign_transaction(db).await?)
-}
-
 /// Roll back the storage transaction a dropped/closed session left open.
 ///
-/// Sound because the storage layer has one transaction context per database
-/// and a second `BEGIN` fails while one is open: until this rollback runs,
-/// no other session can have started a transaction, so the open one is the
-/// abandoned session's.
+/// Called only by the session that holds the database's writer lock, before
+/// it releases the lock: only the writer can have opened the storage
+/// transaction, so an open one is the abandoned session's.
 async fn rollback_abandoned_transaction(db: &SharedDatabase) {
     let mut guard = db.write().await;
-    if guard.in_transaction() {
-        match guard.rollback_transaction() {
+    rollback_abandoned_locked(&mut guard);
+}
+
+fn rollback_abandoned_locked(db: &mut vibesql_storage::Database) {
+    if db.in_transaction() {
+        match db.rollback_transaction() {
             Ok(()) => tracing::info!("rolled back a transaction abandoned by a closed session"),
             Err(e) => tracing::error!("failed to roll back an abandoned transaction: {e}"),
         }
@@ -1637,16 +1807,33 @@ async fn rollback_abandoned_transaction(db: &SharedDatabase) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.replication.is_some() || !self.txn_manager.in_transaction() {
+        if self.replication.is_some() {
             return;
         }
-        // A session dropped with its transaction open (HTTP request ended,
-        // connection task aborted): roll it back on the runtime.
+        let Some(permit) = self.writer.take() else {
+            return;
+        };
+        // A session dropped while it is the writer (connection task aborted,
+        // HTTP request cancelled mid-statement): roll back its transaction,
+        // then release the writer lock.
+        let db = self.db.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let db = self.db.clone();
-            handle.spawn(async move { rollback_abandoned_transaction(&db).await });
+            handle.spawn(async move {
+                rollback_abandoned_transaction(&db).await;
+                drop(permit);
+            });
+        } else if let Ok(mut guard) = db.as_arc().try_write() {
+            rollback_abandoned_locked(&mut guard);
+            drop(guard);
+            drop(permit);
         } else {
-            tracing::error!("session dropped outside a runtime with an open transaction");
+            // Fail closed: keep the database's writer lock rather than let
+            // other sessions write into a transaction that may still be open.
+            tracing::error!(
+                "session dropped outside a runtime while it was the writer; its transaction \
+                 could not be rolled back, so the database's writer lock stays held"
+            );
+            std::mem::forget(permit);
         }
     }
 }
@@ -1684,6 +1871,7 @@ fn statement_may_write(statement: &vibesql_ast::Statement) -> bool {
     )
 }
 
+/// Extract a string value from a `SET` statement's value expression.
 fn set_value_string(expr: &vibesql_ast::Expression) -> Result<String> {
     match evaluate_expression(expr)? {
         SqlValue::Varchar(s) | SqlValue::Character(s) => Ok(s.to_string()),
@@ -1825,26 +2013,133 @@ mod tests {
         assert!(!session.in_transaction());
     }
 
-    /// #6773 review: a BEGIN that fails at the storage layer (another
-    /// session's transaction is open) must not leave this session believing
-    /// it is in a transaction.
+    fn ids(result: ExecutionResult) -> Vec<SqlValue> {
+        match result {
+            ExecutionResult::Select { rows, .. } => {
+                rows.into_iter().map(|r| r.values[0].clone()).collect()
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    fn busy_code(err: &anyhow::Error) -> Option<&'static str> {
+        err.downcast_ref::<SqlError>().map(|e| e.code)
+    }
+
+    /// #6910: transactions are per session. `BEGIN` is DEFERRED (takes no
+    /// lock), so two sessions can both be in a transaction; only the first
+    /// to write becomes the writer, and the other's write is busy.
     #[tokio::test]
-    async fn test_failed_begin_does_not_mark_session_in_transaction() {
+    async fn test_begin_is_deferred_and_writes_are_single_writer() {
         let db = create_shared_db();
         let mut a = Session::new("t".into(), "u".into(), db.clone());
         let mut b = Session::new("t".into(), "u".into(), db.clone());
+        a.execute("CREATE TABLE t (id INT)").await.unwrap();
         a.begin_transaction().await.unwrap();
-        assert!(b.begin_transaction().await.is_err());
-        assert!(!b.in_transaction(), "a failed BEGIN must be undone");
-        assert!(b.commit().await.is_err(), "b must not be able to commit a's transaction");
-        assert!(a.in_transaction());
-        a.commit().await.unwrap();
         b.begin_transaction().await.unwrap();
-        assert!(b.in_transaction());
+        assert!(a.in_transaction() && b.in_transaction());
+        assert!(!a.holds_writer_lock() && !b.holds_writer_lock(), "BEGIN takes no lock");
+
+        a.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        assert!(a.holds_writer_lock(), "the first write takes the writer lock");
+        b.execute("PRAGMA busy_timeout = 30").await.unwrap();
+        let err = b.execute("INSERT INTO t VALUES (2)").await.unwrap_err();
+        assert_eq!(busy_code(&err), Some(crate::writer::SQLSTATE_BUSY), "{err:#}");
+        assert!(b.in_transaction(), "a busy write leaves the transaction open");
+        assert!(!b.holds_writer_lock());
+
+        a.commit().await.unwrap();
+        assert!(!a.holds_writer_lock(), "COMMIT releases the writer lock");
+        // b never read, so its first write simply takes the free lock.
+        b.execute("INSERT INTO t VALUES (2)").await.unwrap();
+        b.commit().await.unwrap();
+        assert_eq!(
+            ids(a.execute("SELECT id FROM t ORDER BY id").await.unwrap()),
+            vec![SqlValue::Integer(1), SqlValue::Integer(2)]
+        );
+    }
+
+    /// #6910 (the point of the issue): A's ROLLBACK undoes only A's changes,
+    /// never B's acknowledged autocommit write, which waited for A.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rollback_never_discards_another_sessions_autocommit_write() {
+        let db = create_shared_db();
+        let mut a = Session::new("t".into(), "u".into(), db.clone());
+        a.execute("CREATE TABLE t (id INT)").await.unwrap();
+        a.execute("BEGIN").await.unwrap();
+        a.execute("INSERT INTO t VALUES (99)").await.unwrap();
+
+        let b_db = db.clone();
+        let b = tokio::spawn(async move {
+            let mut b = Session::new("t".into(), "u".into(), b_db);
+            b.execute("INSERT INTO t VALUES (1)").await.map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!b.is_finished(), "B's write must wait for A's transaction");
+        a.execute("ROLLBACK").await.unwrap();
+        b.await.unwrap().unwrap();
+        a.execute("BEGIN").await.unwrap();
+        a.execute("DELETE FROM t WHERE id = 1").await.unwrap();
+        a.execute("ROLLBACK").await.unwrap();
+        assert_eq!(ids(a.execute("SELECT id FROM t").await.unwrap()), vec![SqlValue::Integer(1)]);
+    }
+
+    /// #6910 upgrade rule: a deferred transaction that read before another
+    /// writer was active cannot become the writer — busy immediately, no
+    /// deadlock, no waiting out the timeout. After ROLLBACK it can retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stale_read_then_write_upgrade_is_busy_not_deadlock() {
+        let db = create_shared_db();
+        let mut a = Session::new("t".into(), "u".into(), db.clone());
+        let mut b = Session::new("t".into(), "u".into(), db.clone());
+        a.execute("CREATE TABLE t (id INT, n INT)").await.unwrap();
+        a.execute("INSERT INTO t VALUES (1, 0)").await.unwrap();
+
+        a.execute("BEGIN").await.unwrap();
+        b.execute("BEGIN").await.unwrap();
+        a.execute("SELECT n FROM t").await.unwrap();
+        b.execute("SELECT n FROM t").await.unwrap();
+        a.execute("UPDATE t SET n = n + 1").await.unwrap();
+        let started = std::time::Instant::now();
+        let err = b.execute("UPDATE t SET n = n + 1").await.unwrap_err();
+        assert_eq!(busy_code(&err), Some(crate::writer::SQLSTATE_BUSY), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(1), "must not wait out the timeout");
+        a.execute("COMMIT").await.unwrap();
+        // Still refused after A commits: B's read is stale.
+        let err = b.execute("UPDATE t SET n = n + 1").await.unwrap_err();
+        assert_eq!(busy_code(&err), Some(crate::writer::SQLSTATE_BUSY), "{err:#}");
+        b.execute("ROLLBACK").await.unwrap();
+
+        b.execute("BEGIN").await.unwrap();
+        b.execute("SELECT n FROM t").await.unwrap();
+        b.execute("UPDATE t SET n = n + 1").await.unwrap();
+        b.execute("COMMIT").await.unwrap();
+        assert_eq!(ids(a.execute("SELECT n FROM t").await.unwrap()), vec![SqlValue::Integer(2)]);
+    }
+
+    /// `PRAGMA busy_timeout` reports and sets this session's timeout.
+    #[tokio::test]
+    async fn test_busy_timeout_pragma() {
+        let db = create_shared_db();
+        db.writer_gate().set_busy_timeout_ms(1234);
+        let mut s = Session::new("t".into(), "u".into(), db);
+        assert_eq!(
+            ids(s.execute("PRAGMA busy_timeout").await.unwrap()),
+            vec![SqlValue::Bigint(1234)]
+        );
+        assert_eq!(
+            ids(s.execute("PRAGMA busy_timeout = 50").await.unwrap()),
+            vec![SqlValue::Bigint(50)]
+        );
+        assert_eq!(
+            ids(s.execute("PRAGMA busy_timeout = -5").await.unwrap()),
+            vec![SqlValue::Bigint(0)]
+        );
     }
 
     /// Stateless (HTTP) sessions reject transaction control; dropping a
-    /// session with an open transaction rolls it back.
+    /// session that is the writer rolls its transaction back, then releases
+    /// the writer lock.
     #[tokio::test]
     async fn test_stateless_rejects_txn_control_and_drop_rolls_back() {
         let db = create_shared_db();
@@ -1853,17 +2148,38 @@ mod tests {
             assert!(http.execute(sql).await.is_err(), "{sql} must be rejected");
         }
         assert!(!db.read().await.in_transaction());
+        http.execute("CREATE TABLE t (id INT)").await.unwrap();
 
         let mut session = Session::new("t".into(), "u".into(), db.clone());
         session.execute("BEGIN").await.unwrap();
+        session.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        assert!(db.writer_gate().is_held());
         drop(session);
         for _ in 0..100 {
-            if !db.read().await.in_transaction() {
+            if !db.writer_gate().is_held() {
+                assert!(!db.read().await.in_transaction(), "rolled back before release");
+                assert!(db.query("SELECT * FROM t").await.unwrap().rows.is_empty());
                 return;
             }
             tokio::task::yield_now().await;
         }
         panic!("dropping a session must roll back its open transaction");
+    }
+
+    /// An implicit savepoint transaction (SAVEPOINT outside BEGIN) holds the
+    /// writer lock until the outermost RELEASE commits it.
+    #[tokio::test]
+    async fn test_implicit_savepoint_transaction_holds_writer_until_release() {
+        let db = create_shared_db();
+        let mut s = Session::new("t".into(), "u".into(), db.clone());
+        s.execute("CREATE TABLE t (id INT)").await.unwrap();
+        assert!(!s.holds_writer_lock(), "an autocommit write releases the lock");
+        s.execute("SAVEPOINT sp").await.unwrap();
+        assert!(s.in_transaction() && s.holds_writer_lock());
+        s.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        s.execute("RELEASE sp").await.unwrap();
+        assert!(!s.in_transaction() && !s.holds_writer_lock());
+        assert!(!db.read().await.in_transaction());
     }
 
     #[tokio::test]

@@ -1,8 +1,13 @@
-//! Per-session mirror of the storage layer's transaction-active flag.
+//! Per-session "am I inside a transaction?" flag.
 //!
 //! Real transaction semantics — BEGIN/COMMIT/ROLLBACK, SAVEPOINT/RELEASE, and
 //! the snapshot-based undo used for rollback — live in the storage layer
 //! ([`vibesql_storage::TransactionManager`]). This module owns nothing of that.
+//!
+//! Since #6910 the flag is the session's *logical* transaction: `BEGIN` is
+//! deferred, so a session can be in a transaction before it has written
+//! anything, while the storage transaction only begins at its first write
+//! (under the database's single-writer lock, see [`crate::writer`]).
 //!
 //! What it owns is a **session-local copy of "am I inside a transaction?"**,
 //! plus a monotonically increasing id for the current transaction. The wire

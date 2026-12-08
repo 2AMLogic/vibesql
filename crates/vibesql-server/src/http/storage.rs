@@ -181,7 +181,7 @@ async fn upload_blob(
 
     let metadata = BlobMetadata::new(blob_id.clone(), size, content_type.clone());
     {
-        let mut db = match crate::persistence::write_outside_foreign_transaction(&state.db).await {
+        let mut db = match crate::writer::autocommit_write(&state.db).await {
             Ok(db) => db,
             Err(e) => return execution_error_response(&e.into()),
         };
@@ -348,7 +348,7 @@ async fn delete_blob(
     }
 
     {
-        let mut db = match crate::persistence::write_outside_foreign_transaction(&state.db).await {
+        let mut db = match crate::writer::autocommit_write(&state.db).await {
             Ok(db) => db,
             Err(e) => return execution_error_response(&e.into()),
         };

@@ -57,6 +57,7 @@ use vibesql_storage::Database;
 use crate::{
     errors::ExecutorError,
     select::{SelectExecutor, SelectResult},
+    writer_gate::WriterGate,
 };
 
 /// Error type for read-only query operations.
@@ -456,20 +457,33 @@ mod tests {
 #[derive(Clone)]
 pub struct SharedDatabase {
     inner: Arc<RwLock<Database>>,
+    /// Single-writer gate shared by every clone of this handle (#6910).
+    writer: Arc<WriterGate>,
 }
 
 impl SharedDatabase {
     /// Create a new `SharedDatabase` wrapping the given database.
     pub fn new(db: Database) -> Self {
-        Self { inner: Arc::new(RwLock::new(db)) }
+        Self::from_arc(Arc::new(RwLock::new(db)))
     }
 
     /// Create a `SharedDatabase` from an existing `Arc<RwLock<Database>>`.
     ///
     /// This is useful when integrating with existing code that already uses
-    /// the Arc<RwLock<Database>> pattern.
+    /// the Arc<RwLock<Database>> pattern. The handle gets a fresh
+    /// [`WriterGate`]: clone a `SharedDatabase` (rather than calling this
+    /// twice on the same `Arc`) when sessions must share one writer gate.
     pub fn from_arc(inner: Arc<RwLock<Database>>) -> Self {
-        Self { inner }
+        Self { inner, writer: Arc::new(WriterGate::new()) }
+    }
+
+    /// The database's single-writer gate (#6910), shared by every clone of
+    /// this handle. Multi-session front ends hold a [`crate::WriterPermit`]
+    /// for the duration of a write (autocommit statement or explicit write
+    /// transaction) and take [`Self::write`] only while applying a
+    /// statement.
+    pub fn writer_gate(&self) -> &Arc<WriterGate> {
+        &self.writer
     }
 
     /// Get the inner `Arc<RwLock<Database>>`.

@@ -15,6 +15,7 @@ pub mod replication;
 pub mod session;
 pub mod subscription;
 pub mod transaction;
+pub mod writer;
 
 pub use auth::PasswordStore;
 pub use config::{

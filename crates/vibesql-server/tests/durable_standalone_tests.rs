@@ -27,6 +27,8 @@ struct Deployment {
     dir: TempDir,
     storage: String,
     replication: String,
+    /// Extra `[server]` keys (e.g. `busy_timeout_ms = 300`).
+    server_extra: String,
 }
 
 impl Deployment {
@@ -34,7 +36,7 @@ impl Deployment {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
         let storage = format!("[storage]\ndata_dir = {:?}\n{storage_extra}\n", data_dir);
-        Self { dir, storage, replication: String::new() }
+        Self { dir, storage, replication: String::new(), server_extra: String::new() }
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -54,9 +56,9 @@ impl Deployment {
         let http_port = free_port();
         let config = format!(
             "[server]\nhost = \"127.0.0.1\"\nport = {pg_port}\nmax_connections = 50\n\
-             ssl_enabled = false\n\n[auth]\nmethod = \"trust\"\n\n[logging]\nlevel = \"info\"\n\n\
+             ssl_enabled = false\n{}\n\n[auth]\nmethod = \"trust\"\n\n[logging]\nlevel = \"info\"\n\n\
              [http]\nenabled = true\nhost = \"127.0.0.1\"\nport = {http_port}\n\n{}\n{}",
-            self.storage, self.replication
+            self.server_extra, self.storage, self.replication
         );
         fs::write(self.dir.path().join("vibesql-server.toml"), config).unwrap();
         let log = fs::OpenOptions::new()
@@ -470,22 +472,69 @@ async fn pgwire_disconnect_mid_transaction_rolls_back() {
     assert_eq!(server.rows("SELECT id FROM t ORDER BY id").await, vec![json!([1]), json!([2])]);
 }
 
-/// An autocommit write blocked by another session's transaction for longer
-/// than the wait budget is refused (409, SQLSTATE 55006) — never acknowledged
-/// inside the other transaction.
+/// An autocommit write blocked by another session's write transaction for
+/// longer than the busy timeout (`[server] busy_timeout_ms`) is refused (409,
+/// SQLSTATE 55006) — never acknowledged inside the other transaction. A plain
+/// `BEGIN` (DEFERRED) takes no lock, so it blocks nobody until it writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn autocommit_write_refused_while_foreign_transaction_open() {
-    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let mut deployment = Deployment::new("checkpoint_interval_secs = 0");
+    deployment.server_extra = "busy_timeout_ms = 300".to_string();
     let server = deployment.start().await;
     server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
 
     let (client, _connection) = pg_connect(&server).await;
     client.simple_query("BEGIN").await.unwrap();
-    let (status, body) = server.query_raw("INSERT INTO t VALUES (1)", None).await;
+    server.query("INSERT INTO t VALUES (1)").await; // BEGIN alone holds no lock
+    client.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+    let started = Instant::now();
+    let (status, body) = server.query_raw("INSERT INTO t VALUES (2)", None).await;
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], json!("55006"), "{body}");
+    assert!(started.elapsed() >= Duration::from_millis(300), "waits out the busy timeout");
     client.simple_query("ROLLBACK").await.unwrap();
-    assert!(server.rows("SELECT id FROM t").await.is_empty());
+    assert_eq!(server.rows("SELECT id FROM t").await, vec![json!([1])]);
+}
+
+/// #6910 in durable mode: A `BEGIN` + write; B's autocommit write (pgwire)
+/// waits for A's writer lock. After A commits, B's write is acknowledged;
+/// after a second A transaction rolls back, a later B write is still
+/// acknowledged and A's rolled-back row is gone. A `kill -9` then keeps every
+/// acknowledged write — A's committed row and both of B's.
+#[tokio::test(flavor = "multi_thread")]
+async fn single_writer_crash_keeps_committed_and_acknowledged_writes() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+    let (a, _a_conn) = pg_connect(&server).await;
+    let (b, _b_conn) = pg_connect(&server).await;
+    let b = std::sync::Arc::new(b);
+
+    for (a_row, b_row, end) in [(1, 2, "COMMIT"), (99, 3, "ROLLBACK")] {
+        a.simple_query("BEGIN").await.unwrap();
+        a.simple_query(&format!("INSERT INTO t VALUES ({a_row})")).await.unwrap();
+        let b_write = {
+            let b = std::sync::Arc::clone(&b);
+            tokio::spawn(async move {
+                b.simple_query(&format!("INSERT INTO t VALUES ({b_row})")).await.map(|_| ())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!b_write.is_finished(), "B must wait for A's writer lock");
+        a.simple_query(end).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), b_write).await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(
+        server.rows("SELECT id FROM t ORDER BY id").await,
+        vec![json!([1]), json!([2]), json!([3])]
+    );
+
+    server.crash();
+    let server = deployment.start().await;
+    assert_eq!(
+        server.rows("SELECT id FROM t ORDER BY id").await,
+        vec![json!([1]), json!([2]), json!([3])]
+    );
 }
 
 /// SIGTERM while a pgwire transaction is open: the uncommitted changes are
@@ -532,6 +581,7 @@ async fn second_server_on_same_data_dir_fails() {
         dir: TempDir::new().unwrap(),
         storage: deployment.storage.clone(),
         replication: String::new(),
+        server_extra: String::new(),
     };
     let mut second = second.spawn();
     let status = wait_with_timeout(second.child(), Duration::from_secs(30));

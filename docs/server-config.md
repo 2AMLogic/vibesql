@@ -43,6 +43,7 @@ Configuration values are resolved in this order (highest to lowest priority):
 | `VIBESQL_SERVER_SSL_ENABLED` | `server.ssl_enabled` | `true` |
 | `VIBESQL_SERVER_SSL_CERT` | `server.ssl_cert` | `/path/to/cert.pem` |
 | `VIBESQL_SERVER_SSL_KEY` | `server.ssl_key` | `/path/to/key.pem` |
+| `VIBESQL_SERVER_BUSY_TIMEOUT_MS` | `server.busy_timeout_ms` | `5000` |
 | `VIBESQL_AUTH_METHOD` | `auth.method` | `scram-sha-256` |
 | `VIBESQL_AUTH_PASSWORD_FILE` | `auth.password_file` | `/etc/vibesql/passwords` |
 | `VIBESQL_LOG_LEVEL` | `logging.level` | `info` |
@@ -157,6 +158,7 @@ host = "0.0.0.0"
 port = 5432
 max_connections = 100
 ssl_enabled = false
+busy_timeout_ms = 5000
 # ssl_cert = "/path/to/cert.pem"
 # ssl_key = "/path/to/key.pem"
 
@@ -228,6 +230,7 @@ Core server settings.
 | `ssl_enabled` | boolean | `false` | Enable SSL/TLS encryption |
 | `ssl_cert` | string | - | Path to SSL certificate file (required if SSL enabled) |
 | `ssl_key` | string | - | Path to SSL private key file (required if SSL enabled) |
+| `busy_timeout_ms` | integer | `5000` | How long a write waits for a standalone database's single-writer lock before failing with SQLSTATE `55006` ([details](#transactions-and-concurrency-standalone)) |
 
 ### Authentication (`[auth]`)
 
@@ -438,30 +441,64 @@ checkpoint truncates the WAL only after the checkpoint file is durably written.
 If a checkpoint fails, it is logged and the WAL is left intact. LSNs resume past
 the recovered state on every start, so checkpoints never regress.
 
+Write transactions follow the single-writer model described in
+[Transactions and Concurrency](#transactions-and-concurrency-standalone): a
+write transaction never shares its storage transaction with another session, so
+its `ROLLBACK` (or a crash before its `COMMIT`) can never discard another
+session's acknowledged write. Periodic checkpoints of a database are deferred
+while a write transaction is open. Graceful shutdown rolls an open transaction
+back (its changes were never committed, so never acknowledged) and then writes
+the final checkpoint.
+
 ### Known limitations
 
-- **One transaction at a time per database.** The storage layer has a single transaction context
-  per database (#6910), so durable mode serializes around it rather than folding writes together:
-  - While one pgwire session holds an explicit transaction open, an autocommit write from any
-    other session **waits** up to 5 s for it to end. If it is still open, the write is refused
-    with SQLSTATE `55006` (HTTP 409) and nothing is applied. A write is never acknowledged inside
-    another session's transaction, where that transaction's `ROLLBACK` could later discard it. A
-    second `BEGIN` fails while one is open.
-  - Transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`) is rejected over the
-    stateless HTTP API (400): each request is its own autocommit statement. Use a pgwire
-    connection for multi-statement transactions.
-  - A transaction left open by a pgwire client that disconnects, cleanly or not, is rolled back
-    when the connection ends.
-  - Periodic checkpoints of that database are deferred while a transaction is open. Graceful
-    shutdown rolls an open transaction back (its changes were never committed, so never
-    acknowledged) and then writes the final checkpoint.
-
-  In-memory mode keeps the historical behavior: concurrent autocommit writes join an open
-  transaction.
+- **One writer at a time per database.** See
+  [Transactions and Concurrency](#transactions-and-concurrency-standalone).
+- **Transaction control over HTTP.** `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` are
+  rejected over the stateless HTTP API (400): each request is its own autocommit statement. Use a
+  pgwire connection for multi-statement transactions.
 - **Visible before durable.** Another session can read a write after it is applied and before its
   barrier completes.
 - **Recovery time and memory.** The whole database is held in memory. Recovery time grows with the
   WAL written since the last checkpoint.
+
+## Transactions and Concurrency (Standalone)
+
+Standalone databases (in-memory or durable) use **SQLite-style single-writer**
+semantics (#6910). Transactions are per session; writes are serialized per
+database. Replicated mode is different: transactions are buffered per session
+and proposed through consensus at `COMMIT`.
+
+- **One writer per database.** Every write first takes the database's writer lock. An autocommit
+  write holds it for that statement. A write inside an explicit transaction takes it at the
+  transaction's first write and holds it until `COMMIT` or `ROLLBACK`. A `ROLLBACK` therefore
+  undoes only that session's changes, never another session's acknowledged writes.
+- **`BEGIN` is deferred.** Plain `BEGIN` takes no lock, like SQLite's default `BEGIN DEFERRED`.
+  Drivers that wrap every statement in `BEGIN … COMMIT` (psycopg, JDBC with autocommit off) would
+  otherwise serialize all of their readers. `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` are not
+  supported yet. To hold the lock from the start, make the transaction's first statement a write.
+- **Busy timeout.** A write that finds the lock held waits for it, first come first served, for up
+  to `[server] busy_timeout_ms` (default `5000`; env `VIBESQL_SERVER_BUSY_TIMEOUT_MS`). A session
+  can change its own timeout with `PRAGMA busy_timeout = <ms>`, and `PRAGMA busy_timeout` reports
+  it. When the timeout expires, the write fails with SQLSTATE `55006` (`object_in_use`; HTTP 409
+  Conflict) and nothing is applied. The client may retry. With a timeout of `0`, the write fails
+  at once.
+- **Read-then-write transactions.** A transaction that reads before its first write becomes the
+  writer only if no other session wrote, or was writing, since that first read. Otherwise its
+  first write fails at once with `55006`, without waiting. This is SQLite's `SQLITE_BUSY_SNAPSHOT`
+  rule: the transaction's reads may be stale, so it must `ROLLBACK` and retry. As a result, two
+  sessions doing read-then-write never deadlock and never lose an update. One of them commits, and
+  the other gets `55006` and retries.
+- **What readers see.** Reads never take the writer lock and are never blocked by an open write
+  transaction. A read waits only while a single write statement is being applied, and never sees
+  a half-applied statement. Default builds have no MVCC, so rows are changed in place. **A read
+  from another session can therefore see the uncommitted changes of an open write transaction.**
+  That is READ UNCOMMITTED for other sessions' reads and for read-only transactions. A
+  transaction that writes cannot commit writes based on such a read, because the read-then-write
+  rule fails it. A session always sees its own uncommitted changes.
+- **Disconnects and HTTP.** A session that disconnects while it is the writer has its transaction
+  rolled back before the lock is released. HTTP requests are single autocommit statements and
+  reject transaction control.
 
 ## Minimal Configuration
 
