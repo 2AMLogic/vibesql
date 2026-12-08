@@ -1022,19 +1022,29 @@ impl Operations {
         };
 
         // First try direct lookup, then try with schema prefix if needed
-        let table_rows: Vec<Row> = if let Some(table) = tables.get(&normalized_name) {
-            table.scan().to_vec()
+        let table = if let Some(table) = tables.get(&normalized_name) {
+            table
         } else if !table_name.contains('.') {
             // Try with schema prefix
             let current_schema = catalog.get_current_schema();
             let qualified_name = format!("{}.{}", current_schema, normalized_name);
             if let Some(table) = tables.get(&qualified_name) {
-                table.scan().to_vec()
+                table
             } else {
                 return;
             }
         } else {
             return;
+        };
+        let table_rows: Vec<Row> = table.scan().to_vec();
+        // Bitmap-deleted (not yet compacted) rows keep their physical slot but
+        // must not get index entries — the live DELETE path removes theirs.
+        // Every compaction-driven caller sees no tombstones here; WAL crash
+        // recovery (which tombstones replayed DELETEs in place) does (#6787).
+        let deleted: Vec<bool> = if table.deleted_count() > 0 {
+            (0..table_rows.len()).map(|i| table.is_row_deleted(i)).collect()
+        } else {
+            Vec::new()
         };
 
         let table_schema = match catalog.get_table(table_name) {
@@ -1042,7 +1052,18 @@ impl Operations {
             None => return,
         };
 
-        self.index_manager.rebuild_indexes(table_name, table_schema, &table_rows);
+        self.index_manager.rebuild_indexes_skipping_deleted(
+            table_name,
+            table_schema,
+            &table_rows,
+            &deleted,
+        );
+    }
+
+    /// Empty and mark pending-rebuild every expression / partial index on
+    /// `table_name` (see `IndexManager::mark_expression_and_partial_indexes_pending`).
+    pub fn mark_expression_and_partial_indexes_pending(&mut self, table_name: &str) -> usize {
+        self.index_manager.mark_expression_and_partial_indexes_pending(table_name)
     }
 
     /// Drop an index
@@ -1304,7 +1325,9 @@ impl Operations {
             Some(total_rows),
         );
         for (row_idx, row) in rows.iter().enumerate() {
-            if col_idx < row.values.len() {
+            // Bitmap-deleted (uncompacted) rows get no index entry; WAL
+            // recovery leaves replayed DELETEs as tombstones (#6787).
+            if col_idx < row.values.len() && !table.is_row_deleted(row_idx) {
                 if let vibesql_types::SqlValue::Vector(vec_data) = &row.values[col_idx] {
                     // Convert f32 vector to f64 for IVFFlat processing
                     let vec_f64: Vec<f64> = vec_data.iter().map(|&v| v as f64).collect();
@@ -1445,7 +1468,9 @@ impl Operations {
         let mut progress =
             ProgressTracker::new(format!("Creating HNSW index '{}'", index_name), Some(total_rows));
         for (row_idx, row) in rows.iter().enumerate() {
-            if col_idx < row.values.len() {
+            // Bitmap-deleted (uncompacted) rows get no index entry; WAL
+            // recovery leaves replayed DELETEs as tombstones (#6787).
+            if col_idx < row.values.len() && !table.is_row_deleted(row_idx) {
                 if let vibesql_types::SqlValue::Vector(vec_data) = &row.values[col_idx] {
                     // Convert f32 vector to f64 for HNSW processing
                     let vec_f64: Vec<f64> = vec_data.iter().map(|&v| v as f64).collect();

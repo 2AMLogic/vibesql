@@ -328,6 +328,27 @@ impl IndexManager {
         table_schema: &vibesql_catalog::TableSchema,
         table_rows: &[Row],
     ) {
+        self.rebuild_indexes_skipping_deleted(table_name, table_schema, table_rows, &[]);
+    }
+
+    /// [`rebuild_indexes`](Self::rebuild_indexes) over a table that may still
+    /// hold bitmap-deleted (tombstoned, not yet compacted) rows.
+    ///
+    /// `deleted[i] == true` marks physical row `i` as deleted: it keeps its
+    /// physical position (so later rows keep theirs) but gets no index entry,
+    /// exactly as the live DELETE path leaves it. Rows past the end of
+    /// `deleted` are treated as live, so an empty slice means "no tombstones".
+    /// WAL crash recovery needs this: replayed DELETEs tombstone rows in place
+    /// without compacting, and the post-replay rebuild must not resurrect them
+    /// (issue #6787).
+    pub fn rebuild_indexes_skipping_deleted(
+        &mut self,
+        table_name: &str,
+        table_schema: &vibesql_catalog::TableSchema,
+        table_rows: &[Row],
+        deleted: &[bool],
+    ) {
+        let is_live = |row_index: usize| !deleted.get(row_index).copied().unwrap_or(false);
         // Collect index names that need rebuilding
         // Case-insensitive comparison for table name matching
         // Skip expression indexes - they need to be rebuilt by executor with expression evaluation
@@ -353,7 +374,9 @@ impl IndexManager {
                             data.clear();
 
                             // Rebuild from current table rows
-                            for (row_index, row) in table_rows.iter().enumerate() {
+                            for (row_index, row) in
+                                table_rows.iter().enumerate().filter(|(i, _)| is_live(*i))
+                            {
                                 let key_values: Vec<SqlValue> = metadata
                                     .columns
                                     .iter()
@@ -375,7 +398,9 @@ impl IndexManager {
                             // For rebuild, we need to create a new B+tree from scratch
                             // First, collect all entries
                             let mut sorted_entries = Vec::new();
-                            for (row_index, row) in table_rows.iter().enumerate() {
+                            for (row_index, row) in
+                                table_rows.iter().enumerate().filter(|(i, _)| is_live(*i))
+                            {
                                 let key_values: Vec<SqlValue> = metadata
                                     .columns
                                     .iter()
@@ -488,7 +513,8 @@ impl IndexManager {
                                 }
                             };
 
-                            let vectors = Self::extract_vectors_for_rebuild(table_rows, col_idx);
+                            let vectors =
+                                Self::extract_vectors_for_rebuild(table_rows, deleted, col_idx);
 
                             // Preserve the configured parameters of the existing index.
                             let mut rebuilt = crate::database::indexes::ivfflat::IVFFlatIndex::new(
@@ -531,7 +557,8 @@ impl IndexManager {
                                 }
                             };
 
-                            let vectors = Self::extract_vectors_for_rebuild(table_rows, col_idx);
+                            let vectors =
+                                Self::extract_vectors_for_rebuild(table_rows, deleted, col_idx);
 
                             // Preserve the configured parameters of the existing index.
                             let mut rebuilt = crate::database::indexes::hnsw::HnswIndex::new(
@@ -560,10 +587,20 @@ impl IndexManager {
     /// `row_id` is the row's position in `table_rows` (the post-compaction
     /// position), which is exactly what vector search must return so callers can
     /// look the row back up in the compacted table. NULL / non-vector cells are
-    /// skipped, mirroring the create path.
-    fn extract_vectors_for_rebuild(table_rows: &[Row], col_idx: usize) -> Vec<(usize, Vec<f64>)> {
+    /// skipped, mirroring the create path. Tombstoned
+    /// physical rows flagged in `deleted` (see
+    /// [`rebuild_indexes_skipping_deleted`](Self::rebuild_indexes_skipping_deleted))
+    /// are skipped as well.
+    fn extract_vectors_for_rebuild(
+        table_rows: &[Row],
+        deleted: &[bool],
+        col_idx: usize,
+    ) -> Vec<(usize, Vec<f64>)> {
         let mut vectors = Vec::new();
         for (row_index, row) in table_rows.iter().enumerate() {
+            if deleted.get(row_index).copied().unwrap_or(false) {
+                continue;
+            }
             if col_idx < row.values.len() {
                 if let Some(vec_data) = IndexManager::extract_vector(&row.values[col_idx]) {
                     vectors.push((row_index, vec_data));
