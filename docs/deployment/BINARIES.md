@@ -52,8 +52,10 @@ These are GNU/Linux (glibc) builds, not universally portable Linux binaries:
   distribution whose glibc is at least as new as the highest `GLIBC_*` symbol
   version they reference. The release workflow's build job prints that exact
   floor and the list of shared libraries for each binary in its run summary.
-  Ubuntu 22.04+, Debian 12+ and other distributions with glibc >= 2.35 are
-  covered; older ones (e.g. RHEL/Rocky 8 or 9, Amazon Linux 2023) may not be. On
+  As first measured (Rust 1.100.1, December 2026) both architectures require
+  `GLIBC_2.35`: Ubuntu 22.04+, Debian 12+ and other distributions with glibc
+  >= 2.35 are covered; older ones (e.g. RHEL/Rocky 8 or 9, Amazon Linux 2023
+  with glibc 2.34) are not. On
   musl-based systems such as Alpine, build from source.
 - **Shared libraries**: only the C runtime that ships with every glibc system
   (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, and the dynamic loader). TLS,
