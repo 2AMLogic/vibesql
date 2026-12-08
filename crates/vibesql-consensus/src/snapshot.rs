@@ -73,9 +73,7 @@ use std::{
     },
 };
 
-use openraft::{BasicNode, SnapshotMeta};
-
-use crate::durable::crc32;
+use crate::{durable::crc32, openraft_backend::SnapshotMeta};
 
 /// Current snapshot file format version.
 const SNAPSHOT_VERSION: u32 = 1;
@@ -187,7 +185,7 @@ impl DurableSnapshotWatermark {
 /// A snapshot recovered from disk on open.
 #[derive(Debug)]
 pub(crate) struct LoadedSnapshot {
-    pub(crate) meta: SnapshotMeta<u64, BasicNode>,
+    pub(crate) meta: SnapshotMeta,
     pub(crate) data: Vec<u8>,
 }
 
@@ -202,8 +200,8 @@ pub(crate) struct SnapshotStore {
 
 /// The raw raft index a snapshot file is named after (`0` for snapshots
 /// whose meta carries no log id, e.g. restore seeds).
-fn file_index(meta: &SnapshotMeta<u64, BasicNode>) -> u64 {
-    meta.last_log_id.map_or(0, |id| id.index)
+fn file_index(meta: &SnapshotMeta) -> u64 {
+    meta.last_log_id.as_ref().map_or(0, |id| id.index)
 }
 
 fn snapshot_file_name(index: u64) -> String {
@@ -228,7 +226,7 @@ fn corrupt(path: &Path, detail: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn encode_snapshot_file(meta: &SnapshotMeta<u64, BasicNode>, data: &[u8]) -> io::Result<Vec<u8>> {
+fn encode_snapshot_file(meta: &SnapshotMeta, data: &[u8]) -> io::Result<Vec<u8>> {
     let meta_json = serde_json::to_vec(meta).map_err(io::Error::other)?;
     let mut buf = Vec::with_capacity(SNAPSHOT_HEADER_SIZE + 8 + meta_json.len() + 12 + data.len());
     buf.extend_from_slice(SNAPSHOT_MAGIC);
@@ -242,10 +240,7 @@ fn encode_snapshot_file(meta: &SnapshotMeta<u64, BasicNode>, data: &[u8]) -> io:
     Ok(buf)
 }
 
-fn decode_snapshot_file(
-    path: &Path,
-    buf: &[u8],
-) -> io::Result<(SnapshotMeta<u64, BasicNode>, Vec<u8>)> {
+fn decode_snapshot_file(path: &Path, buf: &[u8]) -> io::Result<(SnapshotMeta, Vec<u8>)> {
     if buf.len() < SNAPSHOT_HEADER_SIZE {
         return Err(corrupt(path, "file is shorter than the 8-byte header"));
     }
@@ -280,7 +275,7 @@ fn decode_snapshot_file(
     if crc32(meta_json) != meta_crc {
         return Err(corrupt(path, "meta frame checksum mismatch"));
     }
-    let meta: SnapshotMeta<u64, BasicNode> = serde_json::from_slice(meta_json)
+    let meta: SnapshotMeta = serde_json::from_slice(meta_json)
         .map_err(|e| corrupt(path, format!("meta frame failed to decode: {e}")))?;
     offset = meta_end;
 
@@ -375,7 +370,7 @@ impl SnapshotStore {
     /// the final name, fsync the directory, **then** advance the watermark
     /// (so purge can never get ahead of what is actually on disk). Older
     /// snapshot files are removed best-effort afterwards.
-    pub(crate) fn save(&self, meta: &SnapshotMeta<u64, BasicNode>, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn save(&self, meta: &SnapshotMeta, data: &[u8]) -> io::Result<()> {
         let index = file_index(meta);
         let final_path = self.dir.join(snapshot_file_name(index));
         let tmp_path = self.dir.join(format!("snapshot-{index}.bin.tmp"));
@@ -413,17 +408,34 @@ impl SnapshotStore {
 
 #[cfg(test)]
 mod tests {
-    use openraft::{CommittedLeaderId, LogId, StoredMembership};
+    use openraft::StoredMembership;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::openraft_backend::log_id;
 
-    fn meta_at(index: u64) -> SnapshotMeta<u64, BasicNode> {
+    fn meta_at(index: u64) -> SnapshotMeta {
         SnapshotMeta {
-            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 1), index)),
+            last_log_id: Some(log_id(1, 1, index)),
             last_membership: StoredMembership::default(),
-            snapshot_id: format!("test-{index}"),
         }
+    }
+
+    /// A snapshot meta exactly as openraft **0.9.25** wrote it into a
+    /// snapshot file (carrying the since-removed `snapshot_id`). 0.10
+    /// ignores the id on read and writes an empty one, so snapshot files
+    /// persisted before the #5389 upgrade still recover, and files written
+    /// after it round-trip.
+    #[test]
+    fn openraft_09_snapshot_meta_still_decodes() {
+        let json = r#"{"last_log_id":{"leader_id":{"term":3,"node_id":1},"index":3},"last_membership":{"log_id":{"leader_id":{"term":1,"node_id":1},"index":1},"membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}},"snapshot_id":"mvcc-3-1-1700000000000"}"#;
+        let meta: SnapshotMeta = serde_json::from_str(json).expect("0.9 snapshot meta decodes");
+        assert_eq!(meta.last_log_id, Some(log_id(3, 1, 3)));
+        assert_eq!(meta.last_membership.log_id(), &Some(log_id(1, 1, 1)));
+
+        let reencoded = serde_json::to_string(&meta).unwrap();
+        let again: SnapshotMeta = serde_json::from_str(&reencoded).unwrap();
+        assert_eq!(again, meta);
     }
 
     #[test]
@@ -484,11 +496,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // A restore-seeded snapshot has no raft log id: it covers no raft
         // entries, so the durable watermark must remain "none".
-        let meta = SnapshotMeta {
-            last_log_id: None,
-            last_membership: StoredMembership::default(),
-            snapshot_id: "restore".to_string(),
-        };
+        let meta = SnapshotMeta { last_log_id: None, last_membership: StoredMembership::default() };
         let (store, _) = SnapshotStore::open(dir.path()).unwrap();
         store.save(&meta, b"seed").unwrap();
         assert_eq!(store.watermark().get(), None);

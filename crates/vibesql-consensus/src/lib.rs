@@ -138,6 +138,7 @@ mod mvcc_raft;
 #[cfg(test)]
 mod network;
 mod openraft_backend;
+mod read_policy;
 mod replicated;
 mod single_node;
 mod snapshot;
@@ -149,6 +150,7 @@ pub use cluster_config::{ClusterConfig, DEFAULT_CONSENSUS_PORT};
 pub use freeze::{freeze_statement, FreezeError, FrozenValue, SubstituteError};
 pub use mvcc_raft::MvccRaftNode;
 pub use openraft_backend::{OpenraftBackend, RaftTuning};
+pub use read_policy::{LinearizableReadPolicy, DEFAULT_LEASE_READ_SAFETY_MARGIN_MS};
 pub use replicated::ReplicatedDb;
 pub use single_node::SingleNodeBackend;
 pub use state_machine::{ApplyOutcome, QueryResult, TxnEntry, VibesqlStateMachine};

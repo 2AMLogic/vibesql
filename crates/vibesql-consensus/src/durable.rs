@@ -97,12 +97,15 @@ use std::{
 };
 
 use openraft::{
-    storage::{LogFlushed, RaftLogStorage},
-    Entry, LogId, LogState, RaftLogReader, StorageError, StorageIOError, Vote,
+    storage::{IOFlushed, RaftLogStorage},
+    LogState, RaftLogReader,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{openraft_backend::TypeConfig, snapshot::DurableSnapshotWatermark};
+use crate::{
+    openraft_backend::{Entry, LogId, TypeConfig, Vote},
+    snapshot::DurableSnapshotWatermark,
+};
 
 /// Name of the Raft log file inside the data directory.
 const RAFT_LOG_FILE_NAME: &str = "raft.log";
@@ -164,28 +167,28 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 enum LogRecord {
     /// A log entry append (also overwrites a same-index entry that survived
     /// an earlier `Truncate`, which is how conflict rollback re-fills).
-    Append(Entry<TypeConfig>),
+    Append(Entry),
     /// Vote state (term + voted_for). Must be fsynced before the save
     /// returns, or restarts can double-vote within a term.
-    Vote(Vote<u64>),
+    Vote(Vote),
     /// The last commit point openraft asked us to remember (optional API;
     /// persisting it lets startup re-apply committed entries immediately).
-    Committed(Option<LogId<u64>>),
+    Committed(Option<LogId>),
     /// Conflict rollback: remove all entries with `index >= .0`.
     Truncate(u64),
     /// Post-snapshot cleanup: remove all entries with `index <= .0.index`
     /// and advance the purge watermark.
-    Purge(LogId<u64>),
+    Purge(LogId),
 }
 
 /// In-memory image of the log, rebuilt from disk on open.
 #[derive(Debug, Default, Clone)]
 struct RaftLogImage {
-    vote: Option<Vote<u64>>,
-    committed: Option<LogId<u64>>,
-    last_purged: Option<LogId<u64>>,
+    vote: Option<Vote>,
+    committed: Option<LogId>,
+    last_purged: Option<LogId>,
     /// Live entries keyed by raw raft index.
-    entries: BTreeMap<u64, Entry<TypeConfig>>,
+    entries: BTreeMap<u64, Entry>,
 }
 
 impl RaftLogImage {
@@ -202,13 +205,13 @@ impl RaftLogImage {
                 self.entries.split_off(&since);
             }
             LogRecord::Purge(log_id) => {
-                self.last_purged = Some(log_id);
                 self.entries = self.entries.split_off(&(log_id.index + 1));
+                self.last_purged = Some(log_id);
             }
         }
     }
 
-    fn last_log_id(&self) -> Option<LogId<u64>> {
+    fn last_log_id(&self) -> Option<LogId> {
         self.entries.values().next_back().map(|e| e.log_id).or(self.last_purged)
     }
 
@@ -322,8 +325,8 @@ impl RaftLogFile {
         // The purge watermark precedes the surviving entries so replay
         // cannot drop them: `apply(Purge)` only removes indices <= the
         // watermark, and every surviving entry is above it.
-        if let Some(purged) = image.last_purged {
-            records.push(LogRecord::Purge(purged));
+        if let Some(purged) = &image.last_purged {
+            records.push(LogRecord::Purge(*purged));
         }
         records.extend(image.entries.values().cloned().map(LogRecord::Append));
 
@@ -547,7 +550,7 @@ impl DurableLogStore {
     /// backend cross-checks it against the durable snapshot on startup: a
     /// log purged beyond the snapshot is unrecoverable and must fail loudly.
     pub(crate) fn last_purged_index(&self) -> Option<u64> {
-        self.lock().image.last_purged.map(|id| id.index)
+        self.lock().image.last_purged.as_ref().map(|id| id.index)
     }
 
     /// Durably append one record and apply it to the in-memory image.
@@ -561,9 +564,9 @@ impl DurableLogStore {
     /// Durably append a batch of log entries (one fsync for the batch).
     ///
     /// This is the body of [`RaftLogStorage::append`], split out so tests can
-    /// drive the durable path directly ([`LogFlushed`] is not constructible
+    /// drive the durable path directly ([`IOFlushed`] is not constructible
     /// outside openraft).
-    fn append_entries(&self, entries: Vec<Entry<TypeConfig>>) -> io::Result<()> {
+    fn append_entries(&self, entries: Vec<Entry>) -> io::Result<()> {
         let records: Vec<LogRecord> = entries.into_iter().map(LogRecord::Append).collect();
         let mut inner = self.lock();
         inner.file.append_records(&records)?;
@@ -598,14 +601,14 @@ impl DurableLogStore {
     ///
     /// The compaction itself is atomic (tmp → fsync → rename → dir-fsync),
     /// and the in-memory image is only swapped once the rewrite is durable.
-    pub(crate) fn purge_compacted(&self, log_id: LogId<u64>) -> io::Result<()> {
+    pub(crate) fn purge_compacted(&self, log_id: LogId) -> io::Result<()> {
         let durable = self.snapshot_watermark.get();
         if durable.is_none_or(|covered| log_id.index > covered) {
             return Ok(());
         }
 
         let mut inner = self.lock();
-        if inner.image.last_purged.is_some_and(|purged| log_id.index <= purged.index) {
+        if inner.image.last_purged.as_ref().is_some_and(|purged| log_id.index <= purged.index) {
             return Ok(());
         }
         let mut image = inner.image.clone();
@@ -621,16 +624,22 @@ impl RaftLogReader<TypeConfig> for DurableLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<u64>> {
+    ) -> io::Result<Vec<Entry>> {
         let inner = self.lock();
         Ok(inner.image.entries.range(range).map(|(_, entry)| entry.clone()).collect())
+    }
+
+    /// openraft 0.10 reads the vote through the log *reader* (it moved off
+    /// `RaftLogStorage`); with `LogReader = Self` it is the same image.
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        Ok(self.lock().image.vote)
     }
 }
 
 impl RaftLogStorage<TypeConfig> for DurableLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<u64>> {
+    async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
         let inner = self.lock();
         Ok(LogState {
             last_purged_log_id: inner.image.last_purged,
@@ -642,65 +651,56 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
+    async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         // fsyncs before returning: a non-durable vote breaks election safety.
         self.append_and_apply(LogRecord::Vote(*vote))
-            .map_err(|e| StorageError::IO { source: StorageIOError::write_vote(&e) })
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
-        Ok(self.lock().image.vote)
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> Result<(), StorageError<u64>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
         self.append_and_apply(LogRecord::Committed(committed))
-            .map_err(|e| StorageError::IO { source: StorageIOError::write(&e) })
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
         Ok(self.lock().image.committed)
     }
 
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> Result<(), StorageError<u64>>
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         // The batch is written and fsynced before the callback fires: the
-        // storage-v2 contract is that `log_io_completed(Ok)` means *durable*,
-        // not merely accepted.
+        // storage contract is that `io_completed(Ok)` means *durable*, not
+        // merely accepted.
         match self.append_entries(entries.into_iter().collect()) {
             Ok(()) => {
-                callback.log_io_completed(Ok(()));
+                callback.io_completed(Ok(()));
                 Ok(())
             }
             Err(e) => {
-                callback.log_io_completed(Err(io::Error::new(e.kind(), e.to_string())));
-                Err(StorageError::IO { source: StorageIOError::write_logs(&e) })
+                callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
+                Err(e)
             }
         }
     }
 
-    async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        self.append_and_apply(LogRecord::Truncate(log_id.index))
-            .map_err(|e| StorageError::IO { source: StorageIOError::write_logs(&e) })
+    /// Keep entries up to and including `last_log_id`; delete the rest.
+    /// (openraft 0.10's replacement for 0.9's `truncate(log_id)`, which
+    /// deleted from `log_id` on.) The on-disk `Truncate(since)` record keeps
+    /// its 0.9 meaning — "remove every index `>= since`" — so logs written
+    /// before the upgrade replay unchanged.
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> io::Result<()> {
+        let since = last_log_id.map_or(0, |id| id.index + 1);
+        self.append_and_apply(LogRecord::Truncate(since))
     }
 
-    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+    async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
         // Coverage (never durably above the durable snapshot — uncovered
         // purges are deferred), monotonicity, and compaction all live in
         // `purge_compacted` — see its docs. The *policy* deciding when
         // openraft calls this is configured through `RaftTuning` (Phase A4,
         // PR 2 of #5198).
         self.purge_compacted(log_id)
-            .map_err(|e| StorageError::IO { source: StorageIOError::write_logs(&e) })
     }
 }
 
@@ -710,10 +710,11 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
 
 #[cfg(test)]
 mod tests {
-    use openraft::{CommittedLeaderId, EntryPayload};
+    use openraft::EntryPayload;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::openraft_backend::{log_id, AppData};
 
     fn test_watermark() -> Arc<DurableSnapshotWatermark> {
         Arc::new(DurableSnapshotWatermark::default())
@@ -725,10 +726,10 @@ mod tests {
         DurableLogStore::open(dir.path(), test_watermark())
     }
 
-    fn entry(term: u64, index: u64, payload: &[u8]) -> Entry<TypeConfig> {
+    fn entry(term: u64, index: u64, payload: &[u8]) -> Entry {
         Entry {
-            log_id: LogId::new(CommittedLeaderId::new(term, 1), index),
-            payload: EntryPayload::Normal(payload.to_vec()),
+            log_id: log_id(term, 1, index),
+            payload: EntryPayload::Normal(AppData(payload.to_vec())),
         }
     }
 
@@ -738,6 +739,43 @@ mod tests {
 
     fn log_file_path(dir: &TempDir) -> std::path::PathBuf {
         dir.path().join(RAFT_LOG_FILE_NAME)
+    }
+
+    /// Every `raft.log` record kind exactly as openraft **0.9.25** serialized
+    /// it (generated with the 0.9 crate: `declare_raft_types!(D = Vec<u8>)`,
+    /// the default advanced leader id). The 0.10 upgrade (#5389) must decode
+    /// each one and re-encode it byte-for-byte: a durable log written before
+    /// the upgrade has to reopen unchanged, and records appended after it
+    /// must stay readable by the same framing.
+    const OPENRAFT_09_RECORDS: &[&str] = &[
+        r#"{"Vote":{"leader_id":{"term":3,"node_id":1},"committed":true}}"#,
+        r#"{"Append":{"log_id":{"leader_id":{"term":1,"node_id":1},"index":1},"payload":{"Membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}}}}"#,
+        r#"{"Append":{"log_id":{"leader_id":{"term":3,"node_id":1},"index":2},"payload":"Blank"}}"#,
+        r#"{"Append":{"log_id":{"leader_id":{"term":3,"node_id":1},"index":3},"payload":{"Normal":[104,105]}}}"#,
+        r#"{"Committed":{"leader_id":{"term":3,"node_id":1},"index":3}}"#,
+        r#"{"Truncate":4}"#,
+        r#"{"Purge":{"leader_id":{"term":1,"node_id":1},"index":1}}"#,
+    ];
+
+    #[test]
+    fn openraft_09_log_records_decode_and_reencode_identically() {
+        let mut image = RaftLogImage::default();
+        for json in OPENRAFT_09_RECORDS {
+            let record: LogRecord = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("0.9 record {json} must decode under 0.10: {e}"));
+            assert_eq!(&serde_json::to_string(&record).unwrap(), json, "re-encoding drifted");
+            image.apply(record);
+        }
+        // Replayed state matches what the 0.9 records describe.
+        let vote = image.vote.expect("vote");
+        assert_eq!((vote.leader_id().term, vote.leader_id().node_id, vote.committed), (3, 1, true));
+        assert_eq!(image.committed, Some(log_id(3, 1, 3)));
+        assert_eq!(image.last_purged, Some(log_id(1, 1, 1)));
+        assert_eq!(image.entries.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+        match &image.entries[&3].payload {
+            EntryPayload::Normal(data) => assert_eq!(data.0, b"hi"),
+            other => panic!("expected a Normal payload, got {other:?}"),
+        }
     }
 
     #[test]
@@ -766,7 +804,7 @@ mod tests {
         assert_eq!(store.recovery_summary(), (true, Some(3)));
         assert_eq!(entry_indices(&store), vec![1, 2, 3]);
         let payload = match &store.lock().image.entries[&2].payload {
-            EntryPayload::Normal(data) => data.clone(),
+            EntryPayload::Normal(data) => data.0.clone(),
             other => panic!("expected Normal payload, got {other:?}"),
         };
         assert_eq!(payload, b"two");
@@ -790,7 +828,7 @@ mod tests {
     #[test]
     fn committed_survives_reopen() {
         let dir = TempDir::new().unwrap();
-        let committed = Some(LogId::new(CommittedLeaderId::new(1, 1), 2));
+        let committed = Some(log_id(1, 1, 2));
         {
             let store = open_store(&dir).unwrap();
             store.append_entries(vec![entry(1, 1, b"a"), entry(1, 2, b"b")]).unwrap();
@@ -816,13 +854,13 @@ mod tests {
         let store = open_store(&dir).unwrap();
         assert_eq!(entry_indices(&store), vec![1, 2, 3]);
         let replayed = store.lock().image.entries[&3].log_id;
-        assert_eq!(replayed, LogId::new(CommittedLeaderId::new(2, 1), 3));
+        assert_eq!(replayed, log_id(2, 1, 3));
     }
 
     #[test]
     fn purge_survives_reopen() {
         let dir = TempDir::new().unwrap();
-        let purge_id = LogId::new(CommittedLeaderId::new(1, 1), 3);
+        let purge_id = log_id(1, 1, 3);
         {
             let store = open_store(&dir).unwrap();
             store.append_entries((1..=5).map(|i| entry(1, i, b"x")).collect()).unwrap();
@@ -838,7 +876,7 @@ mod tests {
     #[test]
     fn fully_purged_log_reports_purge_watermark_as_last_log_id() {
         let dir = TempDir::new().unwrap();
-        let purge_id = LogId::new(CommittedLeaderId::new(1, 1), 2);
+        let purge_id = log_id(1, 1, 2);
         {
             let store = open_store(&dir).unwrap();
             store.append_entries(vec![entry(1, 1, b"a"), entry(1, 2, b"b")]).unwrap();
@@ -866,9 +904,7 @@ mod tests {
         let mut store = open_store(&dir).unwrap();
         store.append_entries((1..=5).map(|i| entry(1, i, b"x")).collect()).unwrap();
 
-        RaftLogStorage::purge(&mut store, LogId::new(CommittedLeaderId::new(1, 1), 3))
-            .await
-            .unwrap();
+        RaftLogStorage::purge(&mut store, log_id(1, 1, 3)).await.unwrap();
         assert_eq!(store.last_purged_index(), None, "uncovered purge must not be recorded");
         assert_eq!(entry_indices(&store), vec![1, 2, 3, 4, 5]);
 
@@ -893,16 +929,12 @@ mod tests {
         watermark.advance(3);
 
         // Above the snapshot: deferred, nothing written.
-        RaftLogStorage::purge(&mut store, LogId::new(CommittedLeaderId::new(1, 1), 4))
-            .await
-            .unwrap();
+        RaftLogStorage::purge(&mut store, log_id(1, 1, 4)).await.unwrap();
         assert_eq!(store.last_purged_index(), None);
         assert_eq!(entry_indices(&store), vec![1, 2, 3, 4, 5]);
 
         // At the snapshot: recorded.
-        RaftLogStorage::purge(&mut store, LogId::new(CommittedLeaderId::new(1, 1), 3))
-            .await
-            .unwrap();
+        RaftLogStorage::purge(&mut store, log_id(1, 1, 3)).await.unwrap();
         assert_eq!(entry_indices(&store), vec![4, 5]);
 
         drop(store);
@@ -925,14 +957,14 @@ mod tests {
         store.append_and_apply(LogRecord::Vote(vote)).unwrap();
         let payload = vec![b'x'; 1024];
         store.append_entries((1..=20).map(|i| entry(3, i, &payload)).collect()).unwrap();
-        let committed = Some(LogId::new(CommittedLeaderId::new(3, 1), 20));
+        let committed = Some(log_id(3, 1, 20));
         store.append_and_apply(LogRecord::Committed(committed)).unwrap();
 
         let size_before = std::fs::metadata(log_file_path(&dir)).unwrap().len();
         assert!(size_before > 20 * 1024, "20 KiB of payload should be on disk");
 
         watermark.advance(18);
-        let purge_id = LogId::new(CommittedLeaderId::new(3, 1), 18);
+        let purge_id = log_id(3, 1, 18);
         RaftLogStorage::purge(&mut store, purge_id).await.unwrap();
 
         // 18 of the 20 KiB entries are gone from disk.
@@ -970,7 +1002,7 @@ mod tests {
         store.append_entries((1..=5).map(|i| entry(1, i, b"x")).collect()).unwrap();
         watermark.advance(4);
 
-        let at = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let at = |index| log_id(1, 1, index);
         RaftLogStorage::purge(&mut store, at(4)).await.unwrap();
         assert_eq!(store.last_purged_index(), Some(4));
 
@@ -1106,12 +1138,7 @@ mod tests {
             let store = open_store(&dir).unwrap();
             store.append_entries((1..=5).map(|i| entry(1, i, b"payload")).collect()).unwrap();
             store.append_and_apply(LogRecord::Vote(Vote::new(7, 1))).unwrap();
-            store
-                .append_and_apply(LogRecord::Committed(Some(LogId::new(
-                    CommittedLeaderId::new(1, 1),
-                    5,
-                ))))
-                .unwrap();
+            store.append_and_apply(LogRecord::Committed(Some(log_id(1, 1, 5)))).unwrap();
         }
 
         let path = log_file_path(&dir);
@@ -1246,7 +1273,7 @@ mod tests {
         // The vote (term + voted_for) reached disk before shutdown.
         let vote = image_on_disk(&dir).vote.expect("vote must be persisted");
         assert_eq!(vote.leader_id().term, term_before);
-        assert_eq!(vote.leader_id().voted_for(), Some(1));
+        assert_eq!(vote.leader_id().node_id, 1);
 
         let backend = OpenraftBackend::<String>::with_data_dir(dir.path()).await.unwrap();
         assert_eq!(backend.last_index(), 3);

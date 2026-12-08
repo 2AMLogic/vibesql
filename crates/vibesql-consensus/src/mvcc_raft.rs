@@ -78,14 +78,17 @@
 //!   leader partitioned into a minority — and may therefore trail the cluster's committed state
 //!   arbitrarily.
 //! - [`MvccRaftNode::query_linearizable`] — **linearizable**: confirms this node's leadership
-//!   through openraft's ReadIndex protocol ([`Raft::ensure_linearizable`]: one empty-AppendEntries
-//!   heartbeat round acknowledged by a quorum, then a wait until the local state machine reaches
-//!   the confirmed read index) before running the same local query. A node that knows it is not the
-//!   leader fails with [`ConsensusError::NotLeader`] and a leader hint; a node that still believes
-//!   it leads but cannot confirm a quorum (partitioned into a minority, deposed but not yet aware)
-//!   fails with [`ConsensusError::NotLeader`] carrying **no** hint — its own view is exactly what
-//!   could not be confirmed, so hinting at itself would route callers straight back to a
-//!   possibly-stale node.
+//!   through [`Raft::ensure_linearizable`] under the configured [`RaftTuning::read_policy`], waits
+//!   until the local state machine reaches the confirmed read index, then runs the same local
+//!   query. Under **ReadIndex** (the default), every read sends one empty-AppendEntries heartbeat
+//!   round that a quorum must acknowledge. Under opt-in **LeaseRead** (#5389), a read skips that
+//!   round while the leader's last quorum acknowledgement is younger than the read lease, and runs
+//!   the round otherwise. See *Clock skew* below for what LeaseRead assumes. A node that knows it
+//!   is not the leader fails with [`ConsensusError::NotLeader`] and a leader hint; a node that
+//!   still believes it leads but cannot confirm a quorum (partitioned into a minority, deposed but
+//!   not yet aware) fails with [`ConsensusError::NotLeader`] carrying **no** hint — its own view is
+//!   exactly what could not be confirmed, so hinting at itself would route callers straight back to
+//!   a possibly-stale node.
 //! - [`MvccRaftNode::query_at_least`] — **read-your-writes** (PR 2 of 2, clock-free): a session
 //!   carries the **dense application index** its last write's propose returned as a token; any node
 //!   — leader or follower — serves the read once its locally applied dense index reaches the token
@@ -103,7 +106,7 @@
 //!
 //! ## Bounded staleness: the leader wall-clock piggyback (PR 2 of 2)
 //!
-//! openraft 0.9.24's heartbeats are engine-internal empty AppendEntries
+//! openraft's heartbeats (0.9.24, and still in 0.10) are engine-internal empty AppendEntries
 //! frames with no application payload, so the leader's clock cannot
 //! ride on them without forking the engine. The carrier is therefore
 //! the **log itself**: every entry [`MvccRaftNode`] proposes is stamped
@@ -137,27 +140,49 @@
 //!
 //! ## Clock skew: what it can and cannot affect
 //!
-//! The ReadIndex path above is **clock-free**: its correctness rests
-//! solely on a quorum acknowledging the leader's term, never on
-//! wall-clock or monotonic time, so no amount of clock skew or NTP
-//! stepping can make `query_linearizable` return stale data. Clocks
+//! The ReadIndex path above (the default read policy) is **clock-free**.
+//! Its correctness rests solely on a quorum acknowledging the leader's
+//! term, never on wall-clock or monotonic time. Under ReadIndex, no amount
+//! of clock skew or NTP stepping can make `query_linearizable` return stale
+//! data. Clocks
 //! influence only *liveness* (heartbeat and election timeouts run on
 //! each node's local clock).
 //!
-//! The **lease fast path** — serving linearizable reads inside a
-//! quorum-acked time window without a per-read heartbeat round — is
-//! deliberately **not** implemented in this PR. openraft 0.9.24 keeps a
-//! leader lease internally, but only to suppress elections (its
-//! `docs::protocol::leader_lease`); it exposes no lease-based read
-//! policy — `ensure_linearizable` always runs the quorum round
-//! (`ReadPolicy::LeaseRead` arrives with openraft 0.10's
-//! `Raft::ensure_linearizable(read_policy)`). Hand-rolling lease timing
-//! outside the engine would re-introduce the classic lease failure
-//! mode — a deposed leader serving reads past lease expiry under clock
-//! *rate* drift — so the fast path is deferred to an openraft upgrade
-//! (or a follow-on) rather than approximated here. When it lands, the
-//! standard requirements apply: lease duration < election timeout minus
-//! a safety margin, monotonic clock only, warn on NTP step.
+//! The **lease fast path** (opt-in, #5389) is
+//! [`LinearizableReadPolicy::LeaseRead`](crate::LinearizableReadPolicy). It
+//! serves a linearizable read without a heartbeat round when the leader's
+//! latest quorum acknowledgement is younger than the read lease:
+//! `election_timeout_max − lease_read_safety_margin_ms`. With the defaults
+//! that is 400 − 200 = 200 ms. Otherwise it falls back to the ReadIndex
+//! round. **ReadIndex stays the default.**
+//!
+//! - **Whose clock**: openraft's. The ack timestamp and the comparison both come from the engine's
+//!   `ensure_linearizable` with a capped `max_quorum_ack_age`, on its monotonic clock
+//!   (`tokio::time::Instant`), never the wall clock. Hand-rolled lease timing outside the engine
+//!   was considered and **rejected**: our own ack bookkeeping could drift from the engine's vote
+//!   lease, reintroducing the classic failure where a deposed leader serves reads past lease expiry
+//!   under clock *rate* drift.
+//! - **Why it is safe**: the ack timestamp is the RPC's *send* time `t`. A follower that
+//!   acknowledged it refuses to vote for another candidate until `election_timeout_max` after it
+//!   *received* the RPC, and receipt follows `t`. The leader only serves until `t +
+//!   election_timeout_max − margin`. So while any follower in the acking quorum would still refuse
+//!   to vote, no new leader can have been elected or have committed a newer write.
+//! - **Clock assumption**: monotonic clocks may differ in *offset* but must agree in *rate*. Over
+//!   one lease window the leader's clock must not run slower than a follower's by more than `margin
+//!   / election_timeout_max`; the default tolerates 50%. A host suspend or VM freeze that stops the
+//!   leader's monotonic clock breaks the assumption outright. Prefer ReadIndex where that can
+//!   happen.
+//! - **NTP steps**: they move only the wall clock, so they cannot shorten or lengthen a lease. A
+//!   lease-read node still runs a clock-step monitor that logs a `WARN` (and counts it in
+//!   [`MvccRaftNode::clock_steps_observed`]) when wall and monotonic time diverge by more than 50
+//!   ms within a 1 s sample. That divergence is the signature of a step, a suspend, or a freeze.
+//! - **Fencing**: a leader cut off from its quorum may keep serving lease reads only until its
+//!   lease expires. Those reads are still linearizable, because no rival leader can exist yet.
+//!   After expiry every read needs the quorum round and fails with `NotLeader { leader_hint: None
+//!   }`, as under ReadIndex. `tests/leader_reads.rs` runs its partition-fencing scenario under both
+//!   policies.
+//! - **Scope**: static membership only. Lease reads during a membership change are not exercised
+//!   here.
 //!
 //! Of the PR 2 read modes, [`query_at_least`](MvccRaftNode::query_at_least)
 //! is fully clock-free (pure index comparison — skew-immune like the
@@ -198,20 +223,21 @@
 use std::collections::BTreeMap;
 use std::{
     fmt::Debug,
-    io::Cursor,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{atomic::AtomicU64, Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-#[cfg(test)]
-use openraft::ServerState;
+use futures_util::TryStreamExt;
 use openraft::{
-    error::{CheckIsLeaderError, ClientWriteError, RaftError},
-    storage::{RaftLogStorage, RaftStateMachine},
-    BasicNode, Entry, EntryPayload, LogId, Raft, RaftSnapshotBuilder, SnapshotMeta, StorageError,
-    StorageIOError, StoredMembership,
+    async_runtime::WatchReceiver,
+    errors::{ClientWriteError, LinearizableReadError, RaftError},
+    storage::{EntryResponder, RaftLogStorage, RaftStateMachine},
+    EntryPayload, Raft, RaftSnapshotBuilder, StoredMembership,
 };
+#[cfg(test)]
+use openraft::{BasicNode, ServerState};
+use openraft_legacy::network_v1::SnapshotReceiverFactory;
 use tokio::sync::watch;
 
 use crate::{
@@ -219,9 +245,11 @@ use crate::{
     cluster_config::ClusterConfig,
     durable::DurableLogStore,
     openraft_backend::{
-        current_timestamp_ms, initialize_membership, role_from_state, AppResponse, Bootstrap,
-        InMemoryLogStore, RaftTuning, RecoveredDurable, TypeConfig,
+        current_timestamp_ms, initialize_membership, io_err, role_from_state, AppData, AppResponse,
+        Bootstrap, EngineSnapshot, InMemoryLogStore, LogId, MetricsRx, RaftTuning,
+        RecoveredDurable, SnapshotData, SnapshotMeta, StoredMembershipT, TypeConfig,
     },
+    read_policy::{linearizer_option, spawn_clock_step_monitor, LinearizableReadPolicy},
     snapshot::{SnapshotHorizonPin as _, SnapshotStore},
     state_machine::{
         deserialize_database, ApplyOutcome, QueryResult, TxnEntry, VibesqlStateMachine,
@@ -262,7 +290,7 @@ fn decode_mvcc_snapshot(data: &[u8]) -> std::result::Result<(LogIndex, &[u8]), S
 /// A registered engine-level snapshot (framed payload + raft meta).
 #[derive(Debug, Clone)]
 struct StoredMvccSnapshot {
-    meta: SnapshotMeta<u64, BasicNode>,
+    meta: SnapshotMeta,
     /// Framed payload (dense-index header + vbsql blob).
     data: Vec<u8>,
 }
@@ -289,11 +317,8 @@ struct AppliedStamp {
 struct MvccSmInner {
     /// Raw raft log id of the last applied entry (protocol entries
     /// included) — what [`RaftStateMachine::applied_state`] reports.
-    last_applied: Option<LogId<u64>>,
-    last_membership: StoredMembership<u64, BasicNode>,
-    /// Monotonic snapshot counter (uniquified with a timestamp in the
-    /// snapshot id, since this counter restarts with the process).
-    snapshot_seq: u64,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembershipT,
     current_snapshot: Option<StoredMvccSnapshot>,
 }
 
@@ -365,7 +390,7 @@ impl MvccStateMachine {
     /// raw `last_applied`, and membership all resume from the snapshot,
     /// and openraft then replays only the log suffix above
     /// `meta.last_log_id`.
-    fn seed_from_loaded(&self, meta: SnapshotMeta<u64, BasicNode>, data: Vec<u8>) -> Result<()> {
+    fn seed_from_loaded(&self, meta: SnapshotMeta, data: Vec<u8>) -> Result<()> {
         let (dense, db_payload) =
             decode_mvcc_snapshot(&data).map_err(ConsensusError::SnapshotCodec)?;
         let db = deserialize_database(db_payload)?;
@@ -381,14 +406,15 @@ impl MvccStateMachine {
         Ok(())
     }
 
-    /// Record the fatal reason and build the [`StorageError`] that halts
-    /// the node: openraft treats a storage error from `apply` as fatal —
-    /// the core shuts down *without* acknowledging the entry, so
+    /// Record the fatal reason and build the I/O error that halts the
+    /// node: openraft treats an error from `apply` as a fatal storage
+    /// error (0.10 wraps it into a `StorageError` with the batch's log id)
+    /// — the core shuts down *without* acknowledging the entry, so
     /// `last_applied` (engine and machine alike) never advances past it.
     /// The reason survives on the handle for operators/tests
     /// ([`MvccRaftNode::fatal_reason`]) and rides inside the error the
     /// engine logs and returns to in-flight `client_write`s.
-    fn halt(&self, log_id: LogId<u64>, reason: String) -> StorageError<u64> {
+    fn halt(&self, log_id: &LogId, reason: String) -> std::io::Error {
         let reason = format!(
             "halting this node: fatal apply at raft log id {log_id} — {reason} (restart the \
              node to resync via snapshot install + log replay; recording this as a rejection \
@@ -398,7 +424,7 @@ impl MvccStateMachine {
         if fatal.is_none() {
             *fatal = Some(reason.clone());
         }
-        StorageError::IO { source: StorageIOError::apply(log_id, &std::io::Error::other(reason)) }
+        std::io::Error::other(reason)
     }
 
     fn fatal_reason(&self) -> Option<String> {
@@ -407,9 +433,9 @@ impl MvccStateMachine {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for MvccStateMachine {
-    async fn build_snapshot(
-        &mut self,
-    ) -> std::result::Result<openraft::Snapshot<TypeConfig>, StorageError<u64>> {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> std::io::Result<EngineSnapshot> {
         // Pin the MVCC vacuum horizon for the whole build — acquired
         // before any state is read, released (guard drop) only after the
         // blob is built, persisted, and registered, so `vacuum_mvcc`
@@ -420,23 +446,15 @@ impl RaftSnapshotBuilder<TypeConfig> for MvccStateMachine {
         // Capture the raft meta and the database state atomically: the
         // `inner` lock is held across both (apply also holds it across
         // each batch), so the dense index inside `data` always matches
-        // `meta.last_log_id`.
+        // `meta.last_log_id`. (openraft 0.10 identifies a snapshot by the
+        // raft position it covers, so there is no snapshot id to mint.)
         let (meta, data) = {
-            let mut inner = self.lock();
-            let snapshot = self.machine.snapshot().map_err(|e| StorageError::IO {
-                source: StorageIOError::write_state_machine(&std::io::Error::other(e.to_string())),
-            })?;
+            let inner = self.lock();
+            let snapshot = self.machine.snapshot().map_err(io_err)?;
             let data = encode_mvcc_snapshot(snapshot.last_included_index, &snapshot.data);
-            inner.snapshot_seq += 1;
             let meta = SnapshotMeta {
                 last_log_id: inner.last_applied,
                 last_membership: inner.last_membership.clone(),
-                snapshot_id: format!(
-                    "mvcc-{}-{}-{}",
-                    inner.last_applied.map_or(0, |id| id.index),
-                    inner.snapshot_seq,
-                    current_timestamp_ms(),
-                ),
             };
             (meta, data)
         };
@@ -444,136 +462,142 @@ impl RaftSnapshotBuilder<TypeConfig> for MvccStateMachine {
         // Persist BEFORE registering: openraft must never see (and purge
         // against) a snapshot that is not yet durable.
         if let Some(store) = &self.store {
-            store.save(&meta, &data).map_err(|e| StorageError::IO {
-                source: StorageIOError::write_snapshot(Some(meta.signature()), &e),
-            })?;
+            store.save(&meta, &data)?;
         }
 
         self.lock().current_snapshot =
             Some(StoredMvccSnapshot { meta: meta.clone(), data: data.clone() });
 
-        Ok(openraft::Snapshot { meta, snapshot: Box::new(Cursor::new(data)) })
+        Ok(EngineSnapshot { meta, snapshot: std::io::Cursor::new(data) })
         // `_horizon_pin` drops here: the horizon was held across read,
         // persistence, and registration.
     }
 }
 
 impl RaftStateMachine<TypeConfig> for MvccStateMachine {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(
-        &mut self,
-    ) -> std::result::Result<
-        (Option<LogId<u64>>, StoredMembership<u64, BasicNode>),
-        StorageError<u64>,
-    > {
+    async fn applied_state(&mut self) -> std::io::Result<(Option<LogId>, StoredMembershipT)> {
         let inner = self.lock();
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> std::result::Result<Vec<AppResponse>, StorageError<u64>>
+    /// openraft 0.10's stream-based apply. The batch is drained from the
+    /// stream first and then applied **under one `inner` lock acquisition**
+    /// (a std mutex guard cannot be held across the stream's `.await`), so
+    /// a concurrent snapshot build still never sees raft meta and database
+    /// state from two different instants. Responses are delivered only
+    /// after the whole batch applied: a fatal apply anywhere in the batch
+    /// returns `Err` before any responder fires — exactly 0.9's
+    /// all-or-nothing contract (its `Vec<R>` return was discarded on
+    /// error), so no client is ever told "committed + applied" by a node
+    /// that is halting.
+    async fn apply<Strm>(&mut self, entries: Strm) -> std::io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
-        I::IntoIter: Send,
+        Strm:
+            futures_util::Stream<Item = std::io::Result<EntryResponder<TypeConfig>>> + Unpin + Send,
     {
-        // Held across the whole batch so a concurrent snapshot build
-        // never sees raft meta and database state from two different
-        // instants. No `.await` happens under the guard.
-        let mut inner = self.lock();
-        let mut responses = Vec::new();
-        for entry in entries {
-            let response = match entry.payload {
-                // Protocol entries advance only the raw cursor: they do
-                // not consume a dense application index, which is what
-                // keeps dense indices (= MVCC commit timestamps)
-                // identical on every replica across leader changes.
-                EntryPayload::Blank => {
-                    inner.last_applied = Some(entry.log_id);
-                    AppResponse::Protocol
-                }
-                EntryPayload::Membership(membership) => {
-                    inner.last_applied = Some(entry.log_id);
-                    inner.last_membership = StoredMembership::new(Some(entry.log_id), membership);
-                    AppResponse::Protocol
-                }
-                EntryPayload::Normal(data) => {
-                    let txn: TxnEntry = match serde_json::from_slice(&data) {
-                        Ok(txn) => txn,
-                        // Undecodable payloads indicate proposer/applier
-                        // version skew, the same class as a frozen-site
-                        // mismatch: halt rather than guess (halting
-                        // everywhere is an outage; guessing wrong is
-                        // divergence).
-                        Err(e) => {
-                            return Err(self.halt(
-                                entry.log_id,
-                                format!("replicated entry payload failed to decode: {e}"),
-                            ))
-                        }
-                    };
-                    let dense = self.machine.last_applied() + 1;
+        let batch: Vec<EntryResponder<TypeConfig>> = entries.try_collect().await?;
+        let mut responses = Vec::with_capacity(batch.len());
+        {
+            // Held across the whole batch; no `.await` happens under it.
+            let mut inner = self.lock();
+            for (entry, responder) in batch {
+                let response = match entry.payload {
+                    // Protocol entries advance only the raw cursor: they
+                    // do not consume a dense application index, which is
+                    // what keeps dense indices (= MVCC commit timestamps)
+                    // identical on every replica across leader changes.
+                    EntryPayload::Blank => {
+                        inner.last_applied = Some(entry.log_id);
+                        AppResponse::Protocol
+                    }
+                    EntryPayload::Membership(membership) => {
+                        inner.last_applied = Some(entry.log_id);
+                        inner.last_membership =
+                            StoredMembership::new(Some(entry.log_id), membership);
+                        AppResponse::Protocol
+                    }
+                    EntryPayload::Normal(AppData(data)) => {
+                        let txn: TxnEntry = match serde_json::from_slice(&data) {
+                            Ok(txn) => txn,
+                            // Undecodable payloads indicate proposer/applier
+                            // version skew, the same class as a frozen-site
+                            // mismatch: halt rather than guess (halting
+                            // everywhere is an outage; guessing wrong is
+                            // divergence).
+                            Err(e) => {
+                                return Err(self.halt(
+                                    &entry.log_id,
+                                    format!("replicated entry payload failed to decode: {e}"),
+                                ))
+                            }
+                        };
+                        let dense = self.machine.last_applied() + 1;
 
-                    #[cfg(test)]
-                    {
-                        let mut inject =
-                            self.inject_fatal_at.lock().expect("fatal injection mutex poisoned");
-                        if *inject == Some(dense) {
-                            *inject = None;
-                            return Err(self.halt(
-                                entry.log_id,
-                                format!(
-                                    "injected node-local apply failure at dense index {dense} \
-                                     (test hook)"
-                                ),
-                            ));
+                        #[cfg(test)]
+                        {
+                            let mut inject = self
+                                .inject_fatal_at
+                                .lock()
+                                .expect("fatal injection mutex poisoned");
+                            if *inject == Some(dense) {
+                                *inject = None;
+                                return Err(self.halt(
+                                    &entry.log_id,
+                                    format!(
+                                        "injected node-local apply failure at dense index \
+                                         {dense} (test hook)"
+                                    ),
+                                ));
+                            }
+                        }
+
+                        match self.machine.apply(dense, &txn) {
+                            Ok(outcome) => {
+                                inner.last_applied = Some(entry.log_id);
+                                // Broadcast for the PR 2 read paths: the new
+                                // dense cursor, plus the entry's leader-clock
+                                // stamp when it has one (an unstamped entry
+                                // retains the previous, older stamp — a
+                                // weaker freshness claim, always sound). A
+                                // rejected entry counts too: it consumed its
+                                // index on every replica, proving this
+                                // node's state is exactly as fresh.
+                                self.applied.send_modify(|s| {
+                                    s.dense = dense;
+                                    if txn.leader_time_ms.is_some() {
+                                        s.leader_time_ms = txn.leader_time_ms;
+                                    }
+                                });
+                                AppResponse::Mvcc { index: dense, outcome }
+                            }
+                            // FatalApply (possibly node-local failure) and
+                            // Backend (gap/protocol violation) alike: the
+                            // machine did not consume the index, and
+                            // neither may openraft — halt.
+                            Err(e) => {
+                                return Err(
+                                    self.halt(&entry.log_id, format!("dense index {dense}: {e}"))
+                                )
+                            }
                         }
                     }
-
-                    match self.machine.apply(dense, &txn) {
-                        Ok(outcome) => {
-                            inner.last_applied = Some(entry.log_id);
-                            // Broadcast for the PR 2 read paths: the new
-                            // dense cursor, plus the entry's leader-clock
-                            // stamp when it has one (an unstamped entry
-                            // retains the previous, older stamp — a
-                            // weaker freshness claim, always sound). A
-                            // rejected entry counts too: it consumed its
-                            // index on every replica, proving this
-                            // node's state is exactly as fresh.
-                            self.applied.send_modify(|s| {
-                                s.dense = dense;
-                                if txn.leader_time_ms.is_some() {
-                                    s.leader_time_ms = txn.leader_time_ms;
-                                }
-                            });
-                            AppResponse::Mvcc { index: dense, outcome }
-                        }
-                        // FatalApply (possibly node-local failure) and
-                        // Backend (gap/protocol violation) alike: the
-                        // machine did not consume the index, and neither
-                        // may openraft — halt.
-                        Err(e) => {
-                            return Err(self.halt(entry.log_id, format!("dense index {dense}: {e}")))
-                        }
-                    }
-                }
-            };
-            responses.push(response);
+                };
+                responses.push((responder, response));
+            }
         }
-        Ok(responses)
+        for (responder, response) in responses {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
     }
 
     /// Replace this node's database from a received snapshot. The whole
@@ -585,31 +609,22 @@ impl RaftStateMachine<TypeConfig> for MvccStateMachine {
     /// machine (Phase A4 crash-safety order).
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> std::result::Result<(), StorageError<u64>> {
+        meta: &SnapshotMeta,
+        snapshot: SnapshotData,
+    ) -> std::io::Result<()> {
         let data = snapshot.into_inner();
-        let codec_err = |e: String| StorageError::IO {
-            source: StorageIOError::write_snapshot(
-                Some(meta.signature()),
-                &std::io::Error::new(std::io::ErrorKind::InvalidData, e),
-            ),
-        };
+        let codec_err = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
         let (dense, db_payload) = decode_mvcc_snapshot(&data).map_err(codec_err)?;
         let db = deserialize_database(db_payload).map_err(|e| codec_err(e.to_string()))?;
 
         if let Some(store) = &self.store {
-            store.save(meta, &data).map_err(|e| StorageError::IO {
-                source: StorageIOError::write_snapshot(Some(meta.signature()), &e),
-            })?;
+            store.save(meta, &data)?;
             // Record the log purge openraft issued before this snapshot
             // was durable (deferred by the log store; see the echo
             // machine's install for the full rationale and the
             // crash-window repair in `RecoveredDurable::open`).
             if let (Some(log_store), Some(last)) = (&self.log_store, meta.last_log_id) {
-                log_store.purge_compacted(last).map_err(|e| StorageError::IO {
-                    source: StorageIOError::write_snapshot(Some(meta.signature()), &e),
-                })?;
+                log_store.purge_compacted(last)?;
             }
         }
 
@@ -626,14 +641,22 @@ impl RaftStateMachine<TypeConfig> for MvccStateMachine {
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> std::result::Result<Option<openraft::Snapshot<TypeConfig>>, StorageError<u64>> {
+    async fn get_current_snapshot(&mut self) -> std::io::Result<Option<EngineSnapshot>> {
         let inner = self.lock();
-        Ok(inner.current_snapshot.as_ref().map(|s| openraft::Snapshot {
+        Ok(inner.current_snapshot.as_ref().map(|s| EngineSnapshot {
             meta: s.meta.clone(),
-            snapshot: Box::new(Cursor::new(s.data.clone())),
+            snapshot: std::io::Cursor::new(s.data.clone()),
         }))
+    }
+}
+
+/// Receive buffer for the legacy chunked `InstallSnapshot` leg (moved off
+/// `RaftStateMachine` in openraft 0.10).
+impl SnapshotReceiverFactory<TypeConfig> for MvccStateMachine {
+    type SnapshotReceiver = SnapshotData;
+
+    async fn begin_receiving_snapshot(&mut self) -> std::io::Result<SnapshotData> {
+        Ok(std::io::Cursor::new(Vec::new()))
     }
 }
 
@@ -661,9 +684,9 @@ impl RaftStateMachine<TypeConfig> for MvccStateMachine {
 /// instead of an external catch-up loop. Server/CLI wiring is follow-on
 /// work (see the module docs).
 pub struct MvccRaftNode {
-    raft: Raft<TypeConfig>,
+    raft: Raft<TypeConfig, MvccStateMachine>,
     sm: MvccStateMachine,
-    metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, BasicNode>>,
+    metrics: MetricsRx,
     /// Accept-loop task of the TCP transport (`None` for channel-network
     /// configurations). Aborted on shutdown and on drop.
     listener_task: Option<tokio::task::JoinHandle<()>>,
@@ -671,14 +694,21 @@ pub struct MvccRaftNode {
     /// [`RaftTuning::staleness_beacon_ms`] is non-zero) — see the module
     /// docs' bounded-staleness section. Aborted on shutdown and on drop.
     beacon_task: Option<tokio::task::JoinHandle<()>>,
+    /// The configured linearizable read policy and, for `LeaseRead`, the
+    /// validated read lease (see [`RaftTuning::read_lease`]).
+    read_policy: LinearizableReadPolicy,
+    read_lease: Duration,
+    /// Clock-step monitor (`None` unless lease reads are enabled), and the
+    /// number of steps it has observed. Aborted on shutdown and on drop.
+    clock_monitor_task: Option<tokio::task::JoinHandle<()>>,
+    clock_steps: Arc<AtomicU64>,
 }
 
 impl Drop for MvccRaftNode {
     fn drop(&mut self) {
-        if let Some(task) = &self.listener_task {
-            task.abort();
-        }
-        if let Some(task) = &self.beacon_task {
+        for task in
+            [&self.listener_task, &self.beacon_task, &self.clock_monitor_task].into_iter().flatten()
+        {
             task.abort();
         }
     }
@@ -870,6 +900,7 @@ impl MvccRaftNode {
     where
         LS: RaftLogStorage<TypeConfig>,
         NF: openraft::RaftNetworkFactory<TypeConfig>,
+        NF::Network: openraft::network::NetSnapshot<TypeConfig, SnapshotData = SnapshotData>,
     {
         let config = Arc::new(tuning.raft_config()?);
         let raft = Raft::new(node_id, config, network, log_store, sm.clone())
@@ -884,7 +915,26 @@ impl MvccRaftNode {
                 tuning.staleness_beacon_ms,
             )
         });
-        Ok(Self { raft, sm, metrics, listener_task: None, beacon_task })
+        let read_policy = tuning.read_policy;
+        let clock_steps = Arc::new(AtomicU64::new(0));
+        let (read_lease, clock_monitor_task) = match read_policy {
+            LinearizableReadPolicy::ReadIndex => (Duration::ZERO, None),
+            LinearizableReadPolicy::LeaseRead => (
+                tuning.read_lease()?,
+                Some(spawn_clock_step_monitor(node_id, Arc::clone(&clock_steps))),
+            ),
+        };
+        Ok(Self {
+            raft,
+            sm,
+            metrics,
+            listener_task: None,
+            beacon_task,
+            read_policy,
+            read_lease,
+            clock_monitor_task,
+            clock_steps,
+        })
     }
 
     /// Execute one autocommit write statement through consensus. See
@@ -1007,7 +1057,7 @@ impl MvccRaftNode {
         let payload =
             serde_json::to_vec(&entry).map_err(|e| ConsensusError::Backend(e.to_string()))?;
         let response =
-            self.raft.client_write(payload).await.map_err(|e| self.map_write_error(e))?;
+            self.raft.client_write(AppData(payload)).await.map_err(|e| self.map_write_error(e))?;
         match response.data {
             AppResponse::Mvcc { index, outcome } => Ok((index, outcome)),
             other => Err(ConsensusError::Backend(format!(
@@ -1018,12 +1068,21 @@ impl MvccRaftNode {
 
     fn map_write_error(
         &self,
-        e: RaftError<u64, ClientWriteError<u64, BasicNode>>,
+        e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
     ) -> ConsensusError {
         match e {
-            RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
-                ConsensusError::NotLeader { leader_hint: forward.leader_id }
-            }
+            // `LogEntryDiscarded` is new in openraft 0.10: the entry was
+            // appended locally, then truncated when this node adopted
+            // another leader's log (a deposed leader's uncommitted write).
+            // 0.9 reported exactly this case as `ForwardToLeader`, and the
+            // adapter keeps that mapping: `NotLeader` already carries "this
+            // write did not take effect here; the hint leads now". As
+            // before, a caller that retries a write whose outcome it never
+            // observed must deduplicate at the application level.
+            RaftError::APIError(
+                ClientWriteError::ForwardToLeader(forward)
+                | ClientWriteError::LogEntryDiscarded(forward),
+            ) => ConsensusError::NotLeader { leader_hint: forward.leader_id },
             other => {
                 // A halted node surfaces its fatal reason instead of the
                 // engine's shutdown noise: the write failed because this
@@ -1110,15 +1169,19 @@ impl MvccRaftNode {
     }
 
     /// Run a read-only SELECT with **linearizable** semantics (Raft
-    /// Phase B2, #5200, PR 1): openraft's ReadIndex protocol
-    /// ([`Raft::ensure_linearizable`]) first confirms this node's
-    /// leadership with a quorum heartbeat round and waits for the local
-    /// state machine to reach the confirmed read index; only then does
-    /// the query run locally. The whole path is clock-free — see the
-    /// module docs' read-path section, including why the lease fast path
-    /// is deferred. Costs one heartbeat round-trip per read (bounded by
-    /// the heartbeat-interval RPC TTL), which is still far cheaper than
-    /// the full log-append round a replicated write pays.
+    /// Phase B2, #5200; read policies #5389). Leadership is confirmed
+    /// through [`Raft::ensure_linearizable`] under the node's configured
+    /// [`RaftTuning::read_policy`]. Then the local state machine waits to
+    /// reach the confirmed read index, and the query runs locally.
+    ///
+    /// - [`LinearizableReadPolicy::ReadIndex`] (default) runs one quorum heartbeat round per read.
+    ///   This path is clock-free. It costs one heartbeat round-trip, which is still far cheaper
+    ///   than the full log-append round a replicated write pays.
+    /// - [`LinearizableReadPolicy::LeaseRead`] (opt-in) skips that round while the last quorum
+    ///   acknowledgement is younger than the read lease, and falls back to the round otherwise. It
+    ///   assumes bounded clock-rate drift.
+    ///
+    /// See the module docs' read-path and clock-skew sections.
     ///
     /// Fails with [`ConsensusError::NotLeader`]:
     /// - carrying a leader hint when this node knows it is not the leader (route the read there);
@@ -1126,18 +1189,33 @@ impl MvccRaftNode {
     ///   (e.g. partitioned into a minority) — its own view is exactly what could not be confirmed,
     ///   so hinting at itself would route callers back to a possibly-stale node.
     pub async fn query_linearizable(&self, sql: &str) -> Result<QueryResult> {
-        self.raft.ensure_linearizable().await.map_err(|e| self.map_read_error(e))?;
+        self.raft
+            .ensure_linearizable(linearizer_option(self.read_policy, self.read_lease))
+            .await
+            .map_err(|e| self.map_read_error(e))?;
         self.sm.machine.query(sql)
+    }
+
+    /// The linearizable read policy this node was booted with.
+    pub fn read_policy(&self) -> LinearizableReadPolicy {
+        self.read_policy
+    }
+
+    /// How many wall-clock steps (NTP step, host suspend, VM freeze) the
+    /// lease-read clock monitor has observed since boot. Always `0` under
+    /// [`LinearizableReadPolicy::ReadIndex`], where no monitor runs.
+    pub fn clock_steps_observed(&self) -> u64 {
+        self.clock_steps.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Map a failed leadership confirmation onto the adapter error,
     /// mirroring [`map_write_error`](Self::map_write_error).
     fn map_read_error(
         &self,
-        e: RaftError<u64, CheckIsLeaderError<u64, BasicNode>>,
+        e: RaftError<TypeConfig, LinearizableReadError<TypeConfig>>,
     ) -> ConsensusError {
         match e {
-            RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward)) => {
+            RaftError::APIError(LinearizableReadError::ForwardToLeader(forward)) => {
                 ConsensusError::NotLeader { leader_hint: forward.leader_id }
             }
             // Still nominally the leader, but a quorum did not answer the
@@ -1145,7 +1223,7 @@ impl MvccRaftNode {
             // linearizability (a majority may have elected someone else).
             // Deliberately no hint — this node's own leadership is what
             // could not be confirmed.
-            RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(_)) => {
+            RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {
                 ConsensusError::NotLeader { leader_hint: None }
             }
             other => {
@@ -1262,13 +1340,13 @@ impl MvccRaftNode {
 
     /// This node's current role in the consensus group.
     pub fn role(&self) -> Role {
-        role_from_state(self.metrics.borrow().state)
+        role_from_state(self.metrics.borrow_watched().state)
     }
 
     /// The node this one currently believes leads the cluster (`None`
     /// until it has heard from — or become — a leader).
     pub fn current_leader(&self) -> Option<u64> {
-        self.metrics.borrow().current_leader
+        self.metrics.borrow_watched().current_leader
     }
 
     /// Dense application index of the last entry applied to the local
@@ -1288,14 +1366,14 @@ impl MvccRaftNode {
     /// Raw raft index of the last snapshot this node knows of (built
     /// locally or installed from the leader); `None` until one exists.
     pub fn snapshot_log_index(&self) -> Option<u64> {
-        self.metrics.borrow().snapshot.map(|id| id.index)
+        self.metrics.borrow_watched().snapshot.as_ref().map(|id| id.index)
     }
 
     /// Raw raft index through which this node's log has been purged
     /// (`None` until the first purge). Never exceeds the durable
     /// snapshot.
     pub fn purged_log_index(&self) -> Option<u64> {
-        self.metrics.borrow().purged.map(|id| id.index)
+        self.metrics.borrow_watched().purged.as_ref().map(|id| id.index)
     }
 
     /// Capture a snapshot through the engine's real pipeline (trigger →
@@ -1305,7 +1383,7 @@ impl MvccRaftNode {
     /// [`VibesqlStateMachine::snapshot`] produces, so
     /// [`VibesqlStateMachine::from_snapshot`] can restore it.
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let Some(target) = self.metrics.borrow().last_applied else {
+        let Some(target) = self.metrics.borrow_watched().last_applied else {
             // Nothing applied (not even membership): nothing for the
             // engine to build at. Unreachable through the public
             // constructors once the cluster has initialized.
@@ -1343,6 +1421,9 @@ impl MvccRaftNode {
         if let Some(task) = &self.beacon_task {
             task.abort();
         }
+        if let Some(task) = &self.clock_monitor_task {
+            task.abort();
+        }
         self.raft.shutdown().await.map_err(|e| ConsensusError::Backend(e.to_string()))
     }
 }
@@ -1360,8 +1441,8 @@ impl MvccRaftNode {
 /// failure is a non-event — the beacon retries next tick, and bounded
 /// reads simply refuse in the meantime, which is the safe direction.
 fn spawn_staleness_beacon(
-    raft: Raft<TypeConfig>,
-    metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, BasicNode>>,
+    raft: Raft<TypeConfig, MvccStateMachine>,
+    metrics: MetricsRx,
     applied: Arc<watch::Sender<AppliedStamp>>,
     interval_ms: u64,
 ) -> tokio::task::JoinHandle<()> {
@@ -1369,7 +1450,7 @@ fn spawn_staleness_beacon(
         let interval = Duration::from_millis(interval_ms);
         loop {
             tokio::time::sleep(interval).await;
-            if role_from_state(metrics.borrow().state) != Role::Leader {
+            if role_from_state(metrics.borrow_watched().state) != Role::Leader {
                 continue;
             }
             let fresh_enough = applied
@@ -1382,7 +1463,7 @@ fn spawn_staleness_beacon(
             let entry =
                 TxnEntry::batch(Vec::<String>::new()).stamp_leader_time(current_timestamp_ms());
             let Ok(payload) = serde_json::to_vec(&entry) else { continue };
-            let _ = raft.client_write(payload).await;
+            let _ = raft.client_write(AppData(payload)).await;
         }
     })
 }
@@ -1452,7 +1533,7 @@ impl MvccRaftNode {
     /// machine's own** bookkeeping (not the metrics channel) — what the
     /// engine would resume from.
     pub(crate) fn sm_raft_last_applied(&self) -> Option<u64> {
-        self.sm.lock().last_applied.map(|id| id.index)
+        self.sm.lock().last_applied.as_ref().map(|id| id.index)
     }
 }
 
@@ -1610,6 +1691,19 @@ mod tests {
         async fn wait_for_leader(&self) -> u64 {
             self.wait_until("a leader to be elected", || {
                 self.live_ids().into_iter().find(|id| self.node(*id).role() == Role::Leader)
+            })
+            .await
+        }
+
+        /// Wait until every live node agrees on one leader that itself
+        /// reports [`Role::Leader`] — a leader that has survived the
+        /// startup election race and been heard from by everyone.
+        async fn wait_for_agreed_leader(&self) -> u64 {
+            self.wait_until("every live node to agree on one leader", || {
+                let ids = self.live_ids();
+                let leader = self.node(ids[0]).current_leader()?;
+                let agreed = ids.iter().all(|id| self.node(*id).current_leader() == Some(leader));
+                (agreed && self.node(leader).role() == Role::Leader).then_some(leader)
             })
             .await
         }
@@ -2122,15 +2216,14 @@ mod tests {
         let cluster = MvccCluster::new(3).await;
         let (idx, _) = cluster.execute_on_leader("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
 
-        let leader = cluster.wait_for_leader().await;
+        // A *settled* leader: openraft 0.10 has every initializing node
+        // campaign right after `initialize`, so the first leader of term 1
+        // can still be unseated by a concurrent candidate before its lease
+        // is quorum-acknowledged. Waiting for every node to agree pins the
+        // leader the rest of the test talks to — and also guarantees the
+        // follower has heard from it, so the hint is deterministic.
+        let leader = cluster.wait_for_agreed_leader().await;
         let follower = follower_of(&cluster, leader);
-        // Wait until the follower has heard from the leader, so the hint
-        // is deterministic rather than `None`.
-        cluster
-            .wait_until("the follower to learn who leads", || {
-                (cluster.node(follower).current_leader() == Some(leader)).then_some(())
-            })
-            .await;
 
         let err = cluster.node(follower).query_linearizable("SELECT id FROM t").await.unwrap_err();
         match err {
@@ -2148,6 +2241,71 @@ mod tests {
         // And the leader serves the linearizable read it just confirmed.
         let rows = cluster.node(leader).query_linearizable("SELECT id FROM t").await.unwrap();
         assert!(rows.is_empty(), "no rows inserted yet, got: {rows:?}");
+    }
+
+    /// Opt-in LeaseRead (#5389) keeps the read-path contract on a healthy
+    /// cluster. The leader serves linearizable reads that see its own
+    /// just-acknowledged writes, and followers still redirect with a hint.
+    /// The default stays ReadIndex. (Partition fencing under LeaseRead is
+    /// covered over real sockets in `tests/leader_reads.rs`.)
+    #[tokio::test]
+    async fn lease_read_policy_serves_leader_reads_and_redirects_followers() {
+        assert_eq!(
+            MvccCluster::new(1).await.node(1).read_policy(),
+            LinearizableReadPolicy::ReadIndex,
+            "ReadIndex must stay the default"
+        );
+
+        let tuning =
+            RaftTuning { read_policy: LinearizableReadPolicy::LeaseRead, ..RaftTuning::default() };
+        let cluster = MvccCluster::build(3, false, tuning).await;
+        cluster.execute_on_leader("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+        let leader = cluster.wait_for_agreed_leader().await;
+        let follower = follower_of(&cluster, leader);
+        for id in 1..=3 {
+            assert_eq!(cluster.node(id).read_policy(), LinearizableReadPolicy::LeaseRead);
+        }
+
+        for i in 1..=20i64 {
+            cluster.execute_on_leader(&format!("INSERT INTO t VALUES ({i})")).await;
+            let rows =
+                cluster.node(leader).query_linearizable("SELECT COUNT(*) FROM t").await.unwrap();
+            assert_eq!(rows.rows, vec![vec![SqlValue::Integer(i)]], "read-your-writes at {i}");
+        }
+
+        match cluster.node(follower).query_linearizable("SELECT id FROM t").await {
+            Err(ConsensusError::NotLeader { leader_hint }) => assert_eq!(leader_hint, Some(leader)),
+            other => panic!("a follower must redirect lease reads too, got: {other:?}"),
+        }
+        assert_eq!(cluster.node(leader).clock_steps_observed(), 0);
+    }
+
+    /// An out-of-range lease margin fails node boot with a typed config
+    /// error instead of serving reads on an unsafe lease.
+    #[tokio::test]
+    async fn invalid_lease_margin_fails_boot() {
+        let router = ChannelRouter::default();
+        let members: BTreeMap<u64, BasicNode> = BTreeMap::from([(1, BasicNode::default())]);
+        let tuning = RaftTuning {
+            read_policy: LinearizableReadPolicy::LeaseRead,
+            lease_read_safety_margin_ms: 0,
+            ..RaftTuning::default()
+        };
+        let err = MvccRaftNode::join_channel_cluster(
+            1,
+            &members,
+            &router,
+            InMemoryLogStore::default(),
+            MvccStateMachine::volatile(),
+            Bootstrap::Initialize,
+            tuning,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ConsensusError::Config(ref msg) if msg.contains("lease_read_safety_margin_ms")),
+            "{err:?}"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -2256,7 +2414,7 @@ mod tests {
         let old_format =
             serde_json::to_vec(&TxnEntry::single("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
                 .unwrap();
-        node.raft.client_write(old_format).await.unwrap();
+        node.raft.client_write(AppData(old_format)).await.unwrap();
 
         // Token reads work — clock-free, index-based.
         let rows = node.query_at_least(1, "SELECT id FROM t", WAIT_TIMEOUT).await.unwrap();

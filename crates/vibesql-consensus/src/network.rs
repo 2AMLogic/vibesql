@@ -1,8 +1,10 @@
 //! In-process channel transport for multi-node openraft clusters
 //! (Raft Phase A3, PR 1 of issue #5197).
 //!
-//! This module implements openraft 0.9's pluggable network layer —
-//! [`RaftNetwork`] / [`RaftNetworkFactory`] — over tokio channels, so several
+//! This module implements openraft's pluggable network layer — the v1
+//! [`RaftNetwork`] (wrapped into 0.10's `RaftNetworkV2` by the legacy
+//! adapter, see `crate::openraft_backend::V1Network`) and
+//! [`RaftNetworkFactory`] — over tokio channels, so several
 //! `Raft` instances can form a real cluster inside one process. That makes
 //! leader-election, failover, and catch-up tests fast and deterministic
 //! enough for CI, independent of sockets (the curator re-scope on #5197).
@@ -16,9 +18,9 @@
 //! exists, [registers](ChannelRouter::register) with the router, which spawns
 //! a server loop draining that node's queue and feeding each RPC into the
 //! local `Raft` (`Raft::append_entries` / `Raft::vote` /
-//! `Raft::install_snapshot` — exactly what a socket listener will do in
-//! PR 2). On the client side, [`ChannelNetwork`] resolves the target's queue
-//! through the router *per RPC*, so connectivity changes take effect
+//! `ChunkedSnapshotReceiver::install_snapshot` — exactly what the socket
+//! listener in `crate::tcp` does). On the client side, [`ChannelNetwork`] resolves the target's
+//! queue through the router *per RPC*, so connectivity changes take effect
 //! immediately.
 //!
 //! ## Failure injection
@@ -42,29 +44,38 @@ use std::{
 };
 
 use openraft::{
-    error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable},
+    errors::{RPCError, RaftError, RemoteError, Unreachable},
     network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
-    BasicNode, Raft, RaftNetwork, RaftNetworkFactory,
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+    BasicNode, Raft, RaftNetworkFactory,
+};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::openraft_backend::TypeConfig;
+use crate::openraft_backend::{ServableStateMachine, TypeConfig, V1Network};
 
 /// One Raft RPC traveling from a peer to a node's server loop, paired with
 /// the oneshot on which the (local-`Raft`-produced) response travels back.
 enum RaftRequest {
     AppendEntries(
         AppendEntriesRequest<TypeConfig>,
-        oneshot::Sender<Result<AppendEntriesResponse<u64>, RaftError<u64>>>,
+        oneshot::Sender<Result<AppendEntriesResponse<TypeConfig>, RaftError<TypeConfig>>>,
     ),
-    Vote(VoteRequest<u64>, oneshot::Sender<Result<VoteResponse<u64>, RaftError<u64>>>),
+    Vote(
+        VoteRequest<TypeConfig>,
+        oneshot::Sender<Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>>,
+    ),
     InstallSnapshot(
         InstallSnapshotRequest<TypeConfig>,
-        oneshot::Sender<Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>>,
+        oneshot::Sender<
+            Result<
+                InstallSnapshotResponse<TypeConfig>,
+                RaftError<TypeConfig, InstallSnapshotError>,
+            >,
+        >,
     ),
 }
 
@@ -88,7 +99,11 @@ impl ChannelRouter {
     /// Must be called before peers need to reach the node (i.e. before the
     /// cluster is initialized). Registering an id twice replaces the previous
     /// registration, which also ends the superseded server loop.
-    pub(crate) fn register(&self, node_id: u64, raft: Raft<TypeConfig>) {
+    pub(crate) fn register<SM: ServableStateMachine>(
+        &self,
+        node_id: u64,
+        raft: Raft<TypeConfig, SM>,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.lock().insert(node_id, tx);
         // The loop ends (recv -> None) once this node is deregistered and
@@ -109,13 +124,20 @@ impl ChannelRouter {
 
 /// Server loop: drain a node's inbound queue, dispatching each RPC to the
 /// local `Raft` exactly as a socket listener would.
-async fn serve(raft: Raft<TypeConfig>, mut rx: mpsc::UnboundedReceiver<RaftRequest>) {
+async fn serve<SM: ServableStateMachine>(
+    raft: Raft<TypeConfig, SM>,
+    mut rx: mpsc::UnboundedReceiver<RaftRequest>,
+) {
     while let Some(request) = rx.recv().await {
         // A dropped response receiver just means the caller gave up
         // (e.g. its node was killed mid-RPC); nothing to do.
         match request {
             RaftRequest::AppendEntries(rpc, tx) => {
-                let _ = tx.send(raft.append_entries(rpc).await);
+                // 0.10's `Raft::append_entries` answers with an
+                // `AppendResult`; the v1 wire reply is the 0.9-shaped
+                // `AppendEntriesResponse` (converted back on the leader by
+                // the legacy adapter).
+                let _ = tx.send(raft.append_entries(rpc).await.map(AppendEntriesResponse::from));
             }
             RaftRequest::Vote(rpc, tx) => {
                 let _ = tx.send(raft.vote(rpc).await);
@@ -140,10 +162,10 @@ impl ChannelNetworkFactory {
 }
 
 impl RaftNetworkFactory<TypeConfig> for ChannelNetworkFactory {
-    type Network = ChannelNetwork;
+    type Network = V1Network<ChannelNetwork>;
 
     async fn new_client(&mut self, target: u64, _node: &BasicNode) -> Self::Network {
-        ChannelNetwork { target, router: self.router.clone() }
+        V1Network::new(ChannelNetwork { target, router: self.router.clone() })
     }
 }
 
@@ -155,7 +177,7 @@ pub(crate) struct ChannelNetwork {
 
 /// The error a client sees when the target is deregistered (killed) or its
 /// server loop dropped the request/response mid-flight.
-fn unreachable<E: std::error::Error>(target: u64) -> RPCError<u64, BasicNode, E> {
+fn unreachable<E: std::error::Error>(target: u64) -> RPCError<TypeConfig, E> {
     RPCError::Unreachable(Unreachable::new(&std::io::Error::other(format!(
         "node {target} is not reachable (killed or not yet registered)"
     ))))
@@ -167,7 +189,7 @@ impl ChannelNetwork {
     async fn call<R, E>(
         &self,
         make: impl FnOnce(oneshot::Sender<Result<R, E>>) -> RaftRequest,
-    ) -> Result<R, RPCError<u64, BasicNode, E>>
+    ) -> Result<R, RPCError<TypeConfig, E>>
     where
         E: std::error::Error,
     {
@@ -197,7 +219,8 @@ impl RaftNetwork<TypeConfig> for ChannelNetwork {
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
+    {
         self.call(|tx| RaftRequest::AppendEntries(rpc, tx)).await
     }
 
@@ -206,17 +229,17 @@ impl RaftNetwork<TypeConfig> for ChannelNetwork {
         rpc: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
+        InstallSnapshotResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
     > {
         self.call(|tx| RaftRequest::InstallSnapshot(rpc, tx)).await
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<u64>,
+        rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
         self.call(|tx| RaftRequest::Vote(rpc, tx)).await
     }
 }

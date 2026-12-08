@@ -1,8 +1,9 @@
 //! TCP transport for multi-node openraft clusters
 //! (Raft Phase A3, PR 2 of issue #5197).
 //!
-//! This is the socket implementation of openraft 0.9's pluggable network
-//! layer — the same [`RaftNetwork`] / [`RaftNetworkFactory`] traits the
+//! This is the socket implementation of openraft's pluggable network
+//! layer — the same v1 [`RaftNetwork`] (wrapped into 0.10's `RaftNetworkV2`
+//! by the legacy adapter) / [`RaftNetworkFactory`] traits the
 //! in-process channel transport (`crate::network`, PR 1) implements, so a
 //! cluster of real processes behaves exactly like the deterministic test
 //! cluster, RPC for RPC.
@@ -33,7 +34,10 @@
 //! Client side: one lazily-established outbound connection per
 //! [`TcpNetwork`] instance, i.e. per (source, target) replication stream —
 //! openraft awaits each RPC on a stream before issuing the next (verified
-//! against the vendored 0.9.24 in PR 1), so a strict request/response
+//! against the vendored 0.9.24 in PR 1; in 0.10 the default
+//! `stream_append` still sends AppendEntries one by one, and heartbeats /
+//! snapshots get their own client from `new_heartbeat_client` /
+//! `new_snapshot_client`, i.e. their own connection), so a strict request/response
 //! lockstep per connection is sufficient; no pipelining or correlation ids.
 //! Any failure — connect refused, IO error, decode error, or openraft's
 //! hard TTL expiring — tears the connection down and surfaces
@@ -50,15 +54,16 @@
 //! ## Snapshot transfer (Raft Phase A4, PR 2 of #5198)
 //!
 //! Snapshots ride the same `InstallSnapshot` leg, **chunked by openraft**:
-//! the leader's replication core calls `RaftNetwork::full_snapshot`, whose
-//! default implementation (`openraft::network::snapshot_transport::Chunked`,
-//! verified against the vendored 0.9.24) slices the snapshot blob into
-//! [`Config::snapshot_max_chunk_size`]-byte pieces and sends each as one
-//! `InstallSnapshotRequest` through [`RaftNetwork::install_snapshot`] — one
-//! frame per chunk. The follower side reassembles inside
-//! [`Raft::install_snapshot`] (offset-checked streaming; a mismatch resets
-//! the transfer) and installs the completed snapshot through the state
-//! machine, which persists it durably *before* acknowledging.
+//! the leader's replication core calls `RaftNetworkV2::full_snapshot`, which
+//! the legacy `openraft_legacy::network_v1::Adapter` implements (as 0.9's
+//! default `snapshot_transport::Chunked` did) by slicing the snapshot blob
+//! into [`Config::snapshot_max_chunk_size`]-byte pieces and sending each as
+//! one `InstallSnapshotRequest` through [`RaftNetwork::install_snapshot`] —
+//! one frame per chunk. The follower side reassembles inside
+//! [`ChunkedSnapshotReceiver::install_snapshot`] (offset-checked streaming;
+//! a mismatch resets the transfer) and installs the completed snapshot
+//! through the state machine, which persists it durably *before*
+//! acknowledging.
 //!
 //! Consequently [`MAX_FRAME_LEN`] bounds the **chunk**, never the snapshot:
 //! a snapshot of any size transfers as a sequence of bounded frames. The
@@ -69,13 +74,14 @@
 //! (judge follow-up from PR #5368).
 //!
 //! [`Config::snapshot_max_chunk_size`]: openraft::Config::snapshot_max_chunk_size
-//! [`Raft::install_snapshot`]: openraft::Raft::install_snapshot
+//! [`ChunkedSnapshotReceiver::install_snapshot`]: openraft_legacy::network_v1::ChunkedSnapshotReceiver::install_snapshot
 //! [`ConsensusError::Config`]: crate::ConsensusError::Config
 //!
 //! Server side: [`spawn_listener`] accepts connections and serves each on
 //! its own task, dispatching inbound RPCs into the local [`Raft`] exactly
 //! like the channel transport's serve loop (`Raft::append_entries` /
-//! `Raft::vote` / `Raft::install_snapshot`), sequentially per connection. A
+//! `Raft::vote` / `ChunkedSnapshotReceiver::install_snapshot`), sequentially
+//! per connection. A
 //! malformed or torn inbound frame drops that connection (the peer
 //! reconnects); it never panics the node. The accept loop owns the
 //! per-connection tasks through a [`JoinSet`], so aborting the listener
@@ -89,13 +95,14 @@
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
 use openraft::{
-    error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable},
+    errors::{RPCError, RaftError, RemoteError, Unreachable},
     network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
-    BasicNode, Raft, RaftNetwork, RaftNetworkFactory,
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+    BasicNode, Raft, RaftNetworkFactory,
+};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -104,7 +111,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::{cluster_config::ClusterConfig, openraft_backend::TypeConfig};
+use crate::{
+    cluster_config::ClusterConfig,
+    openraft_backend::{ServableStateMachine, TypeConfig, V1Network},
+};
 
 /// Upper bound on a single frame's payload. Far above any AppendEntries
 /// batch this phase produces and above any snapshot *chunk* (snapshots are
@@ -133,7 +143,7 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 #[derive(Serialize, Deserialize)]
 enum TcpRequest {
     AppendEntries(AppendEntriesRequest<TypeConfig>),
-    Vote(VoteRequest<u64>),
+    Vote(VoteRequest<TypeConfig>),
     InstallSnapshot(InstallSnapshotRequest<TypeConfig>),
 }
 
@@ -142,9 +152,11 @@ enum TcpRequest {
 /// transport ships `Result<_, RaftError>` back over its oneshot.
 #[derive(Serialize, Deserialize)]
 enum TcpResponse {
-    AppendEntries(Result<AppendEntriesResponse<u64>, RaftError<u64>>),
-    Vote(Result<VoteResponse<u64>, RaftError<u64>>),
-    InstallSnapshot(Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>),
+    AppendEntries(Result<AppendEntriesResponse<TypeConfig>, RaftError<TypeConfig>>),
+    Vote(Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>),
+    InstallSnapshot(
+        Result<InstallSnapshotResponse<TypeConfig>, RaftError<TypeConfig, InstallSnapshotError>>,
+    ),
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +238,10 @@ pub(crate) fn adopt_listener(listener: std::net::TcpListener) -> io::Result<TcpL
 /// Aborting the returned handle ends the loop **and** every accepted
 /// connection (the loop owns them via a [`JoinSet`]), so peers see dead
 /// sockets — the crash semantics the failover tests rely on.
-pub(crate) fn spawn_listener(raft: Raft<TypeConfig>, listener: TcpListener) -> JoinHandle<()> {
+pub(crate) fn spawn_listener<SM: ServableStateMachine>(
+    raft: Raft<TypeConfig, SM>,
+    listener: TcpListener,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -250,14 +265,21 @@ pub(crate) fn spawn_listener(raft: Raft<TypeConfig>, listener: TcpListener) -> J
 /// Serve one inbound connection: read a request frame, dispatch it into the
 /// local `Raft`, write the response frame; repeat. Any framing, decode, or
 /// IO problem ends the connection (the peer reconnects) — never a panic.
-async fn serve_connection(raft: Raft<TypeConfig>, mut stream: TcpStream) {
+async fn serve_connection<SM: ServableStateMachine>(
+    raft: Raft<TypeConfig, SM>,
+    mut stream: TcpStream,
+) {
     loop {
         let Ok(payload) = read_frame(&mut stream).await else { return };
         let Ok(request) = serde_json::from_slice::<TcpRequest>(&payload) else { return };
 
         let response = match request {
             TcpRequest::AppendEntries(rpc) => {
-                TcpResponse::AppendEntries(raft.append_entries(rpc).await)
+                // 0.10 answers with an `AppendResult`; the wire keeps the
+                // 0.9-shaped reply (the leader's adapter converts back).
+                TcpResponse::AppendEntries(
+                    raft.append_entries(rpc).await.map(AppendEntriesResponse::from),
+                )
             }
             TcpRequest::Vote(rpc) => TcpResponse::Vote(raft.vote(rpc).await),
             TcpRequest::InstallSnapshot(rpc) => {
@@ -290,10 +312,14 @@ impl TcpNetworkFactory {
 }
 
 impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
-    type Network = TcpNetwork;
+    type Network = V1Network<TcpNetwork>;
 
     async fn new_client(&mut self, target: u64, _node: &BasicNode) -> Self::Network {
-        TcpNetwork { target, addr: self.dial_addrs.get(&target).cloned(), stream: None }
+        V1Network::new(TcpNetwork {
+            target,
+            addr: self.dial_addrs.get(&target).cloned(),
+            stream: None,
+        })
     }
 }
 
@@ -309,7 +335,7 @@ pub(crate) struct TcpNetwork {
 }
 
 /// The transport-level error openraft treats as "back off and retry".
-fn unreachable<E: std::error::Error>(message: String) -> RPCError<u64, BasicNode, E> {
+fn unreachable<E: std::error::Error>(message: String) -> RPCError<TypeConfig, E> {
     RPCError::Unreachable(Unreachable::new(&io::Error::other(message)))
 }
 
@@ -321,7 +347,7 @@ impl TcpNetwork {
         &mut self,
         request: &TcpRequest,
         option: RPCOption,
-    ) -> Result<TcpResponse, RPCError<u64, BasicNode, E>>
+    ) -> Result<TcpResponse, RPCError<TypeConfig, E>>
     where
         E: std::error::Error,
     {
@@ -372,10 +398,7 @@ impl TcpNetwork {
     /// The server answered with the wrong response variant: a protocol bug,
     /// not a transient fault — but dropping the connection and letting
     /// openraft retry is still the safest reaction.
-    fn wrong_variant<E: std::error::Error>(
-        &mut self,
-        expected: &str,
-    ) -> RPCError<u64, BasicNode, E> {
+    fn wrong_variant<E: std::error::Error>(&mut self, expected: &str) -> RPCError<TypeConfig, E> {
         self.stream = None;
         unreachable(format!(
             "node {} answered an {expected} rpc with a different variant",
@@ -389,7 +412,8 @@ impl RaftNetwork<TypeConfig> for TcpNetwork {
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
+    {
         match self.exchange(&TcpRequest::AppendEntries(rpc), option).await? {
             TcpResponse::AppendEntries(result) => {
                 result.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
@@ -403,8 +427,8 @@ impl RaftNetwork<TypeConfig> for TcpNetwork {
         rpc: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
+        InstallSnapshotResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
     > {
         match self.exchange(&TcpRequest::InstallSnapshot(rpc), option).await? {
             TcpResponse::InstallSnapshot(result) => {
@@ -416,9 +440,9 @@ impl RaftNetwork<TypeConfig> for TcpNetwork {
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<u64>,
+        rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
         match self.exchange(&TcpRequest::Vote(rpc), option).await? {
             TcpResponse::Vote(result) => {
                 result.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))

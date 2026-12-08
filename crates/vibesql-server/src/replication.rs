@@ -44,8 +44,8 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use vibesql_consensus::{
-    ApplyOutcome, ClusterConfig, ConsensusError, LogIndex, MvccRaftNode, QueryResult, RaftTuning,
-    Role, TxnEntry,
+    ApplyOutcome, ClusterConfig, ConsensusError, LinearizableReadPolicy, LogIndex, MvccRaftNode,
+    QueryResult, RaftTuning, Role, TxnEntry, DEFAULT_LEASE_READ_SAFETY_MARGIN_MS,
 };
 
 use crate::config::ReplicationConfig;
@@ -172,8 +172,29 @@ impl ReplicationHandle {
                 cluster_path.display()
             ));
         }
-        let tuning =
-            RaftTuning { staleness_beacon_ms: config.staleness_beacon_ms, ..RaftTuning::default() };
+        let tuning = RaftTuning {
+            staleness_beacon_ms: config.staleness_beacon_ms,
+            read_policy: config.linearizable_read_policy,
+            lease_read_safety_margin_ms: config
+                .lease_read_safety_margin_ms
+                .unwrap_or(DEFAULT_LEASE_READ_SAFETY_MARGIN_MS),
+            ..RaftTuning::default()
+        };
+        if config.linearizable_read_policy == LinearizableReadPolicy::LeaseRead {
+            tracing::info!(
+                node_id,
+                safety_margin_ms = tuning.lease_read_safety_margin_ms,
+                "linearizable reads use the leader lease (lease_read); this assumes bounded \
+                 clock-rate drift between nodes"
+            );
+            if config.data_dir.is_none() {
+                tracing::warn!(
+                    node_id,
+                    "lease_read without replication.data_dir: an in-memory node forgets its vote \
+                     on restart and can vote inside a live leader's lease"
+                );
+            }
+        }
         let node = match &config.data_dir {
             Some(dir) => {
                 MvccRaftNode::join_tcp_cluster_with_data_dir_tuned(node_id, &cluster, dir, tuning)
@@ -653,12 +674,26 @@ mod tests {
         // node_id not a cluster member.
         let err = ReplicationHandle::start(&ReplicationConfig {
             enabled: true,
-            cluster_config: Some(path),
+            cluster_config: Some(path.clone()),
             node_id: Some(7),
             ..ReplicationConfig::default()
         })
         .await
         .unwrap_err();
         assert!(err.to_string().contains("not a member"), "{err}");
+
+        // LeaseRead with an unsafe margin (#5389): the read lease would not
+        // stay below the followers' vote lease, so startup fails.
+        let err = ReplicationHandle::start(&ReplicationConfig {
+            enabled: true,
+            cluster_config: Some(path),
+            node_id: Some(1),
+            linearizable_read_policy: LinearizableReadPolicy::LeaseRead,
+            lease_read_safety_margin_ms: Some(0),
+            ..ReplicationConfig::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("lease_read_safety_margin_ms"), "{err}");
     }
 }

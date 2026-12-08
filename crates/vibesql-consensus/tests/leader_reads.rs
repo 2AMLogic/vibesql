@@ -14,6 +14,17 @@
 //!   the minority leader's plain local read stays available but stale; after the heal the deposed
 //!   leader steps down and redirects at the real leader.
 //!
+//! The fencing scenario runs under both linearizable read policies (#5389):
+//! the default ReadIndex, and opt-in LeaseRead. Under LeaseRead the
+//! partitioned leader may keep serving reads from its lease until the lease
+//! expires. Those reads are still linearizable, because the majority cannot
+//! elect a rival before the followers' vote leases lapse. The test checks
+//! that every lease-served read returns the pre-partition state, was issued
+//! within the lease, and that fencing then takes over exactly as under
+//! ReadIndex. An `#[ignore]`d micro-benchmark compares read latency of the
+//! two policies (`cargo test --release -p vibesql-consensus --test
+//! leader_reads -- --ignored --nocapture`).
+//!
 //! The `Proxy` here intentionally duplicates the one in
 //! `tests/tcp_cluster.rs`: integration-test binaries are separate crates,
 //! and keeping this file self-contained also keeps it conflict-free with
@@ -29,7 +40,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -37,8 +48,8 @@ use tokio::{
     task::JoinHandle,
 };
 use vibesql_consensus::{
-    ApplyOutcome, ClusterConfig, ConsensusError, LogIndex, MvccRaftNode, QueryResult, RaftTuning,
-    Role,
+    ApplyOutcome, ClusterConfig, ConsensusError, LinearizableReadPolicy, LogIndex, MvccRaftNode,
+    QueryResult, RaftTuning, Role,
 };
 use vibesql_types::SqlValue;
 
@@ -155,16 +166,21 @@ struct MvccTcpCluster {
 impl MvccTcpCluster {
     /// Boot `n` voters (ids `1..=n`) dialing each other directly.
     async fn boot(n: u64) -> Self {
-        Self::build(n, false).await
+        Self::build(n, false, RaftTuning::default()).await
+    }
+
+    /// Like [`boot`](Self::boot), with an explicit tuning (read policy).
+    async fn boot_tuned(n: u64, tuning: RaftTuning) -> Self {
+        Self::build(n, false, tuning).await
     }
 
     /// Like [`boot`](Self::boot), but every directed edge runs through a
     /// severable [`Proxy`], enabling [`partition`](Self::partition).
-    async fn boot_partitionable(n: u64) -> Self {
-        Self::build(n, true).await
+    async fn boot_partitionable(n: u64, tuning: RaftTuning) -> Self {
+        Self::build(n, true, tuning).await
     }
 
-    async fn build(n: u64, with_proxies: bool) -> Self {
+    async fn build(n: u64, with_proxies: bool, tuning: RaftTuning) -> Self {
         // Bind every node's listener up front and keep the sockets; each
         // node boots directly onto its own bound listener, so no port is
         // freed and rebound (no port-collision race under parallel CI).
@@ -199,14 +215,9 @@ impl MvccTcpCluster {
             });
             let config = ClusterConfig::new(view).expect("valid cluster config");
             let listener = listeners.remove(&id).expect("a bound listener per node");
-            let node = MvccRaftNode::join_tcp_cluster_with_listener(
-                id,
-                &config,
-                listener,
-                RaftTuning::default(),
-            )
-            .await
-            .expect("boot mvcc tcp node");
+            let node = MvccRaftNode::join_tcp_cluster_with_listener(id, &config, listener, tuning)
+                .await
+                .expect("boot mvcc tcp node");
             nodes.insert(id, node);
         }
 
@@ -374,7 +385,28 @@ async fn leader_serves_linearizable_reads_and_followers_redirect() {
 /// at the real leader.
 #[tokio::test]
 async fn partitioned_stale_leader_is_fenced_from_linearizable_reads() {
-    let cluster = MvccTcpCluster::boot_partitionable(3).await;
+    fencing_scenario(LinearizableReadPolicy::ReadIndex).await;
+}
+
+/// The same fencing acceptance under opt-in **LeaseRead** (#5389): a
+/// deposed (partitioned) leader may serve lease reads only while its lease
+/// is provably still valid, and they must return the pre-partition state.
+/// After that it is fenced exactly like under ReadIndex, including once
+/// the majority has committed a newer write.
+#[tokio::test]
+async fn partitioned_stale_leader_is_fenced_from_linearizable_reads_under_lease_read() {
+    fencing_scenario(LinearizableReadPolicy::LeaseRead).await;
+}
+
+/// Lease reads may still succeed for at most `read_lease` after the
+/// partition (the last quorum ack was sent before it), plus this slack for
+/// an in-flight ack and scheduling noise. A successful read *issued* later
+/// than this would mean the lease outlived its bound.
+const LEASE_EXPIRY_SLACK: Duration = Duration::from_millis(150);
+
+async fn fencing_scenario(policy: LinearizableReadPolicy) {
+    let tuning = RaftTuning { read_policy: policy, ..RaftTuning::default() };
+    let cluster = MvccTcpCluster::boot_partitionable(3, tuning).await;
     let all = cluster.ids();
 
     // Seed history and pin down the pre-partition leader: the node that
@@ -396,18 +428,47 @@ async fn partitioned_stale_leader_is_fenced_from_linearizable_reads() {
 
     // 2-1 split with the leader alone on the minority side.
     cluster.partition(&[old_leader]);
+    let partitioned_at = Instant::now();
 
     // FENCING: the partitioned leader cannot confirm a quorum, so the
     // linearizable read fails — with no hint, because its own leadership
     // is exactly what could not be confirmed (hinting at itself would
     // route callers back to a stale node).
-    match linearizable(&cluster, old_leader, "SELECT id, v FROM t").await {
-        Err(ConsensusError::NotLeader { leader_hint }) => assert_eq!(
-            leader_hint, None,
-            "a quorum-less leader must not hint at anyone (least of all itself)"
-        ),
-        other => panic!("the partitioned leader must be fenced, got: {other:?}"),
+    //
+    // Under LeaseRead the leader may first serve reads from its still-valid
+    // lease: no rival can be elected yet, so those reads are linearizable.
+    // Each must return the pre-partition state and must have been issued
+    // inside the lease bound. Fencing must then follow.
+    let read_lease = Duration::from_millis(400 - tuning.lease_read_safety_margin_ms);
+    let mut lease_served = 0u32;
+    loop {
+        let issued = Instant::now();
+        match linearizable(&cluster, old_leader, "SELECT id, v FROM t ORDER BY id").await {
+            Err(ConsensusError::NotLeader { leader_hint }) => {
+                assert_eq!(
+                    leader_hint, None,
+                    "a quorum-less leader must not hint at anyone (least of all itself)"
+                );
+                break;
+            }
+            Ok(rows) if policy == LinearizableReadPolicy::LeaseRead => {
+                assert_eq!(rows.rows, seeded, "a lease-served read must see the committed prefix");
+                let issued_after = issued.duration_since(partitioned_at);
+                assert!(
+                    issued_after < read_lease + LEASE_EXPIRY_SLACK,
+                    "a lease read issued {issued_after:?} after the partition was served, past \
+                     the {read_lease:?} lease (+{LEASE_EXPIRY_SLACK:?} slack)"
+                );
+                lease_served += 1;
+            }
+            other => panic!("the partitioned {policy} leader must be fenced, got: {other:?}"),
+        }
     }
+    eprintln!(
+        "[{policy}] partitioned leader served {lease_served} lease read(s) before fencing, \
+         fenced {:?} after the partition",
+        partitioned_at.elapsed()
+    );
 
     // ...while its plain local read stays available (stale-allowed).
     assert_eq!(
@@ -484,4 +545,59 @@ async fn partitioned_stale_leader_is_fenced_from_linearizable_reads() {
     }
 
     cluster.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Lease vs ReadIndex latency (#5389) — opt-in micro-benchmark
+// ---------------------------------------------------------------------------
+
+/// Read latency of `query_linearizable` on a healthy 3-voter loopback TCP
+/// cluster under each policy. It checks no timing (CI hosts are noisy); it
+/// prints percentiles for the PR description. Run it with:
+///
+/// ```text
+/// cargo test --release -p vibesql-consensus --test leader_reads -- --ignored --nocapture
+/// ```
+///
+/// The query is a single-row primary-key lookup, so the leadership
+/// confirmation dominates. Reads run back-to-back from one client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "micro-benchmark; run explicitly with --ignored --nocapture"]
+async fn lease_read_vs_read_index_latency() {
+    const READS: usize = 2000;
+    for policy in [LinearizableReadPolicy::ReadIndex, LinearizableReadPolicy::LeaseRead] {
+        let tuning = RaftTuning { read_policy: policy, ..RaftTuning::default() };
+        let cluster = MvccTcpCluster::boot_tuned(3, tuning).await;
+        let all = cluster.ids();
+        cluster
+            .execute_on_leader_among(&all, "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+            .await;
+        let (leader, _, _) =
+            cluster.execute_on_leader_among(&all, "INSERT INTO kv VALUES (1, 'one')").await;
+        let sql = "SELECT v FROM kv WHERE k = 1";
+        for _ in 0..200 {
+            linearizable(&cluster, leader, sql).await.expect("warm-up read");
+        }
+
+        let mut samples = Vec::with_capacity(READS);
+        let started = Instant::now();
+        for _ in 0..READS {
+            let t = Instant::now();
+            linearizable(&cluster, leader, sql).await.expect("benchmark read");
+            samples.push(t.elapsed());
+        }
+        let total = started.elapsed();
+        samples.sort();
+        let pct = |p: f64| samples[((samples.len() as f64 - 1.0) * p).round() as usize];
+        eprintln!(
+            "[{policy}] {READS} reads: mean {:?}  p50 {:?}  p90 {:?}  p99 {:?}  max {:?}  ({:.0} reads/s)",
+            total / READS as u32,
+            pct(0.50),
+            pct(0.90),
+            pct(0.99),
+            samples[samples.len() - 1],
+            READS as f64 / total.as_secs_f64()
+        );
+        cluster.shutdown().await;
+    }
 }

@@ -14,6 +14,7 @@ This crate is the stable seam between VibeSQL and the consensus engine that driv
 - **TCP transport**: length-prefixed frames on a dedicated consensus port, with static membership via `cluster.toml`
 - **Durable snapshots**: CRC-framed, atomically-written snapshot files; recovery restores snapshot first, then replays the log
 - **Replicated state machine**: applies committed transactions from the Raft log to a real VibeSQL database
+- **Linearizable reads**: ReadIndex by default (a quorum round per read). Opt-in LeaseRead (`RaftTuning::read_policy`) serves reads from openraft's leader lease and assumes bounded clock-rate drift. See ADR-0004.
 
 All backend configurations pass the same behavioral conformance suite, so code written against the trait behaves identically on any of them.
 
