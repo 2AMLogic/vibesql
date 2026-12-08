@@ -66,8 +66,18 @@ impl TableWalHook {
         self.engine.strong_count() > 0
     }
 
-    /// Emit a `WalOp::Update` for physical row `row_index`.
-    pub(crate) fn log_update(&self, row_index: usize, old_row: &Row, new_row: &Row) {
+    /// Emit a `WalOp::Update` for physical row `row_index`, whose effective
+    /// rowid was `rowid` before the update and is `new_rowid` after it (WAL
+    /// format v8: replay locates the row by `rowid`, #6893, and restores
+    /// `new_rowid`, #6900).
+    pub(crate) fn log_update(
+        &self,
+        row_index: usize,
+        old_row: &Row,
+        new_row: &Row,
+        rowid: u64,
+        new_rowid: u64,
+    ) {
         let Some(engine) = self.engine.upgrade() else {
             return;
         };
@@ -77,6 +87,8 @@ impl TableWalHook {
             row_id: row_index as u64,
             old_values: old_row.values.to_vec(),
             new_values: new_row.values.to_vec(),
+            rowid: Some(rowid),
+            new_rowid: Some(new_rowid),
         };
         if let Err(e) = engine.send(op) {
             log::error!("Failed to emit WAL op: {}", e);

@@ -169,14 +169,56 @@ impl Database {
     ) {
         // Session-scoped tables (temp schemas, ATTACHed database schemas) are
         // never persisted to WAL (#6310).
-        if self.is_temp_table(table_name) {
+        if !self.persistence_enabled() || self.is_temp_table(table_name) {
             return;
         }
+        // Stable row identity (WAL format v8, #6893): every caller emits the
+        // Delete while the row is still stored at `row_id`, so its effective
+        // rowid can be read here. Replay locates the row by this rowid rather
+        // than by the physical position, which compaction and checkpoints
+        // (tombstones are not written) both renumber.
+        let rowid = self.get_table(table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
         self.emit_wal_op(WalOp::Delete {
             table_id: self.table_name_to_id(table_name),
             table_name: table_name.to_string(),
             row_id,
             old_values,
+            rowid,
+        });
+    }
+
+    /// Log a full image of `table_name` — its schema and every live row with
+    /// its effective rowid — as a `WalOp::ReplaceTable` (WAL format v8,
+    /// #6900).
+    ///
+    /// Called after a successful `ALTER TABLE`. ALTER rewrites rows and the
+    /// schema directly (ADD COLUMN with a default fills every row, DROP
+    /// COLUMN removes a value from every row, RENAME TO re-inserts the rows
+    /// under the new name, RENAME COLUMN / constraint changes edit the
+    /// schema) without going through any logged path, so without this op a
+    /// crash before the next checkpoint lost the ALTER and every later row op
+    /// on the table replayed against the old shape. Replay swaps the whole
+    /// table for the image, which is deterministic regardless of which ALTER
+    /// variant produced it. Temp / ATTACHed tables are never logged (#6310).
+    pub fn emit_wal_replace_table(&self, table_name: &str) {
+        if !self.persistence_enabled() || self.is_temp_table(table_name) {
+            return;
+        }
+        let Some(table) = self.get_table(table_name) else {
+            return;
+        };
+        let rows = table
+            .scan_live()
+            .map(|(pos, row)| crate::wal::WalTableRow {
+                rowid: crate::table::effective_rowid(&table.schema, row, pos),
+                values: row.values.to_vec(),
+            })
+            .collect();
+        self.emit_wal_op(WalOp::ReplaceTable {
+            table_id: self.table_name_to_id(table_name),
+            table_name: table_name.to_string(),
+            schema_data: super::table_api::serialize_table_schema(&table.schema),
+            rows,
         });
     }
 

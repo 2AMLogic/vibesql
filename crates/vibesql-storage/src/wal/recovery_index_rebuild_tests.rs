@@ -52,6 +52,9 @@ fn update_op(row_id: u64, id: i64, old: &str, new: &str) -> WalOp {
         row_id,
         old_values: vec![SqlValue::Integer(id), text(old)],
         new_values: vec![SqlValue::Integer(id), text(new)],
+        // v7-style positional op (no row identity).
+        rowid: None,
+        new_rowid: None,
     }
 }
 
@@ -61,6 +64,8 @@ fn delete_op(row_id: u64, id: i64, name: &str) -> WalOp {
         table_name: "main.people".into(),
         row_id,
         old_values: vec![SqlValue::Integer(id), text(name)],
+        // v7-style positional op (no row identity).
+        rowid: None,
     }
 }
 
@@ -349,6 +354,7 @@ fn test_replayed_dml_spatial_and_vector_bodies_match_final_rows() {
             SqlValue::Vector(vec![1.0, 1.0]),
             text("POINT(1 1)"),
         ],
+        rowid: None,
     });
     write_wal(&wal_path, &ops);
 

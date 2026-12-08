@@ -133,6 +133,11 @@ impl AlterTableExecutor {
                     // since the cache key is based on table name
                     database.invalidate_columnar_cache(old_name);
                     database.invalidate_columnar_cache(new_name);
+                    // The rename logs DropTable + CreateTable but re-inserts
+                    // the rows below the logged paths: log the renamed
+                    // table's full image so crash recovery restores its rows
+                    // (issue #6900).
+                    database.emit_wal_replace_table(new_name);
                 }
                 return result;
             }
@@ -163,6 +168,11 @@ impl AlterTableExecutor {
             // read by sqlite_master / PRAGMA table_info / DML resolution — would
             // otherwise stay stale (issue #5625).
             sync_catalog_schema_from_storage(database, table_name);
+
+            // ALTER rewrites the schema and rows directly on the storage
+            // `Table`, outside every WAL-logged row path, so log the table's
+            // full post-ALTER image for crash recovery (issue #6900).
+            database.emit_wal_replace_table(table_name);
         }
 
         result

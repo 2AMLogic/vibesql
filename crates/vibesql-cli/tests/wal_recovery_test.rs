@@ -1695,3 +1695,153 @@ fn test_fk_update_actions_survive_crash_replay() {
         &["[cc=1]", "[cn=2]", "[cd=3]", "[cx=4]"],
     );
 }
+
+// ----------------------------------------------------------------------------
+// Row identity across compaction (issue #6893)
+// ----------------------------------------------------------------------------
+//
+// A table compacts once more than half its rows are deleted, renumbering the
+// physical positions of the survivors. Replay never compacts, so WAL row ops
+// logged after a compaction used to carry positions that pointed at a
+// different (or a deleted) row during recovery. WAL format v8 keys
+// `Update`/`Delete` on the row's rowid instead.
+
+/// Compaction inside an explicit transaction: nothing checkpoints until
+/// COMMIT, so the compacting DELETE and the later UPDATE / DELETE all live in
+/// one WAL segment. Before the fix recovery printed `[5=e][6=f]`: the UPDATE
+/// hit a tombstone and the DELETE re-deleted an already-deleted slot.
+#[cfg(unix)]
+#[test]
+fn test_row_ops_after_compaction_in_transaction_survive_crash() {
+    assert_update_survives_crash(
+        "compact_txn.vbsql",
+        "CREATE TABLE t(a INT, b TEXT);\nINSERT INTO t VALUES(1,'a');\n\
+         INSERT INTO t VALUES(2,'b');\nINSERT INTO t VALUES(3,'c');\n\
+         INSERT INTO t VALUES(4,'d');\nINSERT INTO t VALUES(5,'e');\n\
+         INSERT INTO t VALUES(6,'f');\n",
+        "BEGIN;\nDELETE FROM t WHERE a<=4;\nUPDATE t SET b='X' WHERE a=6;\n\
+         DELETE FROM t WHERE a=5;\nCOMMIT;\n",
+        "SELECT '[' || a || '=' || b || ']' FROM t ORDER BY a;\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n",
+        &["[6=X]", "[n=1]"],
+        &["[5=", "[6=f]"],
+    );
+}
+
+/// Autocommit statements after a compacting DELETE (the CLI checkpoint after
+/// each statement fails, so they all stay in the WAL), on a table with an
+/// index and with an INTEGER PRIMARY KEY whose value — the rowid — is itself
+/// changed by an UPDATE.
+#[cfg(unix)]
+#[test]
+fn test_row_ops_after_autocommit_compaction_survive_crash() {
+    assert_update_survives_crash(
+        "compact_auto.vbsql",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT);\nCREATE INDEX t_b ON t(b);\n\
+         INSERT INTO t VALUES(1,'a');\nINSERT INTO t VALUES(2,'b');\n\
+         INSERT INTO t VALUES(3,'c');\nINSERT INTO t VALUES(4,'d');\n",
+        "DELETE FROM t WHERE id<=3;\nINSERT INTO t VALUES(5,'e');\n\
+         UPDATE t SET id=40 WHERE id=4;\nUPDATE t SET b='E' WHERE id=5;\n\
+         DELETE FROM t WHERE id=40;\nINSERT INTO t VALUES(6,'f');\n",
+        "SELECT '[' || id || '=' || b || ']' FROM t ORDER BY id;\n\
+         SELECT '[E=' || id || ']' FROM t WHERE b='E';\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n",
+        &["[5=E]", "[6=f]", "[E=5]", "[n=2]"],
+        &["[4=", "[40=", "[5=e]"],
+    );
+}
+
+// ----------------------------------------------------------------------------
+// UPDATE ... SET rowid and ALTER TABLE rewrites (issue #6900)
+// ----------------------------------------------------------------------------
+
+/// `UPDATE t SET rowid = N` on a table without an INTEGER PRIMARY KEY: the
+/// new rowid lives only in `Row::row_id`, which WAL v7's `Update` did not
+/// carry, so recovery restored the old rowid.
+#[cfg(unix)]
+#[test]
+fn test_update_set_rowid_survives_crash() {
+    assert_update_survives_crash(
+        "set_rowid.vbsql",
+        "CREATE TABLE t(a TEXT);\nINSERT INTO t VALUES('x');\nINSERT INTO t VALUES('y');\n",
+        "UPDATE t SET rowid=10 WHERE a='x';\nUPDATE t SET a='z' WHERE rowid=10;\n",
+        "SELECT '[' || rowid || '=' || a || ']' FROM t ORDER BY rowid;\n\
+         SELECT '[r10=' || a || ']' FROM t WHERE rowid=10;\n",
+        &["[2=y]", "[10=z]", "[r10=z]"],
+        &["[1=", "=x]"],
+    );
+}
+
+/// ALTER TABLE ADD COLUMN with a default rewrites every row and changes the
+/// schema outside the logged row paths. Before the fix the whole ALTER was
+/// lost on a crash (the column did not exist after recovery) and the INSERT
+/// after it failed to replay against the old column count.
+#[cfg(unix)]
+#[test]
+fn test_alter_add_column_with_default_survives_crash() {
+    assert_update_survives_crash(
+        "alter_add.vbsql",
+        "CREATE TABLE t(a INT);\nCREATE INDEX t_a ON t(a);\nINSERT INTO t VALUES(1);\n\
+         INSERT INTO t VALUES(2);\n",
+        "ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'dflt';\nINSERT INTO t(a) VALUES(3);\n\
+         UPDATE t SET b='u' WHERE a=2;\n",
+        // The probe's INSERT also checks the default itself survived.
+        "INSERT INTO t(a) SELECT 4 WHERE NOT EXISTS (SELECT 1 FROM t WHERE a=4);\n\
+         SELECT '[' || a || '=' || coalesce(b,'NULL') || ']' FROM t ORDER BY a;\n\
+         SELECT '[i3=' || b || ']' FROM t WHERE a=3;\n",
+        &["[1=dflt]", "[2=u]", "[3=dflt]", "[4=dflt]", "[i3=dflt]"],
+        &["NULL"],
+    );
+}
+
+/// ALTER TABLE DROP COLUMN removes a value from every row; RENAME COLUMN only
+/// edits the schema. Both must come back from a crash, along with the rows
+/// written against the new shape.
+#[cfg(unix)]
+#[test]
+fn test_alter_drop_and_rename_column_survive_crash() {
+    assert_update_survives_crash(
+        "alter_drop.vbsql",
+        "CREATE TABLE t(a INT, b TEXT, c INT);\nINSERT INTO t VALUES(1,'p',10);\n",
+        "ALTER TABLE t DROP COLUMN b;\nINSERT INTO t VALUES(2,20);\n\
+         ALTER TABLE t RENAME COLUMN c TO cc;\nUPDATE t SET cc=11 WHERE a=1;\n",
+        "SELECT '[' || a || ',' || cc || ']' FROM t ORDER BY a;\n\
+         SELECT '[sql=' || sql || ']' FROM sqlite_master WHERE name='t';\n",
+        &["[1,11]", "[2,20]", "[sql=CREATE TABLE t(a INT, cc INT)]"],
+        &["'p'", "[1,10]"],
+    );
+}
+
+/// ALTER TABLE RENAME TO is logged as DropTable + CreateTable, but the rows
+/// are re-inserted below the logged paths: before the fix the renamed table
+/// came back from a crash empty except for rows written after the rename.
+#[cfg(unix)]
+#[test]
+fn test_alter_rename_table_keeps_rows_across_crash() {
+    assert_update_survives_crash(
+        "alter_rename.vbsql",
+        "CREATE TABLE t(a INT);\nINSERT INTO t VALUES(1);\nINSERT INTO t VALUES(2);\n",
+        "DELETE FROM t WHERE a=2;\nALTER TABLE t RENAME TO u;\nINSERT INTO u VALUES(3);\n\
+         UPDATE u SET a=10 WHERE a=1;\n",
+        "SELECT '[u' || a || ']' FROM u ORDER BY a;\n\
+         SELECT '[n=' || count(*) || ']' FROM u;\n",
+        &["[u3]", "[u10]", "[n=2]"],
+        &["[u1]", "[u2]"],
+    );
+}
+
+/// An ALTER rolled back with its transaction must not reappear after a crash
+/// (the `ReplaceTable` image is buffered with the transaction and discarded).
+#[cfg(unix)]
+#[test]
+fn test_rolled_back_alter_not_replayed() {
+    assert_update_survives_crash(
+        "alter_rollback.vbsql",
+        "CREATE TABLE t(a INT);\nINSERT INTO t VALUES(1);\n",
+        "BEGIN;\nALTER TABLE t ADD COLUMN z INT DEFAULT 5;\nROLLBACK;\nINSERT INTO t VALUES(2);\n",
+        "SELECT '[sql=' || sql || ']' FROM sqlite_master WHERE name='t';\n\
+         SELECT '[' || a || ']' FROM t ORDER BY a;\n",
+        &["[sql=CREATE TABLE t(a INT)]", "[1]", "[2]"],
+        &["z INT"],
+    );
+}

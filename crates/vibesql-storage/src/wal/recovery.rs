@@ -134,6 +134,9 @@ pub struct RecoveryStats {
     pub deletes_applied: u64,
     /// Number of tables created
     pub tables_created: u64,
+    /// Number of whole-table images (`WalOp::ReplaceTable`, logged after an
+    /// ALTER TABLE) applied
+    pub tables_replaced: u64,
     /// Number of indexes created
     pub indexes_created: u64,
     /// Whether corruption was detected
@@ -634,6 +637,7 @@ impl RecoveryManager {
         let mut wal_reader = WalReader::open(reader)?;
         let mut tracker = TransactionTracker::new();
         let mut current_txn_id: Option<u64> = None;
+        let mut locator = RowLocator::default();
 
         // First pass: read all entries and track transactions
         loop {
@@ -660,7 +664,7 @@ impl RecoveryManager {
                             let ops = tracker.commit_transaction(*txn_id);
                             for (lsn, op) in ops {
                                 note_dml_table(&op, dml_tables);
-                                self.apply_op(db, lsn, op, stats)?;
+                                self.apply_op(db, lsn, op, stats, &mut locator)?;
                             }
                             if current_txn_id == Some(*txn_id) {
                                 current_txn_id = None;
@@ -713,7 +717,7 @@ impl RecoveryManager {
                             } else {
                                 // Standalone operation (auto-commit mode) - apply immediately
                                 note_dml_table(op, dml_tables);
-                                self.apply_op(db, entry.lsn, op.clone(), stats)?;
+                                self.apply_op(db, entry.lsn, op.clone(), stats, &mut locator)?;
                             }
                         }
                     }
@@ -784,6 +788,7 @@ impl RecoveryManager {
         _lsn: Lsn,
         op: WalOp,
         stats: &mut RecoveryStats,
+        locator: &mut RowLocator,
     ) -> Result<(), StorageError> {
         match op {
             WalOp::Insert { table_id: _, table_name, row_id, values, rowid } => {
@@ -809,7 +814,13 @@ impl RecoveryManager {
                         // legacy physical renumbering.
                         row.row_id = rowid;
                         match table.insert(row) {
-                            Ok(()) => stats.inserts_applied += 1,
+                            Ok(()) => {
+                                stats.inserts_applied += 1;
+                                let pos = table.physical_row_count() - 1;
+                                if let Some(identity) = table.effective_rowid_at(pos) {
+                                    locator.note_row(&table_name, identity, pos);
+                                }
+                            }
                             Err(e) => log::warn!(
                                 "Failed to apply Insert to {} during recovery: {}",
                                 table_name,
@@ -823,7 +834,15 @@ impl RecoveryManager {
                     ),
                 }
             }
-            WalOp::Update { table_id: _, table_name, row_id, old_values: _, new_values } => {
+            WalOp::Update {
+                table_id: _,
+                table_name,
+                row_id,
+                old_values: _,
+                new_values,
+                rowid,
+                new_rowid,
+            } => {
                 if table_name.is_empty() {
                     log::warn!(
                         "Skipping Update during recovery: WAL entry has no table_name \
@@ -836,17 +855,49 @@ impl RecoveryManager {
                 // into a database that already has persistence enabled (#6892).
                 match db.get_table_mut_unlogged(&table_name) {
                     Some(table) => {
+                        // v8+: find the row by its stable rowid (#6893);
+                        // v7-and-earlier: by the logged physical position.
+                        let target = match rowid {
+                            Some(identity) => {
+                                locator.locate(&table_name, table, identity, row_id as usize)
+                            }
+                            None => Some(row_id as usize),
+                        };
+                        let Some(pos) = target else {
+                            log::warn!(
+                                "Update during recovery found no live row in {} with rowid {} \
+                                 (logged at row {})",
+                                table_name,
+                                rowid.unwrap_or_default(),
+                                row_id
+                            );
+                            return Ok(());
+                        };
+                        let existing_rowid = table.get_row(pos).and_then(|r| r.row_id);
                         let mut row = crate::row::Row::new(new_values);
-                        // Preserve the target row's rowid across the replayed
-                        // update (issue #5835): an UPDATE never changes a
-                        // row's rowid, so the replacement row must keep it.
-                        row.row_id = table.get_row(row_id as usize).and_then(|r| r.row_id);
-                        match table.update_row(row_id as usize, row) {
-                            Ok(()) => stats.updates_applied += 1,
+                        // Rowid after the update: the logged one (v8, so `SET
+                        // rowid = N` survives a crash, #6900), else keep the
+                        // target's (issue #5835). On an INTEGER PRIMARY KEY
+                        // table the rowid is the alias column's value, carried
+                        // by `new_values`, so `row_id` is left as it was.
+                        row.row_id = match new_rowid {
+                            Some(r) if table.schema.rowid_alias_column.is_none() => Some(r),
+                            _ => existing_rowid,
+                        };
+                        match table.update_row(pos, row) {
+                            Ok(()) => {
+                                stats.updates_applied += 1;
+                                if let Some(old) = rowid {
+                                    locator.forget_row(&table_name, old, pos);
+                                }
+                                if let Some(identity) = table.effective_rowid_at(pos) {
+                                    locator.note_row(&table_name, identity, pos);
+                                }
+                            }
                             Err(e) => log::warn!(
                                 "Failed to apply Update to {} (row {}) during recovery: {}",
                                 table_name,
-                                row_id,
+                                pos,
                                 e
                             ),
                         }
@@ -857,7 +908,7 @@ impl RecoveryManager {
                     ),
                 }
             }
-            WalOp::Delete { table_id: _, table_name, row_id, old_values: _ } => {
+            WalOp::Delete { table_id: _, table_name, row_id, old_values: _, rowid } => {
                 if table_name.is_empty() {
                     log::warn!(
                         "Skipping Delete during recovery: WAL entry has no table_name \
@@ -868,14 +919,26 @@ impl RecoveryManager {
                 }
                 match db.get_table_mut(&table_name) {
                     Some(table) => {
-                        if table.mark_deleted_inplace(row_id as usize) {
+                        // v8+: find the row by its stable rowid (#6893);
+                        // v7-and-earlier: by the logged physical position.
+                        let target = match rowid {
+                            Some(identity) => {
+                                locator.locate(&table_name, table, identity, row_id as usize)
+                            }
+                            None => Some(row_id as usize),
+                        };
+                        if let Some(pos) = target.filter(|&pos| table.mark_deleted_inplace(pos)) {
                             stats.deletes_applied += 1;
+                            if let Some(identity) = rowid {
+                                locator.forget_row(&table_name, identity, pos);
+                            }
                         } else {
                             log::warn!(
-                                "Delete during recovery did not mark a row in {} (row {} \
-                                 missing or already deleted)",
+                                "Delete during recovery did not mark a row in {} (row {}, rowid \
+                                 {:?}: missing or already deleted)",
                                 table_name,
-                                row_id
+                                row_id,
+                                rowid
                             );
                         }
                     }
@@ -921,8 +984,46 @@ impl RecoveryManager {
                 }
             }
             WalOp::DropTable { table_id: _, table_name } => {
+                locator.forget_table(&table_name);
                 if let Err(e) = db.drop_table(&table_name) {
                     log::warn!("Failed to drop table {} during recovery: {}", table_name, e);
+                }
+            }
+            WalOp::ReplaceTable { table_id: _, table_name, schema_data, rows } => {
+                // Whole-table image logged after an ALTER TABLE (WAL format
+                // v8, issue #6900). Same schema decoding + constraint
+                // rehydration as `CreateTable`; a blob that cannot be decoded
+                // is a hard recovery error, since every later row op on the
+                // table would replay against the pre-ALTER shape.
+                locator.forget_table(&table_name);
+                let mut schema = deserialize_table_schema(&schema_data)?;
+                let parents = parent_column_lookup(db, &schema, &table_name);
+                rehydrate_constraints_from_sql_source(&mut schema, &parents)?;
+                let rows = rows
+                    .into_iter()
+                    .map(|r| {
+                        let mut row = crate::row::Row::new(r.values);
+                        row.row_id = Some(r.rowid);
+                        row
+                    })
+                    .collect();
+                match db.replace_table_for_recovery(&table_name, schema, rows) {
+                    Ok(()) => stats.tables_replaced += 1,
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to apply ALTER TABLE image of {} during recovery: {}",
+                            table_name,
+                            e
+                        );
+                        // Loud, non-log-level surfacing: the CLI installs no
+                        // `log` backend, and the table keeps its pre-ALTER
+                        // shape.
+                        eprintln!(
+                            "warning: WAL recovery could not replay an ALTER TABLE of '{}': {}. \
+                             The table keeps its state from before that ALTER.",
+                            table_name, e
+                        );
+                    }
                 }
             }
             WalOp::CreateIndex {
@@ -1005,11 +1106,81 @@ fn note_dml_table(op: &WalOp, dml_tables: &mut BTreeSet<String>) {
         WalOp::Insert { table_name, .. }
         | WalOp::Update { table_name, .. }
         | WalOp::Delete { table_name, .. }
+        | WalOp::ReplaceTable { table_name, .. }
             if !table_name.is_empty() =>
         {
             dml_tables.insert(table_name.clone());
         }
         _ => {}
+    }
+}
+
+/// Resolves the stable row identity carried by WAL v8 `Update` / `Delete` ops
+/// (the row's effective rowid, see `table::effective_rowid`) to the physical
+/// position the row occupies in the database being replayed (issue #6893).
+///
+/// Physical positions logged by the live engine and positions during replay
+/// diverge whenever the live table was compacted (more than half its rows
+/// deleted) after the checkpoint replay started from, and whenever a
+/// checkpoint was written while the live table held tombstones (the
+/// checkpoint writer stores only live rows, so the reloaded table is
+/// renumbered while the live one is not). The rowid survives both.
+///
+/// The logged position is tried first and accepted when the live row there
+/// has the wanted rowid, so a log whose positions still line up costs O(1)
+/// per op. Otherwise a per-table rowid -> position map is consulted; it is
+/// built from the table's live rows on first need, kept current by every
+/// replayed row op, and is only a cache: every hit is re-verified against the
+/// table, and a miss or a stale hit rebuilds it once before giving up.
+#[derive(Default)]
+struct RowLocator {
+    maps: HashMap<String, HashMap<u64, usize>>,
+}
+
+impl RowLocator {
+    fn locate(
+        &mut self,
+        table_name: &str,
+        table: &crate::Table,
+        rowid: u64,
+        hint: usize,
+    ) -> Option<usize> {
+        if table.effective_rowid_at(hint) == Some(rowid) {
+            return Some(hint);
+        }
+        if let Some(&pos) = self.maps.get(table_name).and_then(|m| m.get(&rowid)) {
+            if table.effective_rowid_at(pos) == Some(rowid) {
+                return Some(pos);
+            }
+        }
+        let map: HashMap<u64, usize> = table
+            .scan_live()
+            .map(|(pos, row)| (crate::table::effective_rowid(&table.schema, row, pos), pos))
+            .collect();
+        let found = map.get(&rowid).copied();
+        self.maps.insert(table_name.to_string(), map);
+        found
+    }
+
+    /// Record that the live row with `rowid` now sits at `pos`.
+    fn note_row(&mut self, table_name: &str, rowid: u64, pos: usize) {
+        if let Some(map) = self.maps.get_mut(table_name) {
+            map.insert(rowid, pos);
+        }
+    }
+
+    /// Drop the mapping `rowid -> pos` (the row was deleted or re-keyed).
+    fn forget_row(&mut self, table_name: &str, rowid: u64, pos: usize) {
+        if let Some(map) = self.maps.get_mut(table_name) {
+            if map.get(&rowid) == Some(&pos) {
+                map.remove(&rowid);
+            }
+        }
+    }
+
+    /// Discard the cached map of a table that was dropped or replaced.
+    fn forget_table(&mut self, table_name: &str) {
+        self.maps.remove(table_name);
     }
 }
 
@@ -1512,7 +1683,34 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
             let src = String::from_utf8(data[pos..pos + len].to_vec()).map_err(|e| {
                 StorageError::IoError(format!("Invalid UTF-8 in sql_source: {}", e))
             })?;
+            pos += len;
             sql_source = Some(src);
+        }
+
+        // Version 2 (issue #6900): per-column default / collation /
+        // generated expression / exact-INTEGER flag, mirroring the
+        // checkpoint catalog's column record.
+        if trailer_version >= 2 {
+            for col in columns.iter_mut() {
+                col.default_value = read_trailer_expression(data, &mut pos, "column default")?;
+                if read_trailer_u8(data, &mut pos, "collation flag")? != 0 {
+                    let len = read_trailer_u32(data, &mut pos, "collation length")? as usize;
+                    if pos + len > data.len() {
+                        return Err(StorageError::IoError(
+                            "Invalid schema data: truncated collation".to_string(),
+                        ));
+                    }
+                    let coll = String::from_utf8(data[pos..pos + len].to_vec()).map_err(|e| {
+                        StorageError::IoError(format!("Invalid UTF-8 in collation: {}", e))
+                    })?;
+                    pos += len;
+                    col.collation = Some(coll);
+                }
+                col.generated_expr =
+                    read_trailer_expression(data, &mut pos, "generated expression")?;
+                col.is_exact_integer_type =
+                    read_trailer_u8(data, &mut pos, "exact-integer flag")? != 0;
+            }
         }
     }
 
@@ -1526,6 +1724,24 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
     }
 
     Ok(schema)
+}
+
+/// Read a present-flag byte plus, when set, a binary-encoded expression from
+/// the schema-blob trailer (version 2, issue #6900).
+fn read_trailer_expression(
+    data: &[u8],
+    pos: &mut usize,
+    what: &str,
+) -> Result<Option<vibesql_ast::Expression>, StorageError> {
+    if read_trailer_u8(data, pos, what)? == 0 {
+        return Ok(None);
+    }
+    let mut cursor = std::io::Cursor::new(&data[*pos..]);
+    let expr = crate::persistence::binary::read_expression(&mut cursor).map_err(|e| {
+        StorageError::IoError(format!("Invalid schema data: unreadable {}: {}", what, e))
+    })?;
+    *pos += cursor.position() as usize;
+    Ok(Some(expr))
 }
 
 /// Read a single byte from the schema-blob trailer.
@@ -2194,6 +2410,8 @@ mod tests {
                         SqlValue::Integer(1),
                         SqlValue::Varchar(arcstr::ArcStr::from("updated")),
                     ],
+                    rowid: None,
+                    new_rowid: None,
                 },
                 &mut lsn,
             );
@@ -2207,6 +2425,7 @@ mod tests {
                         SqlValue::Integer(2),
                         SqlValue::Varchar(arcstr::ArcStr::from("v2")),
                     ],
+                    rowid: None,
                 },
                 &mut lsn,
             );
@@ -3771,3 +3990,7 @@ mod tests {
 #[cfg(test)]
 #[path = "recovery_index_rebuild_tests.rs"]
 mod index_rebuild_tests;
+
+#[cfg(test)]
+#[path = "recovery_row_identity_tests.rs"]
+mod row_identity_tests;

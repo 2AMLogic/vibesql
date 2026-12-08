@@ -467,10 +467,17 @@ pub(super) fn execute_rename_table(
         .get_table_mut(&qualified_new_table_name)
         .ok_or_else(|| ExecutorError::TableAlreadyExists(qualified_new_table_name.clone()))?;
 
-    for row in new_table.scan() {
-        restored_table
-            .insert(row.clone())
-            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    // Live rows only: `scan()` also yields bitmap-deleted (not yet compacted)
+    // rows, which the rename used to resurrect. Each row keeps its rowid —
+    // an implicit rowid derives from the physical position (`idx + 1`), which
+    // the re-insert below would otherwise renumber, so materialize it first
+    // (the same thing table compaction does, issue #5835).
+    for (idx, row) in new_table.scan_live() {
+        let mut row = row.clone();
+        if row.row_id.is_none() {
+            row.row_id = Some(idx as u64 + 1);
+        }
+        restored_table.insert(row).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
 
     // Retarget this table's `sqlite_sequence` row (if any) from the old name to
