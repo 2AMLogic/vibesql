@@ -7,10 +7,15 @@ use vibesql_consensus::LinearizableReadPolicy;
 use crate::{observability::ObservabilityConfig, subscription::SubscriptionConfig};
 
 /// Server configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
+    // Every section defaults when absent, so a file holding only e.g. the
+    // documented `[storage]` snippet is a complete configuration.
+    #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
     pub logging: LoggingConfig,
     #[serde(default)]
     pub http: HttpConfig,
@@ -20,6 +25,117 @@ pub struct Config {
     pub subscriptions: SubscriptionConfig,
     #[serde(default)]
     pub replication: ReplicationConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+/// Durable standalone storage (#6773).
+///
+/// When `data_dir` is unset (the default) the standalone server keeps every
+/// database in memory, exactly as before: a restart loses all data.
+///
+/// When `data_dir` is set, **every** database the server serves (the HTTP
+/// `default` database and every name a pgwire client or `X-Database-Name`
+/// header selects) is file-backed with a write-ahead log, using the same
+/// on-disk layout and lifecycle as the `vibesql` CLI:
+///
+/// ```text
+/// <data_dir>/<name>.lock          exclusive owner lock (one process per database)
+/// <data_dir>/<name>.wal           active write-ahead log
+/// <data_dir>/<name>-checkpoints/  checkpoint archive (checkpoint_*.vchk)
+/// ```
+///
+/// Each database is recovered (newest checkpoint + WAL replay) before the
+/// server answers requests against it; the `default` database and every name
+/// in `databases` are recovered at startup, before the listeners bind.
+///
+/// Durable storage is a **standalone** feature: it is mutually exclusive with
+/// `[replication] enabled = true`, which persists through
+/// `replication.data_dir` (the Raft log and snapshots) instead. Setting both
+/// fails startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Directory holding the databases' WAL and checkpoint files. Unset
+    /// (default): in-memory, nothing survives a restart. Created if missing.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+    /// When an acknowledged write is made durable (checked at startup):
+    ///
+    /// - `"durable"` (default): every acknowledged autocommit write and every `COMMIT` is fsynced
+    ///   (`sync_data`) to the WAL before the response is sent. Survives a process crash and, as
+    ///   far as the device honors fsync, a power loss / kernel crash.
+    /// - `"lazy"`: every acknowledged write is written to the WAL file (handed to the OS) before
+    ///   the response, but fsync happens only at checkpoints and shutdown. Survives a process
+    ///   crash (`kill -9`), **not** a power loss.
+    #[serde(default = "default_storage_durability")]
+    pub durability: String,
+    /// Seconds between periodic checkpoints (default 60). A checkpoint is
+    /// skipped when nothing was written since the last one, and deferred
+    /// while an explicit transaction is open on that database. `0` disables
+    /// periodic checkpoints; one is still written at graceful shutdown.
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub checkpoint_interval_secs: u64,
+    /// Checkpoint files retained per database after each checkpoint
+    /// (default 2, minimum 1).
+    #[serde(default = "default_keep_checkpoints")]
+    pub keep_checkpoints: usize,
+    /// Recover from an older checkpoint when the newest one is unreadable
+    /// (default false: an unreadable newest checkpoint fails the open).
+    #[serde(default)]
+    pub recover_fallback: bool,
+    /// Database names the server will serve. Empty (default): any valid name
+    /// is created (and persisted) on first use. Non-empty: only these names
+    /// plus `default` are served — each is recovered at startup — and a
+    /// request for any other name is rejected. Names must match
+    /// `[a-z0-9_][a-z0-9_-]{0,62}` in durable mode (they become file names).
+    #[serde(default)]
+    pub databases: Vec<String>,
+}
+
+fn default_storage_durability() -> String {
+    "durable".to_string()
+}
+
+fn default_checkpoint_interval_secs() -> u64 {
+    60
+}
+
+fn default_keep_checkpoints() -> usize {
+    vibesql_storage::wal::DEFAULT_KEEP_CHECKPOINTS
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            durability: default_storage_durability(),
+            checkpoint_interval_secs: default_checkpoint_interval_secs(),
+            keep_checkpoints: default_keep_checkpoints(),
+            recover_fallback: false,
+            databases: Vec::new(),
+        }
+    }
+}
+
+impl StorageConfig {
+    /// Whether durable standalone storage is configured.
+    pub fn is_durable(&self) -> bool {
+        self.data_dir.is_some()
+    }
+
+    /// The configured durability mode. Only `durable` and `lazy` are
+    /// accepted: `volatile` would silently acknowledge writes that are never
+    /// logged, which is what leaving `data_dir` unset already means.
+    pub fn durability_mode(&self) -> Result<vibesql_storage::wal::DurabilityMode> {
+        use vibesql_storage::wal::DurabilityMode;
+        match self.durability.trim().to_ascii_lowercase().as_str() {
+            "durable" => Ok(DurabilityMode::Durable),
+            "lazy" => Ok(DurabilityMode::Lazy),
+            other => Err(anyhow::anyhow!(
+                "invalid [storage] durability {other:?}: expected \"durable\" or \"lazy\""
+            )),
+        }
+    }
 }
 
 /// Replicated-mode configuration (#5383).
@@ -73,6 +189,7 @@ pub struct ReplicationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Host to bind to (default: 0.0.0.0)
     pub host: String,
@@ -111,6 +228,7 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
     /// Authentication method: trust, password, md5, scram-sha-256
     pub method: String,
@@ -119,6 +237,7 @@ pub struct AuthConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingConfig {
     /// Log level: trace, debug, info, warn, error
     pub level: String,
@@ -228,25 +347,29 @@ impl Default for JwtConfig {
     }
 }
 
-impl Default for Config {
+impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            server: ServerConfig {
-                host: "0.0.0.0".to_string(),
-                port: 5432,
-                max_connections: 100,
-                ssl_enabled: false,
-                ssl_cert: None,
-                ssl_key: None,
-                graphql_allow_raw_where: false,
-            },
-            auth: AuthConfig { method: "trust".to_string(), password_file: None },
-            logging: LoggingConfig { level: "info".to_string(), file: None },
-            http: HttpConfig::default(),
-            observability: ObservabilityConfig::default(),
-            subscriptions: SubscriptionConfig::default(),
-            replication: ReplicationConfig::default(),
+            host: "0.0.0.0".to_string(),
+            port: 5432,
+            max_connections: 100,
+            ssl_enabled: false,
+            ssl_cert: None,
+            ssl_key: None,
+            graphql_allow_raw_where: false,
         }
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { method: "trust".to_string(), password_file: None }
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self { level: "info".to_string(), file: None }
     }
 }
 
@@ -257,15 +380,7 @@ impl Config {
     /// 2. $HOME/.config/vibesql/
     /// 3. /etc/vibesql/
     pub fn load() -> Result<Self> {
-        let config_paths = vec![
-            PathBuf::from("vibesql-server.toml"),
-            dirs::config_dir()
-                .map(|p| p.join("vibesql").join("vibesql-server.toml"))
-                .unwrap_or_default(),
-            PathBuf::from("/etc/vibesql/vibesql-server.toml"),
-        ];
-
-        for path in config_paths {
+        for path in Self::search_paths() {
             if path.exists() {
                 let contents = fs::read_to_string(&path)?;
                 let mut config: Config = toml::from_str(&contents)?;
@@ -276,6 +391,63 @@ impl Config {
 
         // No config file found, return error
         Err(anyhow::anyhow!("No configuration file found"))
+    }
+
+    /// Load the configuration the server binary runs with.
+    ///
+    /// Searches the same locations as [`Config::load`]. When no file exists
+    /// the defaults are used (with environment overrides applied, so e.g.
+    /// `VIBESQL_STORAGE_DATA_DIR` works without a file); the returned flag is
+    /// `false` in that case. A file that exists but cannot be read or parsed
+    /// is an **error**, never a silent fallback to defaults: falling back
+    /// would, for instance, quietly turn a durable `[storage]` deployment into
+    /// an in-memory one.
+    pub fn load_or_default() -> Result<(Self, bool)> {
+        for path in Self::search_paths() {
+            if path.exists() {
+                return Self::load_from(&path)
+                    .map(|config| (config, true))
+                    .map_err(|e| anyhow::anyhow!("invalid config file {}: {e}", path.display()));
+            }
+        }
+        let mut config = Config::default();
+        config.apply_env_overrides();
+        Ok((config, false))
+    }
+
+    fn search_paths() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("vibesql-server.toml"),
+            dirs::config_dir()
+                .map(|p| p.join("vibesql").join("vibesql-server.toml"))
+                .unwrap_or_default(),
+            PathBuf::from("/etc/vibesql/vibesql-server.toml"),
+        ]
+    }
+
+    /// Reject invalid or ambiguous combinations before anything starts.
+    pub fn validate(&self) -> Result<()> {
+        let storage = &self.storage;
+        if storage.is_durable() && self.replication.enabled {
+            return Err(anyhow::anyhow!(
+                "[storage] data_dir (durable standalone mode) and [replication] enabled = true \
+                 are mutually exclusive: replicated mode persists through \
+                 [replication] data_dir. Unset one of them."
+            ));
+        }
+        if !storage.is_durable() && !storage.databases.is_empty() {
+            return Err(anyhow::anyhow!(
+                "[storage] databases is set but [storage] data_dir is not: the database \
+                 allow-list only applies to durable mode"
+            ));
+        }
+        if storage.is_durable() {
+            storage.durability_mode()?;
+            for name in &storage.databases {
+                crate::persistence::validate_database_name(name)?;
+            }
+        }
+        Ok(())
     }
 
     /// Load configuration from specific file
@@ -324,6 +496,12 @@ impl Config {
     /// | `VIBESQL_REPLICATION_STALENESS_BEACON_MS` | `replication.staleness_beacon_ms` |
     /// | `VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY` | `replication.linearizable_read_policy` |
     /// | `VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS` | `replication.lease_read_safety_margin_ms` |
+    /// | `VIBESQL_STORAGE_DATA_DIR` | `storage.data_dir` (empty value unsets it) |
+    /// | `VIBESQL_STORAGE_DURABILITY` | `storage.durability` (validated at startup) |
+    /// | `VIBESQL_STORAGE_CHECKPOINT_INTERVAL_SECS` | `storage.checkpoint_interval_secs` |
+    /// | `VIBESQL_STORAGE_KEEP_CHECKPOINTS` | `storage.keep_checkpoints` |
+    /// | `VIBESQL_STORAGE_RECOVER_FALLBACK` | `storage.recover_fallback` |
+    /// | `VIBESQL_STORAGE_DATABASES` | `storage.databases` (comma-separated) |
     pub fn apply_env_overrides(&mut self) {
         // Server configuration
         if let Ok(val) = env::var("VIBESQL_SERVER_HOST") {
@@ -454,6 +632,34 @@ impl Config {
             if let Ok(ms) = val.parse() {
                 self.replication.lease_read_safety_margin_ms = Some(ms);
             }
+        }
+
+        // Durable standalone storage (#6773)
+        if let Ok(val) = env::var("VIBESQL_STORAGE_DATA_DIR") {
+            let val = val.trim();
+            self.storage.data_dir = (!val.is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Ok(val) = env::var("VIBESQL_STORAGE_DURABILITY") {
+            // Kept verbatim: an invalid value fails `validate()` at startup
+            // instead of silently keeping the configured mode.
+            self.storage.durability = val;
+        }
+        if let Ok(val) = env::var("VIBESQL_STORAGE_CHECKPOINT_INTERVAL_SECS") {
+            if let Ok(secs) = val.parse() {
+                self.storage.checkpoint_interval_secs = secs;
+            }
+        }
+        if let Ok(val) = env::var("VIBESQL_STORAGE_KEEP_CHECKPOINTS") {
+            if let Ok(keep) = val.parse() {
+                self.storage.keep_checkpoints = keep;
+            }
+        }
+        if let Ok(val) = env::var("VIBESQL_STORAGE_RECOVER_FALLBACK") {
+            self.storage.recover_fallback = parse_bool(&val);
+        }
+        if let Ok(val) = env::var("VIBESQL_STORAGE_DATABASES") {
+            self.storage.databases =
+                val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
     }
 }
@@ -616,6 +822,149 @@ lease_read_safety_margin_ms = 150
 
         env::remove_var("VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY");
         env::remove_var("VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS");
+    }
+
+    const MINIMAL_TOML: &str = r#"
+[server]
+host = "0.0.0.0"
+port = 5432
+max_connections = 100
+ssl_enabled = false
+
+[auth]
+method = "trust"
+
+[logging]
+level = "info"
+"#;
+
+    #[test]
+    fn test_storage_defaults_to_in_memory() {
+        let config = Config::default();
+        assert!(!config.storage.is_durable());
+        assert_eq!(config.storage.durability, "durable");
+        assert_eq!(config.storage.checkpoint_interval_secs, 60);
+        assert_eq!(config.storage.keep_checkpoints, 2);
+        config.validate().unwrap();
+
+        let config: Config = toml::from_str(MINIMAL_TOML).unwrap();
+        assert!(!config.storage.is_durable());
+        config.validate().unwrap();
+    }
+
+    /// The documented `[storage]`-only snippet is a complete config file
+    /// (#6773 review): every other section defaults when absent.
+    #[test]
+    fn test_storage_only_config_file_parses() {
+        let config: Config =
+            toml::from_str("[storage]\ndata_dir = \"/var/lib/vibesql\"\n").unwrap();
+        assert_eq!(config.storage.data_dir, Some(PathBuf::from("/var/lib/vibesql")));
+        assert_eq!(config.server.port, 5432);
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.auth.method, "trust");
+        assert_eq!(config.logging.level, "info");
+        config.validate().unwrap();
+
+        // Partial sections fill in the rest too.
+        let config: Config = toml::from_str("[server]\nport = 6543\n").unwrap();
+        assert_eq!(config.server.port, 6543);
+        assert_eq!(config.server.max_connections, 100);
+        assert!(toml::from_str::<Config>("").is_ok());
+    }
+
+    #[test]
+    fn test_storage_from_toml() {
+        let toml_str = format!(
+            "{MINIMAL_TOML}\n[storage]\ndata_dir = \"/var/lib/vibesql\"\ndurability = \"lazy\"\n\
+             checkpoint_interval_secs = 5\nkeep_checkpoints = 3\ndatabases = [\"app\", \"audit_log\"]\n"
+        );
+        let config: Config = toml::from_str(&toml_str).unwrap();
+        assert_eq!(config.storage.data_dir, Some(PathBuf::from("/var/lib/vibesql")));
+        assert_eq!(
+            config.storage.durability_mode().unwrap(),
+            vibesql_storage::wal::DurabilityMode::Lazy
+        );
+        assert_eq!(config.storage.checkpoint_interval_secs, 5);
+        assert_eq!(config.storage.keep_checkpoints, 3);
+        assert_eq!(config.storage.databases, vec!["app", "audit_log"]);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_storage_and_replication_are_mutually_exclusive() {
+        let mut config = Config::default();
+        config.storage.data_dir = Some(PathBuf::from("/tmp/x"));
+        config.replication.enabled = true;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        // Replication alone keeps validating exactly as before.
+        config.storage.data_dir = None;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_storage_rejects_invalid_values() {
+        let mut config = Config::default();
+        config.storage.data_dir = Some(PathBuf::from("/tmp/x"));
+        for bad in ["volatile", "paranoid", "fast", ""] {
+            config.storage.durability = bad.to_string();
+            assert!(config.validate().is_err(), "durability {bad:?} must be rejected");
+        }
+        config.storage.durability = "DURABLE".to_string();
+        config.validate().unwrap();
+
+        config.storage.databases = vec!["../etc".to_string()];
+        assert!(config.validate().is_err());
+        config.storage.databases = vec!["App".to_string()];
+        assert!(config.validate().is_err(), "upper case collides on case-insensitive filesystems");
+
+        // An allow-list without a data_dir is a misconfiguration.
+        config.storage.data_dir = None;
+        config.storage.databases = vec!["app".to_string()];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_env_override_storage() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap();
+        let mut config = Config::default();
+
+        env::set_var("VIBESQL_STORAGE_DATA_DIR", "/data/vibesql");
+        env::set_var("VIBESQL_STORAGE_DURABILITY", "lazy");
+        env::set_var("VIBESQL_STORAGE_CHECKPOINT_INTERVAL_SECS", "0");
+        env::set_var("VIBESQL_STORAGE_KEEP_CHECKPOINTS", "4");
+        env::set_var("VIBESQL_STORAGE_RECOVER_FALLBACK", "true");
+        env::set_var("VIBESQL_STORAGE_DATABASES", "app, other ,");
+        config.apply_env_overrides();
+        assert_eq!(config.storage.data_dir, Some(PathBuf::from("/data/vibesql")));
+        assert_eq!(config.storage.durability, "lazy");
+        assert_eq!(config.storage.checkpoint_interval_secs, 0);
+        assert_eq!(config.storage.keep_checkpoints, 4);
+        assert!(config.storage.recover_fallback);
+        assert_eq!(config.storage.databases, vec!["app", "other"]);
+        config.validate().unwrap();
+
+        // An empty data dir override unsets durable mode; a bad durability
+        // value is kept so startup validation rejects it.
+        env::set_var("VIBESQL_STORAGE_DATA_DIR", "");
+        env::set_var("VIBESQL_STORAGE_DURABILITY", "sometimes");
+        env::remove_var("VIBESQL_STORAGE_DATABASES");
+        config.storage.databases.clear();
+        config.apply_env_overrides();
+        assert_eq!(config.storage.data_dir, None);
+        config.storage.data_dir = Some(PathBuf::from("/data/vibesql"));
+        assert!(config.validate().is_err());
+
+        for var in [
+            "VIBESQL_STORAGE_DATA_DIR",
+            "VIBESQL_STORAGE_DURABILITY",
+            "VIBESQL_STORAGE_CHECKPOINT_INTERVAL_SECS",
+            "VIBESQL_STORAGE_KEEP_CHECKPOINTS",
+            "VIBESQL_STORAGE_RECOVER_FALLBACK",
+        ] {
+            env::remove_var(var);
+        }
     }
 
     #[test]

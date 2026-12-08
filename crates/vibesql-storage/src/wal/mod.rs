@@ -76,6 +76,8 @@ pub(crate) mod durable_fs;
 pub mod engine;
 pub mod entry;
 pub mod format;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lifecycle;
 pub mod reader;
 pub mod recovery;
 pub mod scheduler;
@@ -97,6 +99,11 @@ pub use entry::{
     WalTableRow,
 };
 pub use format::{WalHeader, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION};
+#[cfg(not(target_arch = "wasm32"))]
+pub use lifecycle::{
+    CheckpointOutcome, WalLifecycle, WalOpenOptions, WalOpenReport, WalPaths,
+    CANONICAL_DB_EXTENSION,
+};
 pub use reader::{find_recovery_point, ReadResult, RecoveryInfo, WalIterator, WalReader};
 pub use recovery::{
     needs_recovery, recover, RecoveryConfig, RecoveryManager, RecoveryStats, SkippedCheckpoint,

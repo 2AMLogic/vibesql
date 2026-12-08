@@ -21,7 +21,10 @@ async fn app() -> Router {
     registry
         .register_database(crate::http::DEFAULT_DATABASE_NAME, vibesql_storage::Database::new())
         .await;
-    let db = registry.get_or_create(crate::http::DEFAULT_DATABASE_NAME).await;
+    let db = registry
+        .get_or_create(crate::http::DEFAULT_DATABASE_NAME)
+        .await
+        .expect("open default database");
     let memory_config =
         BlobStorageConfig { backend: "memory".to_string(), config: serde_json::json!({}) };
     create_http_router_with_storage_config(

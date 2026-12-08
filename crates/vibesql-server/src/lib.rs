@@ -8,6 +8,7 @@ pub mod config;
 pub mod connection;
 pub mod http;
 pub mod observability;
+pub mod persistence;
 pub mod protocol;
 pub mod registry;
 pub mod replication;

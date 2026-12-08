@@ -2,17 +2,37 @@
 //!
 //! This module provides a registry that maps database names to shared database
 //! instances, allowing multiple connections to the same database to share data.
+//!
+//! In durable standalone mode ([`DatabaseRegistry::with_persistence`], #6773)
+//! every database is opened from `[storage] data_dir` (recovered from its
+//! checkpoint + WAL) on first use instead of being created empty in memory.
+//! Opening can fail — an invalid or disallowed name, a locked or unreadable
+//! database — so [`DatabaseRegistry::get_or_create`] returns a `Result`: a
+//! durable server never silently serves a volatile database.
 
 use std::{collections::HashMap, sync::Arc};
 
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 // Re-export SharedDatabase from executor for backwards compatibility
 pub use vibesql_executor::SharedDatabase;
 use vibesql_storage::Database;
 
+use crate::persistence::PersistentStore;
+
 /// Type alias for the raw Arc<RwLock<Database>> type.
 /// This maintains backwards compatibility with code that expects this type.
 pub type SharedDatabaseArc = Arc<RwLock<Database>>;
+
+/// Why the registry could not provide a database.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    /// The name is not valid for, or not served by, this durable server.
+    #[error("{0}")]
+    InvalidName(String),
+    /// Opening / recovering the database from disk failed.
+    #[error("cannot open database {name:?}: {message}")]
+    Open { name: String, message: String },
+}
 
 /// Registry managing shared database instances.
 ///
@@ -22,48 +42,137 @@ pub type SharedDatabaseArc = Arc<RwLock<Database>>;
 #[derive(Clone)]
 pub struct DatabaseRegistry {
     databases: Arc<RwLock<HashMap<String, SharedDatabase>>>,
+    /// Per-name in-flight creation slots. Creating (in durable mode:
+    /// recovering) a database happens in its slot, never under the
+    /// `databases` lock, so a slow recovery blocks only requests for that
+    /// same name.
+    opening: Arc<std::sync::Mutex<HashMap<String, Arc<OnceCell<SharedDatabase>>>>>,
+    /// `Some` in durable standalone mode: databases are file-backed.
+    persistence: Option<Arc<PersistentStore>>,
 }
 
 impl DatabaseRegistry {
-    /// Create a new empty database registry.
+    /// Create a new empty, in-memory database registry.
     pub fn new() -> Self {
-        Self { databases: Arc::new(RwLock::new(HashMap::new())) }
+        Self::build(None)
+    }
+
+    /// Create a registry whose databases are durable, file-backed databases
+    /// under `store`'s data directory (#6773).
+    pub fn with_persistence(store: Arc<PersistentStore>) -> Self {
+        Self::build(Some(store))
+    }
+
+    fn build(persistence: Option<Arc<PersistentStore>>) -> Self {
+        Self {
+            databases: Arc::new(RwLock::new(HashMap::new())),
+            opening: Arc::default(),
+            persistence,
+        }
+    }
+
+    /// The durable store, when this registry is file-backed.
+    pub fn persistence(&self) -> Option<&Arc<PersistentStore>> {
+        self.persistence.as_ref()
     }
 
     /// Get or create a shared database instance for the given name.
     ///
     /// If a database with the given name already exists, returns a clone of
-    /// its shared handle. Otherwise, creates a new database and returns it.
-    pub async fn get_or_create(&self, name: &str) -> SharedDatabase {
-        // First try read lock to check if database exists
-        {
-            let databases = self.databases.read().await;
-            if let Some(db) = databases.get(name) {
-                return db.clone();
-            }
+    /// its shared handle. Otherwise creates it: empty and in memory for an
+    /// in-memory registry (never fails), or recovered from disk for a durable
+    /// registry (fails for an invalid/disallowed name or an open error).
+    pub async fn get_or_create(&self, name: &str) -> Result<SharedDatabase, RegistryError> {
+        self.get_or_create_with(name, |_| ()).await.map(|(db, _)| db)
+    }
+
+    /// Like [`DatabaseRegistry::get_or_create`], running `prepare` on the
+    /// database before it is shared when (and only when) this call creates
+    /// it; its result is returned as `Some`.
+    ///
+    /// Concurrency (#6773 review): the registry-wide lock is held only for map
+    /// lookups and inserts, never across a (possibly slow) durable recovery.
+    /// Concurrent requests for the same new name share one in-flight slot;
+    /// requests for other names are unaffected. The creation runs on a
+    /// detached task, so a requester that is cancelled (e.g. an HTTP client
+    /// that gave up) does not abandon it: it completes, registers the
+    /// database, and keeps its file lock *owned by the registry* — the next
+    /// request finds it instead of failing with "locked by another process".
+    pub async fn get_or_create_with<T, F>(
+        &self,
+        name: &str,
+        prepare: F,
+    ) -> Result<(SharedDatabase, Option<T>), RegistryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> T + Send + 'static,
+    {
+        if let Some(db) = self.databases.read().await.get(name) {
+            return Ok((db.clone(), None));
+        }
+        if let Some(store) = &self.persistence {
+            store.check_name(name).map_err(|e| RegistryError::InvalidName(e.to_string()))?;
         }
 
-        // Need to create - acquire write lock
-        let mut databases = self.databases.write().await;
+        let slot = Arc::clone(
+            self.opening
+                .lock()
+                .expect("registry slots poisoned")
+                .entry(name.to_string())
+                .or_default(),
+        );
+        let registry = self.clone();
+        let owned_name = name.to_string();
+        let task = tokio::spawn(async move {
+            let mut prepared = None;
+            let db = slot
+                .get_or_try_init(|| async {
+                    let db =
+                        registry.create(&owned_name, |db| prepared = Some(prepare(db))).await?;
+                    registry.databases.write().await.insert(owned_name.clone(), db.clone());
+                    Ok::<_, RegistryError>(db)
+                })
+                .await?
+                .clone();
+            Ok((db, prepared))
+        });
+        task.await.map_err(|e| RegistryError::Open {
+            name: name.to_string(),
+            message: format!("database creation task failed: {e}"),
+        })?
+    }
 
-        // Double-check after acquiring write lock (another task may have created it)
-        if let Some(db) = databases.get(name) {
-            return db.clone();
-        }
-
-        // Create new database
-        let db = SharedDatabase::new(Database::new());
-        databases.insert(name.to_string(), db.clone());
-        db
+    /// Create database `name` (in durable mode: lock and recover it).
+    async fn create(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&mut Database),
+    ) -> Result<SharedDatabase, RegistryError> {
+        let Some(store) = &self.persistence else {
+            let mut database = Database::new();
+            prepare(&mut database);
+            return Ok(SharedDatabase::new(database));
+        };
+        let open_store = Arc::clone(store);
+        let open_name = name.to_string();
+        let open_error = |message: String| RegistryError::Open { name: name.to_string(), message };
+        let (mut database, files) =
+            tokio::task::spawn_blocking(move || open_store.open_database(&open_name))
+                .await
+                .map_err(|e| open_error(e.to_string()))?
+                .map_err(|e| open_error(format!("{e:#}")))?;
+        prepare(&mut database);
+        let db = SharedDatabase::new(database);
+        store.track(name, db.clone(), files).await;
+        Ok(db)
     }
 
     /// Get or create a shared database instance and return the raw Arc type.
     ///
     /// This is provided for backwards compatibility with code that expects
     /// the raw `Arc<RwLock<Database>>` type.
-    pub async fn get_or_create_arc(&self, name: &str) -> SharedDatabaseArc {
-        let db = self.get_or_create(name).await;
-        db.into_inner()
+    pub async fn get_or_create_arc(&self, name: &str) -> Result<SharedDatabaseArc, RegistryError> {
+        Ok(self.get_or_create(name).await?.into_inner())
     }
 
     /// Get a shared database instance if it exists.
@@ -89,11 +198,17 @@ impl DatabaseRegistry {
         databases.len()
     }
 
-    /// Register a pre-built database instance.
+    /// Register a pre-built (in-memory) database instance.
     ///
     /// This is useful for benchmarks where the database is pre-loaded with data
-    /// before starting the server.
+    /// before starting the server. Not for durable registries: a registered
+    /// database is not file-backed, so durable startup goes through
+    /// [`DatabaseRegistry::get_or_create_with`] instead.
     pub async fn register_database(&self, name: &str, db: Database) {
+        debug_assert!(
+            self.persistence.is_none(),
+            "register_database would add a volatile database to a durable registry"
+        );
         let mut databases = self.databases.write().await;
         databases.insert(name.to_string(), SharedDatabase::new(db));
     }
@@ -109,15 +224,86 @@ impl Default for DatabaseRegistry {
 mod tests {
     use super::*;
 
+    fn durable_registry(dir: &std::path::Path) -> DatabaseRegistry {
+        let config = crate::config::StorageConfig {
+            data_dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        };
+        DatabaseRegistry::with_persistence(
+            crate::persistence::PersistentStore::new(&config).unwrap(),
+        )
+    }
+
+    /// Concurrent first requests for one durable name share a single open
+    /// (a second open would fail on the file lock).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_concurrent_durable_opens_share_one_instance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry = durable_registry(dir.path());
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = registry.clone();
+                tokio::spawn(async move { registry.get_or_create("app").await.unwrap() })
+            })
+            .collect();
+        let mut dbs = Vec::new();
+        for open in opens {
+            dbs.push(open.await.unwrap());
+        }
+        assert!(dbs.iter().all(|db| Arc::ptr_eq(db.as_arc(), dbs[0].as_arc())));
+    }
+
+    /// A requester cancelled mid-open must not strand the open (and its file
+    /// lock): the next request gets the database, not "locked".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cancelled_open_does_not_strand_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry = durable_registry(dir.path());
+        for _ in 0..20 {
+            let r = registry.clone();
+            let requester = tokio::spawn(async move { r.get_or_create("app").await });
+            tokio::task::yield_now().await;
+            requester.abort();
+            let _ = requester.await;
+        }
+        registry.get_or_create("app").await.expect("must not be locked by a stranded open");
+        assert!(registry.get_or_create("Bad").await.is_err());
+    }
+
+    /// A slow open of one name does not block requests for another: the
+    /// registry lock is not held across the open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_open_in_flight_does_not_block_other_names() {
+        let registry = DatabaseRegistry::new();
+        registry.get_or_create("ready").await.unwrap();
+        let slow = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .get_or_create_with("slow", |_| {
+                        std::thread::sleep(std::time::Duration::from_millis(500))
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        registry.get_or_create("ready").await.unwrap();
+        registry.get_or_create("other").await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
+        slow.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_get_or_create_new_database() {
         let registry = DatabaseRegistry::new();
 
-        let db1 = registry.get_or_create("testdb").await;
+        let db1 = registry.get_or_create("testdb").await.unwrap();
         assert_eq!(registry.database_count().await, 1);
 
         // Same name should return the same database
-        let db2 = registry.get_or_create("testdb").await;
+        let db2 = registry.get_or_create("testdb").await.unwrap();
         assert_eq!(registry.database_count().await, 1);
 
         // Verify they point to the same database
@@ -128,8 +314,8 @@ mod tests {
     async fn test_different_databases() {
         let registry = DatabaseRegistry::new();
 
-        let db1 = registry.get_or_create("db1").await;
-        let db2 = registry.get_or_create("db2").await;
+        let db1 = registry.get_or_create("db1").await.unwrap();
+        let db2 = registry.get_or_create("db2").await.unwrap();
 
         assert_eq!(registry.database_count().await, 2);
         assert!(!Arc::ptr_eq(db1.as_arc(), db2.as_arc()));
@@ -140,8 +326,8 @@ mod tests {
         let registry = DatabaseRegistry::new();
 
         // Simulate two connections to the same database
-        let db1 = registry.get_or_create("shared").await;
-        let db2 = registry.get_or_create("shared").await;
+        let db1 = registry.get_or_create("shared").await.unwrap();
+        let db2 = registry.get_or_create("shared").await.unwrap();
 
         // Create a table through first "connection"
         {
@@ -168,9 +354,9 @@ mod tests {
     async fn test_list_databases() {
         let registry = DatabaseRegistry::new();
 
-        registry.get_or_create("alpha").await;
-        registry.get_or_create("beta").await;
-        registry.get_or_create("gamma").await;
+        registry.get_or_create("alpha").await.unwrap();
+        registry.get_or_create("beta").await.unwrap();
+        registry.get_or_create("gamma").await.unwrap();
 
         let names = registry.list_databases().await;
         assert_eq!(names.len(), 3);
@@ -182,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn test_concurrent_query_on_shared_db() {
         let registry = DatabaseRegistry::new();
-        let db = registry.get_or_create("testdb").await;
+        let db = registry.get_or_create("testdb").await.unwrap();
 
         // Setup: create table and insert data
         {

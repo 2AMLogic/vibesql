@@ -131,6 +131,14 @@ pub struct Session {
     /// Replicated-mode state (#5383): `Some` when this session routes
     /// statements through consensus instead of the local executor.
     replication: Option<ReplicatedSessionState>,
+    /// Cached WAL engine of `db` for the per-statement durability barrier
+    /// (#6773): `None` until first looked up, then `Some(None)` for an
+    /// in-memory database. A database's engine never changes once shared.
+    wal_engine: Option<Option<Arc<vibesql_storage::wal::PersistenceEngine>>>,
+    /// Stateless sessions (one per HTTP request, #6773 review) reject
+    /// transaction control: the session ends with the request, so a `BEGIN`
+    /// would leave the database's (shared) transaction open forever.
+    stateless: bool,
 }
 
 /// Simplified execution result for wire protocol
@@ -279,6 +287,8 @@ impl Session {
             cursors: CursorStore::new(),
             txn_manager: SessionTransactionManager::new(),
             replication: None,
+            wal_engine: None,
+            stateless: false,
         }
     }
 
@@ -307,6 +317,30 @@ impl Session {
             open_txn: None,
         });
         session
+    }
+
+    /// Mark this session as stateless (one HTTP request): transaction control
+    /// statements are rejected instead of leaving a transaction open after
+    /// the request ends. Replicated sessions are unaffected (they buffer
+    /// transactions in session state, never in the shared database).
+    pub fn stateless(mut self) -> Self {
+        self.stateless = true;
+        self
+    }
+
+    /// End the session: roll back a transaction it left open.
+    ///
+    /// The storage layer has one transaction context per database, so a
+    /// transaction abandoned by a disconnected client would otherwise stay
+    /// open, swallowing every later write and blocking checkpoints. Called by
+    /// the pgwire handler when a connection ends (cleanly or not); `Drop`
+    /// covers any other path.
+    pub async fn close(&mut self) {
+        if self.replication.is_some() || !self.txn_manager.in_transaction() {
+            return;
+        }
+        let _ = self.txn_manager.rollback();
+        rollback_abandoned_transaction(&self.db).await;
     }
 
     /// Whether this session routes statements through consensus.
@@ -350,6 +384,8 @@ impl Session {
             cursors: CursorStore::new(),
             txn_manager: SessionTransactionManager::new(),
             replication: None,
+            wal_engine: None,
+            stateless: false,
         }
     }
 
@@ -397,6 +433,14 @@ impl Session {
         // SQL text in hand (the consensus propose path replicates SQL).
         if self.replication.is_some() {
             return self.execute_replicated(sql, prepared.statement()).await;
+        }
+
+        if self.stateless && is_transaction_control(prepared.statement()) {
+            return Err(anyhow::anyhow!(
+                "transaction control (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE) is not supported \
+                 over the stateless HTTP API: each request is its own autocommit statement. \
+                 Use a PostgreSQL wire-protocol connection for multi-statement transactions"
+            ));
         }
 
         // For non-parameterized queries, execute directly from cached AST
@@ -1080,11 +1124,61 @@ impl Session {
         }
     }
 
+    /// Execute a parsed statement, then make it durable before it is
+    /// acknowledged.
+    ///
+    /// For a durable (WAL-backed) database (#6773), a statement that may have
+    /// written and leaves the session outside an explicit transaction
+    /// (autocommit statements, `COMMIT`, the outermost `RELEASE`) is not
+    /// reported as successful until a WAL durability barrier covering it has
+    /// succeeded. The barrier runs after the database lock is released — it
+    /// is queued behind this statement's WAL entries, so it still covers them
+    /// — letting concurrent writers share one fsync. For an in-memory
+    /// database the barrier is a no-op.
+    async fn execute_statement(
+        &mut self,
+        statement: &vibesql_ast::Statement,
+    ) -> Result<ExecutionResult> {
+        let result = self.execute_statement_inner(statement).await?;
+        if statement_may_write(statement) && !self.txn_manager.in_transaction() {
+            self.durability_barrier().await?;
+        }
+        Ok(result)
+    }
+
+    /// Wait until every WAL entry emitted so far is durable per the
+    /// database's durability mode (no-op without a WAL).
+    async fn durability_barrier(&mut self) -> Result<()> {
+        let engine = match &self.wal_engine {
+            Some(engine) => engine.clone(),
+            None => {
+                let engine = self.db.read().await.persistence_engine_handle();
+                self.wal_engine = Some(engine.clone());
+                engine
+            }
+        };
+        if let Some(engine) = engine {
+            // SQLSTATE 58030 (io_error): HTTP maps a structured error to 500
+            // and pgwire carries the code, so a client never mistakes this
+            // for a rejected statement — it was applied in memory, but its
+            // durability is unknown.
+            crate::persistence::durability_barrier(engine).await.map_err(|e| {
+                SqlError::new(
+                    crate::persistence::SQLSTATE_IO_ERROR,
+                    format!(
+                        "the statement was applied but could not be made durable in the WAL: {e}"
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Execute a parsed statement
     ///
     /// This method uses read locks for SELECT queries to enable concurrent execution,
     /// and write locks for mutations (INSERT/UPDATE/DELETE/DDL) to ensure data integrity.
-    async fn execute_statement(
+    async fn execute_statement_inner(
         &mut self,
         statement: &vibesql_ast::Statement,
     ) -> Result<ExecutionResult> {
@@ -1127,7 +1221,7 @@ impl Session {
 
             // Write operations require exclusive write lock
             Statement::Insert(insert_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let affected = vibesql_executor::InsertExecutor::execute(&mut db, insert_stmt)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1138,7 +1232,7 @@ impl Session {
             }
 
             Statement::Update(update_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let affected = vibesql_executor::UpdateExecutor::execute(update_stmt, &mut db)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1149,7 +1243,7 @@ impl Session {
             }
 
             Statement::Delete(delete_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let affected = vibesql_executor::DeleteExecutor::execute(delete_stmt, &mut db)?;
                 // Track changes count for changes() and total_changes() functions
                 db.set_last_changes_count(affected);
@@ -1161,25 +1255,25 @@ impl Session {
 
             // DDL operations require exclusive write lock
             Statement::CreateTable(create_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::CreateTableExecutor::execute(create_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateTable)
             }
 
             Statement::CreateIndex(index_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::CreateIndexExecutor::execute(index_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateIndex)
             }
 
             Statement::CreateView(view_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::advanced_objects::execute_create_view(view_stmt, &mut db)?;
                 Ok(ExecutionResult::CreateView)
             }
 
             Statement::DropTable(drop_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::DropTableExecutor::execute(drop_stmt, &mut db)?;
                 // Invalidate cache for dropped table
                 self.stmt_cache.invalidate_table(&drop_stmt.table_name);
@@ -1187,20 +1281,20 @@ impl Session {
             }
 
             Statement::DropIndex(drop_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::DropIndexExecutor::execute(drop_stmt, &mut db)?;
                 Ok(ExecutionResult::DropIndex)
             }
 
             Statement::DropView(drop_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 vibesql_executor::advanced_objects::execute_drop_view(drop_stmt, &mut db)?;
                 Ok(ExecutionResult::DropView)
             }
 
             // ANALYZE updates statistics, requires write lock
             Statement::Analyze(analyze_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let message = vibesql_executor::AnalyzeExecutor::execute(analyze_stmt, &mut db)?;
                 // Extract table count from message - the executor returns a message like
                 // "ANALYZE completed - N table(s) analyzed"
@@ -1216,7 +1310,7 @@ impl Session {
                 if vacuum_stmt.into_file.is_some() {
                     return Err(anyhow::anyhow!("VACUUM INTO is not supported in VibeSQL"));
                 }
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let _reclaimed = db.vacuum_mvcc().map_err(|e| anyhow::anyhow!("{}", e))?;
                 Ok(ExecutionResult::Other { message: "VACUUM".to_string() })
             }
@@ -1258,7 +1352,7 @@ impl Session {
             // `txn_manager.sync_active` re-syncs the session-level active
             // flag the wire protocol's `ReadyForQuery` status reports.
             Statement::Savepoint(savepoint_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let message = vibesql_executor::SavepointExecutor::execute(savepoint_stmt, &mut db)
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
                 self.txn_manager.sync_active(db.in_transaction());
@@ -1266,7 +1360,7 @@ impl Session {
             }
 
             Statement::RollbackToSavepoint(savepoint_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let message =
                     vibesql_executor::RollbackToSavepointExecutor::execute(savepoint_stmt, &mut db)
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1275,7 +1369,7 @@ impl Session {
             }
 
             Statement::ReleaseSavepoint(release_stmt) => {
-                let mut db = self.db.write().await;
+                let mut db = autocommit_write(&self.db, self.txn_manager.in_transaction()).await?;
                 let message =
                     vibesql_executor::ReleaseSavepointExecutor::execute(release_stmt, &mut db)
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1425,10 +1519,16 @@ impl Session {
         // Track session-level transaction state
         self.txn_manager.begin().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        // Also start transaction in the shared database storage layer
+        // Also start transaction in the shared database storage layer. On
+        // failure (e.g. another session's transaction is open) undo the
+        // session flag: a session that wrongly believes it is in a
+        // transaction would skip its durability barrier and its COMMIT would
+        // commit someone else's transaction.
         let mut db = self.db.write().await;
-        db.begin_transaction()
-            .map_err(|e| anyhow::anyhow!("Failed to begin transaction: {}", e))?;
+        if let Err(e) = db.begin_transaction() {
+            let _ = self.txn_manager.rollback();
+            return Err(anyhow::anyhow!("Failed to begin transaction: {}", e));
+        }
 
         Ok(ExecutionResult::Begin)
     }
@@ -1499,6 +1599,91 @@ impl Session {
 }
 
 /// Extract a string value from a `SET` statement's value expression.
+/// Take the database write lock for a statement of a session.
+///
+/// The storage layer has one transaction context per database. In durable
+/// mode an autocommit write must never be folded into *another* session's
+/// open transaction: it would be acknowledged after its fsync, yet be
+/// discarded by that transaction's ROLLBACK or by crash recovery if the
+/// transaction never commits (#6773 review, #6910). A statement of the session
+/// that owns the open transaction (`in_own_transaction`) proceeds; otherwise
+/// see [`crate::persistence::write_outside_foreign_transaction`]. In-memory
+/// databases keep the historical shared-transaction behavior.
+async fn autocommit_write(
+    db: &SharedDatabase,
+    in_own_transaction: bool,
+) -> Result<tokio::sync::RwLockWriteGuard<'_, vibesql_storage::Database>> {
+    if in_own_transaction {
+        return Ok(db.write().await);
+    }
+    Ok(crate::persistence::write_outside_foreign_transaction(db).await?)
+}
+
+/// Roll back the storage transaction a dropped/closed session left open.
+///
+/// Sound because the storage layer has one transaction context per database
+/// and a second `BEGIN` fails while one is open: until this rollback runs,
+/// no other session can have started a transaction, so the open one is the
+/// abandoned session's.
+async fn rollback_abandoned_transaction(db: &SharedDatabase) {
+    let mut guard = db.write().await;
+    if guard.in_transaction() {
+        match guard.rollback_transaction() {
+            Ok(()) => tracing::info!("rolled back a transaction abandoned by a closed session"),
+            Err(e) => tracing::error!("failed to roll back an abandoned transaction: {e}"),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.replication.is_some() || !self.txn_manager.in_transaction() {
+            return;
+        }
+        // A session dropped with its transaction open (HTTP request ended,
+        // connection task aborted): roll it back on the runtime.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let db = self.db.clone();
+            handle.spawn(async move { rollback_abandoned_transaction(&db).await });
+        } else {
+            tracing::error!("session dropped outside a runtime with an open transaction");
+        }
+    }
+}
+
+/// Transaction-control statements (rejected by stateless sessions).
+fn is_transaction_control(statement: &vibesql_ast::Statement) -> bool {
+    use vibesql_ast::Statement;
+    matches!(
+        statement,
+        Statement::BeginTransaction(_)
+            | Statement::Commit(_)
+            | Statement::Rollback(_)
+            | Statement::Savepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::ReleaseSavepoint(_)
+    )
+}
+
+/// Whether `statement` may emit WAL entries and therefore needs a durability
+/// barrier before it is acknowledged (#6773). Conservative: anything that is
+/// not a known read-only or session-local statement counts as a write.
+fn statement_may_write(statement: &vibesql_ast::Statement) -> bool {
+    use vibesql_ast::Statement;
+    !matches!(
+        statement,
+        Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::Prepare(_)
+            | Statement::Deallocate(_)
+            | Statement::DeclareCursor(_)
+            | Statement::OpenCursor(_)
+            | Statement::Fetch(_)
+            | Statement::CloseCursor(_)
+            | Statement::Pragma(_)
+    )
+}
+
 fn set_value_string(expr: &vibesql_ast::Expression) -> Result<String> {
     match evaluate_expression(expr)? {
         SqlValue::Varchar(s) | SqlValue::Character(s) => Ok(s.to_string()),
@@ -1638,6 +1823,47 @@ mod tests {
         assert_eq!(session.database, "testdb");
         assert_eq!(session.user, "testuser");
         assert!(!session.in_transaction());
+    }
+
+    /// #6773 review: a BEGIN that fails at the storage layer (another
+    /// session's transaction is open) must not leave this session believing
+    /// it is in a transaction.
+    #[tokio::test]
+    async fn test_failed_begin_does_not_mark_session_in_transaction() {
+        let db = create_shared_db();
+        let mut a = Session::new("t".into(), "u".into(), db.clone());
+        let mut b = Session::new("t".into(), "u".into(), db.clone());
+        a.begin_transaction().await.unwrap();
+        assert!(b.begin_transaction().await.is_err());
+        assert!(!b.in_transaction(), "a failed BEGIN must be undone");
+        assert!(b.commit().await.is_err(), "b must not be able to commit a's transaction");
+        assert!(a.in_transaction());
+        a.commit().await.unwrap();
+        b.begin_transaction().await.unwrap();
+        assert!(b.in_transaction());
+    }
+
+    /// Stateless (HTTP) sessions reject transaction control; dropping a
+    /// session with an open transaction rolls it back.
+    #[tokio::test]
+    async fn test_stateless_rejects_txn_control_and_drop_rolls_back() {
+        let db = create_shared_db();
+        let mut http = Session::new("t".into(), "u".into(), db.clone()).stateless();
+        for sql in ["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT s", "RELEASE s"] {
+            assert!(http.execute(sql).await.is_err(), "{sql} must be rejected");
+        }
+        assert!(!db.read().await.in_transaction());
+
+        let mut session = Session::new("t".into(), "u".into(), db.clone());
+        session.execute("BEGIN").await.unwrap();
+        drop(session);
+        for _ in 0..100 {
+            if !db.read().await.in_transaction() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("dropping a session must roll back its open transaction");
     }
 
     #[tokio::test]

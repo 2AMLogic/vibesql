@@ -38,6 +38,18 @@ impl Database {
         // next time `get_table_mut` hands them out (#6892).
     }
 
+    /// A shared handle to the persistence engine, if enabled.
+    ///
+    /// Lets a multi-threaded owner (the durable standalone server, #6773) run
+    /// a durability barrier ([`crate::wal::PersistenceEngine::sync`] /
+    /// [`crate::wal::PersistenceEngine::flush_wait`]) *after* releasing its
+    /// lock on the database: a barrier covers every entry sent before it, and
+    /// entries are sent while the mutation holds the lock, so waiting for the
+    /// I/O outside the lock is still ordered after the caller's own writes.
+    pub fn persistence_engine_handle(&self) -> Option<std::sync::Arc<PersistenceEngine>> {
+        self.persistence_engine.clone()
+    }
+
     /// Check if WAL persistence is enabled
     pub fn persistence_enabled(&self) -> bool {
         self.persistence_engine.is_some()

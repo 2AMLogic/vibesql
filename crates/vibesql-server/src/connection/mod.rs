@@ -201,9 +201,17 @@ impl ConnectionHandler {
         self.startup_handshake().await?;
 
         // Process queries
-        self.process_queries().await?;
+        let result = self.process_queries().await;
 
-        Ok(())
+        // However the connection ended (Terminate, EOF, I/O error), roll
+        // back a transaction it left open: the database's transaction is
+        // shared, so an abandoned one would swallow every later write and
+        // block checkpoints (#6773 review).
+        if let Some(session) = self.session.as_mut() {
+            session.close().await;
+        }
+
+        result
     }
 
     /// Perform the PostgreSQL startup handshake
@@ -264,7 +272,29 @@ impl ConnectionHandler {
                 .await?;
 
                 // Get or create shared database from registry
-                let shared_db = self.database_registry.get_or_create(&database).await;
+                // In durable mode this can fail (invalid/disallowed name,
+                // unreadable database): refuse the connection with a FATAL
+                // error rather than serving a volatile database (#6773).
+                let shared_db = match self.database_registry.get_or_create(&database).await {
+                    Ok(db) => db,
+                    Err(e) => {
+                        // 3D000 invalid_catalog_name / 58030 io_error.
+                        let code = match e {
+                            crate::registry::RegistryError::InvalidName(_) => "3D000",
+                            crate::registry::RegistryError::Open { .. } => "58030",
+                        };
+                        let mut fields = std::collections::HashMap::new();
+                        fields.insert(b'S', "FATAL".to_string());
+                        fields.insert(b'V', "FATAL".to_string());
+                        fields.insert(b'C', code.to_string());
+                        fields.insert(b'M', e.to_string());
+                        crate::protocol::BackendMessage::ErrorResponse { fields }
+                            .encode(&mut self.write_buf);
+                        let _ =
+                            io::flush_write_buffer(&mut self.write_half, &mut self.write_buf).await;
+                        return Err(anyhow::anyhow!("{e}"));
+                    }
+                };
 
                 // Create session with shared database; in replicated
                 // mode the session routes statements through consensus

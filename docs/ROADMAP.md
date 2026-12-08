@@ -40,7 +40,7 @@ See [HISTORY.md](HISTORY.md) for development timeline.
 - CLI loads a database on open and auto-saves on exit (`auto_save = true`); JSON and SQL-dump load/save also supported
 - Write-ahead log engine — writer/reader/checkpoint/scheduler/truncate plus crash recovery (checkpoint + WAL replay with corruption tolerance), exposed via `enable_persistence()` / `sync_persistence()` / `emit_wal_*`. **WAL is on by default** for file-backed CLI databases — an unclean shutdown recovers automatically via checkpoint + WAL replay (DDL and committed DML); opt out with `[database] wal = false`. Shipped across #5698 Phases 1-2 (#5706, #5760), with LSN resume across CLI restarts in #5770.
 - OPFS backend for browser/WASM (Origin Private File System)
-- Server-mode durability runs through the Raft log + MVCC state machine (see Replication & Consensus)
+- Server-mode durability: replicated mode runs through the Raft log + MVCC state machine (see Replication & Consensus); standalone mode persists every database through the same WAL/checkpoint lifecycle as the CLI when `[storage] data_dir` is set (#6773; `durable`/`lazy` acknowledgement modes, periodic + shutdown checkpoints, recovery before serving)
 
 ### MVCC (v0.2.0)
 - Snapshot isolation via `xmin`/`xmax` row stamps (behind `mvcc_enabled` feature)
