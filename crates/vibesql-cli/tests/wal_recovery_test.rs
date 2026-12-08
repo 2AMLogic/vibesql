@@ -1428,3 +1428,224 @@ fn test_unique_index_enforced_after_replayed_dml() {
         "UNIQUE must still be enforced after the post-recovery checkpoint:\n{out}"
     );
 }
+
+// ----------------------------------------------------------------------------
+// SQL UPDATE crash replay (issue #6892)
+// ----------------------------------------------------------------------------
+//
+// Every SQL path that rewrites an existing row must emit `WalOp::Update` so
+// the change survives a crash between the WAL append and the next checkpoint.
+// Before #6892 only `Database::update_row_by_pk` / `update_row_matching`
+// logged updates; the SQL UPDATE executor (and UPSERT, FK cascades, …) wrote
+// straight into the table and the update was silently lost on recovery.
+
+/// Crash after `session2`, then run `probe` in the recovery session and again
+/// after the checkpoint that session writes, asserting every `want` marker is
+/// present and every `reject` marker absent both times.
+#[cfg(unix)]
+fn assert_update_survives_crash(
+    db_name: &str,
+    session1: &str,
+    session2: &str,
+    probe: &str,
+    want: &[&str],
+    reject: &[&str],
+) {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join(db_name);
+    let bin = vibesql_binary();
+
+    let Some(()) = crash_after(bin, &db_path, home.path(), session1, session2) else {
+        return;
+    };
+
+    for when in ["recovery session", "after post-recovery checkpoint"] {
+        let (ok, out) = run_raw_script(bin, &db_path, home.path(), probe);
+        assert!(ok, "{db_name} / {when}: probe must succeed; got:\n{out}");
+        for w in want {
+            assert!(out.contains(w), "{db_name} / {when}: expected `{w}` in:\n{out}");
+        }
+        for r in reject {
+            assert!(!out.contains(r), "{db_name} / {when}: unexpected `{r}` in:\n{out}");
+        }
+    }
+}
+
+/// The exact reproduction from #6892: PK point UPDATE (PK fast path).
+#[cfg(unix)]
+#[test]
+fn test_update_by_pk_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_pk.vbsql",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\nINSERT INTO t VALUES(1,'x');\n\
+         INSERT INTO t VALUES(2,'w');\n",
+        "UPDATE t SET b='y' WHERE a=1;\n",
+        "SELECT '[b' || a || '=' || b || ']' FROM t ORDER BY a;\n",
+        &["[b1=y]", "[b2=w]"],
+        &["[b1=x]"],
+    );
+}
+
+/// Literal assignment to a non-indexed column through the PK: the executor's
+/// "super-fast" in-place column path (`Table::update_column_inplace`), plus an
+/// expression-driven PK update (`Table::update_row_unchecked`).
+#[cfg(unix)]
+#[test]
+fn test_update_fast_paths_survive_crash_replay() {
+    assert_update_survives_crash(
+        "upd_fast.vbsql",
+        "CREATE TABLE t(a INT PRIMARY KEY, b INT, c TEXT);\n\
+         INSERT INTO t VALUES(1,10,'p');\nINSERT INTO t VALUES(2,20,'q');\n",
+        "UPDATE t SET b=11, c='pp' WHERE a=1;\nUPDATE t SET b=b+1 WHERE a=2;\n",
+        "SELECT '[r' || a || '=' || b || ',' || c || ']' FROM t ORDER BY a;\n",
+        &["[r1=11,pp]", "[r2=21,q]"],
+        &["[r1=10", "[r2=20"],
+    );
+}
+
+/// Multi-row UPDATE on a table with no primary key (general scan path).
+#[cfg(unix)]
+#[test]
+fn test_update_without_pk_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_nopk.vbsql",
+        "CREATE TABLE n(k TEXT, v INT);\nINSERT INTO n VALUES('a',1);\n\
+         INSERT INTO n VALUES('b',2);\nINSERT INTO n VALUES('c',3);\n",
+        "UPDATE n SET v=v*10 WHERE v>1;\n",
+        "SELECT '[' || k || '=' || v || ']' FROM n ORDER BY k;\n",
+        &["[a=1]", "[b=20]", "[c=30]"],
+        &["[b=2]", "[c=3]"],
+    );
+}
+
+/// UPDATE of an indexed column (plain + expression index): after replay the
+/// index bodies must reflect the new value and drop the old one (#6891's
+/// rebuild-after-replay).
+#[cfg(unix)]
+#[test]
+fn test_indexed_column_update_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_idx.vbsql",
+        "CREATE TABLE t(a INTEGER, b TEXT);\nCREATE INDEX t_b ON t(b);\n\
+         CREATE INDEX t_lb ON t(lower(b));\nCREATE UNIQUE INDEX t_a ON t(a);\n\
+         INSERT INTO t VALUES(1,'x');\nINSERT INTO t VALUES(2,'w');\n",
+        "UPDATE t SET b='Z' WHERE a=2;\nUPDATE t SET a=5 WHERE b='x';\n",
+        "SELECT '[z=' || a || ']' FROM t WHERE b='Z';\n\
+         SELECT '[lz=' || a || ']' FROM t WHERE lower(b)='z';\n\
+         SELECT '[w=' || a || ']' FROM t WHERE b='w';\n\
+         SELECT '[a5=' || b || ']' FROM t WHERE a=5;\n\
+         SELECT '[a1=' || b || ']' FROM t WHERE a=1;\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n",
+        &["[z=2]", "[lz=2]", "[a5=x]", "[n=2]"],
+        &["[w=", "[a1="],
+    );
+}
+
+/// UPDATE inside an explicit transaction is replayed on COMMIT, while an
+/// UPDATE that was rolled back (whole transaction, or to a savepoint) must not
+/// reappear after recovery.
+#[cfg(unix)]
+#[test]
+fn test_transactional_and_rolled_back_updates_crash_replay() {
+    assert_update_survives_crash(
+        "upd_txn.vbsql",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\nCREATE INDEX t_b ON t(b);\n\
+         INSERT INTO t VALUES(1,'x');\nINSERT INTO t VALUES(2,'w');\n\
+         INSERT INTO t VALUES(3,'v');\n",
+        "BEGIN;\nUPDATE t SET b='committed' WHERE a=1;\nCOMMIT;\n\
+         BEGIN;\nUPDATE t SET b='rolledback' WHERE a=2;\nROLLBACK;\n\
+         BEGIN;\nUPDATE t SET b='kept' WHERE a=3;\nSAVEPOINT s1;\n\
+         UPDATE t SET b='undone' WHERE a=3;\nROLLBACK TO s1;\nCOMMIT;\n",
+        "SELECT '[b' || a || '=' || b || ']' FROM t ORDER BY a;\n\
+         SELECT '[rb=' || a || ']' FROM t WHERE b='rolledback';\n\
+         SELECT '[w=' || a || ']' FROM t WHERE b='w';\n",
+        &["[b1=committed]", "[b2=w]", "[b3=kept]", "[w=2]"],
+        &["rolledback", "undone", "[rb="],
+    );
+}
+
+/// UPDATE with a row trigger (per-row interleaved apply path) and with a
+/// RETURNING subquery (per-row RETURNING path).
+#[cfg(unix)]
+#[test]
+fn test_update_with_trigger_and_returning_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_trig.vbsql",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INT);\nCREATE TABLE log(x INT);\n\
+         CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(new.b); END;\n\
+         INSERT INTO t VALUES(1,1);\nINSERT INTO t VALUES(2,2);\n",
+        "UPDATE t SET b=b+100;\n\
+         UPDATE t SET b=b+1000 WHERE a=1 RETURNING (SELECT count(*) FROM log);\n",
+        "SELECT '[b' || a || '=' || b || ']' FROM t ORDER BY a;\n\
+         SELECT '[log=' || count(*) || ']' FROM log;\n",
+        &["[b1=1101]", "[b2=102]", "[log=3]"],
+        &["[b1=1]", "[b2=2]"],
+    );
+}
+
+/// UPSERT (`INSERT ... ON CONFLICT DO UPDATE`) rewrites the conflicting row
+/// in place.
+#[cfg(unix)]
+#[test]
+fn test_upsert_do_update_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_upsert.vbsql",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c INT);\nCREATE INDEX t_b ON t(b);\n\
+         INSERT INTO t VALUES(1,'x',0);\n",
+        "INSERT INTO t VALUES(1,'y',0) ON CONFLICT(a) DO UPDATE SET b=excluded.b, c=c+1;\n\
+         INSERT INTO t VALUES(2,'n',0) ON CONFLICT(a) DO UPDATE SET b='never';\n",
+        "SELECT '[r' || a || '=' || b || ',' || c || ']' FROM t ORDER BY a;\n\
+         SELECT '[y=' || a || ']' FROM t WHERE b='y';\n\
+         SELECT '[x=' || a || ']' FROM t WHERE b='x';\n",
+        &["[r1=y,1]", "[r2=n,0]", "[y=1]"],
+        &["[x=", "never"],
+    );
+}
+
+/// REPLACE / INSERT OR REPLACE is logged as Delete + Insert (not Update); the
+/// net effect must survive a crash with exactly one row per key.
+#[cfg(unix)]
+#[test]
+fn test_replace_survives_crash_replay() {
+    assert_update_survives_crash(
+        "upd_replace.vbsql",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\nCREATE UNIQUE INDEX t_b ON t(b);\n\
+         INSERT INTO t VALUES(1,'x');\nINSERT INTO t VALUES(2,'w');\n",
+        "REPLACE INTO t VALUES(1,'y');\nINSERT OR REPLACE INTO t VALUES(3,'w');\n",
+        "SELECT '[r' || a || '=' || b || ']' FROM t ORDER BY a;\n\
+         SELECT '[n=' || count(*) || ']' FROM t;\n\
+         SELECT '[w=' || a || ']' FROM t WHERE b='w';\n",
+        &["[r1=y]", "[r3=w]", "[n=2]", "[w=3]"],
+        &["[r1=x]", "[r2="],
+    );
+}
+
+/// Foreign-key ON UPDATE CASCADE / SET NULL / SET DEFAULT rewrite child rows,
+/// and ON DELETE SET NULL rewrites them on a parent delete.
+#[cfg(unix)]
+#[test]
+fn test_fk_update_actions_survive_crash_replay() {
+    assert_update_survives_crash(
+        "upd_fk.vbsql",
+        "PRAGMA foreign_keys=ON;\n\
+         CREATE TABLE p(id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE cc(id INT, pid INT REFERENCES p(id) ON UPDATE CASCADE);\n\
+         CREATE TABLE cn(id INT, pid INT REFERENCES p(id) ON UPDATE SET NULL);\n\
+         CREATE TABLE cd(id INT, pid INT DEFAULT 9 REFERENCES p(id) ON UPDATE SET DEFAULT);\n\
+         CREATE TABLE cx(id INT, pid INT REFERENCES p(id) ON DELETE SET NULL);\n\
+         INSERT INTO p VALUES(1);\nINSERT INTO p VALUES(2);\nINSERT INTO p VALUES(3);\n\
+         INSERT INTO p VALUES(4);\nINSERT INTO p VALUES(9);\n\
+         INSERT INTO cc VALUES(1,1);\nINSERT INTO cn VALUES(1,2);\n\
+         INSERT INTO cd VALUES(1,3);\nINSERT INTO cx VALUES(1,4);\n",
+        "PRAGMA foreign_keys=ON;\n\
+         UPDATE p SET id=11 WHERE id=1;\nUPDATE p SET id=12 WHERE id=2;\n\
+         UPDATE p SET id=13 WHERE id=3;\nDELETE FROM p WHERE id=4;\n",
+        "SELECT '[cc=' || pid || ']' FROM cc;\n\
+         SELECT '[cn=' || coalesce(pid,'null') || ']' FROM cn;\n\
+         SELECT '[cd=' || pid || ']' FROM cd;\n\
+         SELECT '[cx=' || coalesce(pid,'null') || ']' FROM cx;\n\
+         SELECT '[p=' || group_concat(id) || ']' FROM (SELECT id FROM p ORDER BY id);\n",
+        &["[cc=11]", "[cn=null]", "[cd=9]", "[cx=null]", "[p=9,11,12,13]"],
+        &["[cc=1]", "[cn=2]", "[cd=3]", "[cx=4]"],
+    );
+}

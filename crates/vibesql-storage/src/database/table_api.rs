@@ -298,6 +298,61 @@ impl Database {
     /// SQLite Compatibility: The "temp" schema name is mapped to the session's
     /// temp schema, allowing `temp.tablename` syntax.
     pub fn get_table_mut(&mut self, name: &str) -> Option<&mut Table> {
+        let key = self.resolve_table_key_for_write(name)?;
+        self.sync_table_wal_hook(&key);
+        self.tables.get_mut(&key)
+    }
+
+    /// Like [`Self::get_table_mut`], but with the table's WAL update hook
+    /// cleared, so row updates made through the returned reference are NOT
+    /// logged. Only for crash-recovery replay, which must not re-log the
+    /// operations it is replaying (#6892).
+    pub(crate) fn get_table_mut_unlogged(&mut self, name: &str) -> Option<&mut Table> {
+        let key = self.resolve_table_key_for_write(name)?;
+        let table = self.tables.get_mut(&key)?;
+        table.set_wal_hook(None);
+        Some(table)
+    }
+
+    /// Install, refresh, or clear the WAL update hook on table `key` (#6892).
+    ///
+    /// This is what makes `Table::update_row*` / `update_column_inplace` a
+    /// single WAL chokepoint for every SQL path that rewrites a row: any
+    /// `&mut Table` handed out by `get_table_mut` carries a hook bound to the
+    /// current persistence engine (persisted tables only). Cheap when the
+    /// hook is already current (a pointer + string compare).
+    fn sync_table_wal_hook(&mut self, key: &str) {
+        let engine = match &self.persistence_engine {
+            Some(engine) if !self.is_temp_table(key) => Some(engine.clone()),
+            _ => None,
+        };
+        let Some(table) = self.tables.get(key) else {
+            return;
+        };
+        match engine {
+            Some(engine) => {
+                if table.wal_hook().is_some_and(|h| h.matches(&engine, key)) {
+                    return;
+                }
+                let hook =
+                    crate::table::TableWalHook::new(&engine, self.table_name_to_id(key), key);
+                if let Some(table) = self.tables.get_mut(key) {
+                    table.set_wal_hook(Some(hook));
+                }
+            }
+            None => {
+                if table.wal_hook().is_some() {
+                    if let Some(table) = self.tables.get_mut(key) {
+                        table.set_wal_hook(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve `name` to its key in `self.tables` using the write-path lookup
+    /// rules of [`Self::get_table_mut`].
+    fn resolve_table_key_for_write(&self, name: &str) -> Option<String> {
         // For qualified names with "temp" schema, resolve to session's temp schema
         // This enables `UPDATE temp.t1 SET ...` syntax
         let resolved_name = if let Some((schema_part, table_part)) = name.split_once('.') {
@@ -313,13 +368,13 @@ impl Database {
 
         // Try the name as-is first (for delimited identifiers)
         if self.tables.contains_key(name) {
-            return self.tables.get_mut(name);
+            return Some(name.to_string());
         }
 
         // Try lowercase normalization (standard for unquoted identifiers)
         let lowercase_name = name.to_lowercase();
         if lowercase_name != name && self.tables.contains_key(&lowercase_name) {
-            return self.tables.get_mut(&lowercase_name);
+            return Some(lowercase_name);
         }
 
         // Try uppercase normalization (for backward compatibility with old data)
@@ -328,7 +383,7 @@ impl Database {
             && uppercase_name != lowercase_name
             && self.tables.contains_key(&uppercase_name)
         {
-            return self.tables.get_mut(&uppercase_name);
+            return Some(uppercase_name);
         }
 
         // For unqualified names, check session's temp schema first (SQLite semantics)
@@ -345,13 +400,13 @@ impl Database {
                     &restrict_schema,
                     &lowercase_name,
                 )?;
-                return self.tables.get_mut(&restricted_key);
+                return Some(restricted_key);
             }
 
             // Check session's temp schema first
             let temp_qualified = format!("{}.{}", self.catalog.temp_schema_name(), lowercase_name);
             if self.tables.contains_key(&temp_qualified) {
-                return self.tables.get_mut(&temp_qualified);
+                return Some(temp_qualified);
             }
 
             let current_schema = &self.catalog.get_current_schema().to_string();
@@ -359,7 +414,7 @@ impl Database {
             // Try as-is with schema prefix
             let qualified_name_original = format!("{}.{}", current_schema, name);
             if self.tables.contains_key(&qualified_name_original) {
-                return self.tables.get_mut(&qualified_name_original);
+                return Some(qualified_name_original);
             }
 
             // Try lowercase with schema prefix (standard)
@@ -367,7 +422,7 @@ impl Database {
             if qualified_name_lowercase != qualified_name_original
                 && self.tables.contains_key(&qualified_name_lowercase)
             {
-                return self.tables.get_mut(&qualified_name_lowercase);
+                return Some(qualified_name_lowercase);
             }
 
             // Try uppercase with schema prefix (backward compatibility)
@@ -376,7 +431,7 @@ impl Database {
                 && qualified_name_uppercase != qualified_name_lowercase
                 && self.tables.contains_key(&qualified_name_uppercase)
             {
-                return self.tables.get_mut(&qualified_name_uppercase);
+                return Some(qualified_name_uppercase);
             }
 
             // Finally, check attached databases in attachment order (SQLite
@@ -386,7 +441,7 @@ impl Database {
             for attached_name in attached_names {
                 let attached_qualified = format!("{}.{}", attached_name, lowercase_name);
                 if self.tables.contains_key(&attached_qualified) {
-                    return self.tables.get_mut(&attached_qualified);
+                    return Some(attached_qualified);
                 }
             }
         }
@@ -749,16 +804,8 @@ impl Database {
             Some(&changed_columns),
         );
 
-        // Emit WAL entry for persistence (skip for temp tables)
-        if !self.is_temp_table(&resolved_name) {
-            self.emit_wal_op(WalOp::Update {
-                table_id: self.table_name_to_id(&resolved_name),
-                table_name: resolved_name.clone(),
-                row_id: row_index as u64,
-                old_values: old_row.values.to_vec(),
-                new_values: new_row.values.to_vec(),
-            });
-        }
+        // The WAL `Update` entry was emitted by `update_row_selective` itself
+        // through the table's WAL hook (#6892) — do not log it again here.
 
         // Broadcast change event to subscribers, carrying BOTH the pre-image and
         // post-image single-column PK so consumers can reason about a row that
@@ -834,15 +881,7 @@ impl Database {
         let table_mut = self.get_table_mut(table_name).unwrap();
         table_mut.update_row_selective(row_index, new_row.clone(), &changed_columns)?;
 
-        if !self.is_temp_table(&resolved_name) {
-            self.emit_wal_op(WalOp::Update {
-                table_id: self.table_name_to_id(&resolved_name),
-                table_name: resolved_name.clone(),
-                row_id: row_index as u64,
-                old_values: old_row.values.to_vec(),
-                new_values: new_row.values.to_vec(),
-            });
-        }
+        // WAL `Update` already emitted by `update_row_selective` (#6892).
 
         self.columnar_cache.invalidate(&resolved_name);
 
