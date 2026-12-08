@@ -7,7 +7,7 @@ use vibesql_ast::{
     DescribeStmt, ShowColumnsStmt, ShowCreateTableStmt, ShowDatabasesStmt, ShowIndexStmt,
     ShowTablesStmt,
 };
-use vibesql_catalog::{IndexType, ReferentialAction, SortOrder};
+use vibesql_catalog::{ReferentialAction, SortOrder};
 use vibesql_storage::{Database, Row};
 use vibesql_types::SqlValue;
 
@@ -269,14 +269,10 @@ impl<'a> IntrospectionExecutor<'a> {
                     SortOrder::Ascending => "A",
                     SortOrder::Descending => "D",
                 };
-                let index_type = match index.index_type {
-                    IndexType::BTree => "BTREE",
-                    IndexType::Hash => "HASH",
-                    IndexType::RTree => "RTREE",
-                    IndexType::Fulltext => "FULLTEXT",
-                    IndexType::IVFFlat { .. } => "IVFFLAT",
-                    IndexType::Hnsw { .. } => "HNSW",
-                };
+                let index_type = index.index_type.kind_name();
+                // Vector build parameters (metric, lists / m, ef_construction)
+                // go in Comment (issue #6889).
+                let comment = index.index_type.parameters_summary().unwrap_or_default();
 
                 // Get column name or expression representation
                 let column_name = col
@@ -298,7 +294,7 @@ impl<'a> IntrospectionExecutor<'a> {
                     SqlValue::Null,                      // Packed
                     SqlValue::Varchar("".into()),        // Null
                     SqlValue::Varchar(index_type.into()), // Index_type
-                    SqlValue::Varchar("".into()),        // Comment
+                    SqlValue::Varchar(arcstr::ArcStr::from(comment)), // Comment
                     SqlValue::Varchar("".into()),        // Index_comment
                     SqlValue::Varchar("YES".into()),     // Visible
                 ]));

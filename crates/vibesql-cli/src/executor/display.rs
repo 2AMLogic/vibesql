@@ -81,7 +81,7 @@ impl SqlExecutor {
     pub fn list_indexes(&self) -> anyhow::Result<()> {
         let index_names = self.db.list_indexes();
 
-        if index_names.is_empty() {
+        if index_names.is_empty() && self.db.list_spatial_indexes().is_empty() {
             println!("No indexes found");
         } else {
             println!("List of indexes");
@@ -96,13 +96,31 @@ impl SqlExecutor {
                         .map(|col| col.expect_column_name().to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let index_type = if index_meta.unique { "UNIQUE" } else { "BTREE" };
+                    // Report the catalog's index kind (IVFFLAT / HNSW), not
+                    // a hard-coded BTREE (issue #6889).
+                    let index_type = if index_meta.unique {
+                        "UNIQUE"
+                    } else {
+                        self.db
+                            .catalog
+                            .get_index(&index_meta.table_name, &index_meta.index_name)
+                            .map_or("BTREE", |meta| meta.index_type.kind_name())
+                    };
 
                     println!(
                         "{:<20} {:<20} {:<15} {:<10}",
                         index_meta.index_name, index_meta.table_name, columns_str, index_type
                     );
                 }
+            }
+        }
+        // Spatial indexes live outside the B-tree index manager.
+        for index_name in self.db.list_spatial_indexes() {
+            if let Some(meta) = self.db.get_spatial_index_metadata(&index_name) {
+                println!(
+                    "{:<20} {:<20} {:<15} {:<10}",
+                    meta.index_name, meta.table_name, meta.column_name, "SPATIAL"
+                );
             }
         }
         Ok(())

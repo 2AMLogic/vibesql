@@ -516,6 +516,86 @@ fn preserve_wal_tail(wal_path: &Path, from: u64, lsn: Lsn) -> Result<PathBuf, St
     Ok(path)
 }
 
+/// A torn-tail forensic file (`<wal>.torn-<lsn>[.N]`) left by
+/// [`repair_wal_tail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TornTailFile {
+    pub path: PathBuf,
+    /// Last valid LSN of the WAL when the tail was cut.
+    pub lsn: Lsn,
+    /// Collision suffix `N` (0 when absent).
+    pub seq: u32,
+    /// File size in bytes.
+    pub size: u64,
+}
+
+/// List the torn-tail forensic files next to `wal_path`, oldest first (by
+/// LSN, then collision suffix). A missing directory yields an empty list.
+///
+/// Nothing else creates or reads these files, so they would otherwise pile up
+/// unseen on a long-lived database (#6901). The CLI reports them at open and
+/// prunes them with [`prune_torn_wal_tails`] alongside checkpoint retention.
+pub fn list_torn_wal_tails(wal_path: &Path) -> Result<Vec<TornTailFile>, StorageError> {
+    let Some(wal_name) = wal_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{wal_name}.torn-");
+    let dir = durable_fs::parent_dir(wal_path);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(StorageError::IoError(format!(
+                "Failed to list {} for torn WAL tails: {}",
+                dir.display(),
+                e
+            )))
+        }
+    };
+
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        let (lsn, seq) = match rest.split_once('.') {
+            Some((lsn, seq)) => (lsn.parse::<Lsn>(), seq.parse::<u32>()),
+            None => (rest.parse::<Lsn>(), Ok(0)),
+        };
+        let (Ok(lsn), Ok(seq)) = (lsn, seq) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            found.push(TornTailFile { path: entry.path(), lsn, seq, size: meta.len() });
+        }
+    }
+    found.sort_by_key(|f| (f.lsn, f.seq));
+    Ok(found)
+}
+
+/// Delete all but the `keep` newest torn-tail forensic files next to
+/// `wal_path` (see [`list_torn_wal_tails`] for the order). Returns how many
+/// were removed. The bytes they hold were never replayable (recovery stops
+/// before them), so pruning never changes what a recovery returns.
+pub fn prune_torn_wal_tails(wal_path: &Path, keep: usize) -> Result<usize, StorageError> {
+    let files = list_torn_wal_tails(wal_path)?;
+    let excess = files.len().saturating_sub(keep);
+    let mut failed = Vec::new();
+    for file in &files[..excess] {
+        if let Err(e) = fs::remove_file(&file.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failed.push(format!("{}: {}", file.path.display(), e));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return Err(StorageError::IoError(format!(
+            "failed to remove {} torn WAL tail file(s): {}",
+            failed.len(),
+            failed.join(", ")
+        )));
+    }
+    Ok(excess)
+}
+
 /// Get information about what would be truncated without actually truncating
 pub fn preview_truncation(
     wal_path: &Path,
@@ -766,5 +846,43 @@ mod tests {
         let wal_path = create_test_wal(temp_dir.path(), 10);
         let (_, how) = truncate_wal_tracked(&wal_path, 10, Some(0), false).unwrap();
         assert_eq!(how, WalReplacement::Renamed);
+    }
+
+    /// #6901: forensic files from repeated torn-tail repairs are listed oldest
+    /// first and pruned down to the newest `keep`, leaving the WAL and
+    /// unrelated files alone.
+    #[test]
+    fn test_list_and_prune_torn_wal_tails() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal_path = create_test_wal(temp_dir.path(), 3);
+        assert!(list_torn_wal_tails(&wal_path).unwrap().is_empty());
+
+        // Three repairs at the same LSN (suffixes "", .1, .2) via the real path.
+        let mut made = Vec::new();
+        for garbage in [&b"xx"[..], b"yyy", b"zzzz"] {
+            let mut f = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+            std::io::Write::write_all(&mut f, garbage).unwrap();
+            drop(f);
+            made.push(repair_wal_tail(&wal_path).unwrap().forensic_path.unwrap());
+        }
+        // A newer-LSN file and non-matching names that must be ignored.
+        fs::write(temp_dir.path().join("test.wal.torn-9"), b"n").unwrap();
+        fs::write(temp_dir.path().join("test.wal.torn-x"), b"?").unwrap();
+        fs::write(temp_dir.path().join("other.wal.torn-1"), b"?").unwrap();
+
+        let listed = list_torn_wal_tails(&wal_path).unwrap();
+        let keys: Vec<_> = listed.iter().map(|f| (f.lsn, f.seq, f.size)).collect();
+        assert_eq!(keys, vec![(3, 0, 2), (3, 1, 3), (3, 2, 4), (9, 0, 1)]);
+        assert_eq!(listed[0].path, made[0]);
+
+        assert_eq!(prune_torn_wal_tails(&wal_path, 2).unwrap(), 2);
+        let left: Vec<_> =
+            list_torn_wal_tails(&wal_path).unwrap().into_iter().map(|f| (f.lsn, f.seq)).collect();
+        assert_eq!(left, vec![(3, 2), (9, 0)]);
+        assert_eq!(prune_torn_wal_tails(&wal_path, 2).unwrap(), 0, "already within the cap");
+        assert!(temp_dir.path().join("test.wal.torn-x").exists());
+        assert!(temp_dir.path().join("other.wal.torn-1").exists());
+        let file = File::open(&wal_path).unwrap();
+        assert_eq!(WalReader::open(BufReader::new(file)).unwrap().read_all().unwrap().len(), 3);
     }
 }

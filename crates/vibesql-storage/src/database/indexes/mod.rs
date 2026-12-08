@@ -17,7 +17,10 @@
 // - index_manager: Core IndexManager coordination and queries
 // - ivfflat: IVFFlat index for approximate nearest neighbor search on vectors
 // - hnsw: HNSW index for high-performance approximate nearest neighbor search
+// - fulltext: inverted postings + corpus statistics + BM25, and the shared full-text tokenizer used
+//   by the executor's MATCH ... AGAINST (#6796)
 
+pub mod fulltext;
 pub mod hnsw;
 mod index_maintenance;
 mod index_manager;

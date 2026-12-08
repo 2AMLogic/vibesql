@@ -45,9 +45,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    entry::Lsn, recovery::RecoveryStats, truncate::WalTailRepair, truncate_wal, CheckpointWriter,
-    PersistenceConfig, PersistenceEngine, RecoveryConfig, RecoveryManager,
-    DEFAULT_KEEP_CHECKPOINTS,
+    entry::Lsn, list_torn_wal_tails, prune_torn_wal_tails, recovery::RecoveryStats,
+    truncate::WalTailRepair, truncate_wal, CheckpointWriter, PersistenceConfig, PersistenceEngine,
+    RecoveryConfig, RecoveryManager, TornTailFile, DEFAULT_KEEP_CHECKPOINTS,
 };
 use crate::{Database, StorageError};
 
@@ -167,6 +167,10 @@ pub struct WalOpenReport {
     /// The torn / corrupt WAL tail the engine cut before appending (#6896),
     /// if any. Those bytes were already ignored by recovery.
     pub tail_repair: Option<WalTailRepair>,
+    /// Torn-tail forensic files (`<wal>.torn-<lsn>[.N]`, #6901) present at
+    /// open. Recovery never replays them; each checkpoint prunes them to
+    /// `keep_checkpoints`. A caller should surface them so they are seen.
+    pub torn_tails: Vec<TornTailFile>,
 }
 
 /// Result of a successful checkpoint.
@@ -179,6 +183,9 @@ pub struct CheckpointOutcome {
     /// succeeded, so an error here never means the checkpoint failed —
     /// but the caller should surface it, since the archive is then growing.
     pub pruned: Result<usize, StorageError>,
+    /// Number of torn-tail forensic files pruned (#6901), or the pruning
+    /// error. Same best-effort policy and retention count as `pruned`.
+    pub pruned_torn_tails: Result<usize, StorageError>,
 }
 
 /// The live WAL lifecycle of one file-backed database: its sibling paths and
@@ -244,10 +251,12 @@ impl WalLifecycle {
         // nothing for recovery to load (#5807/#5850).
         let keep_checkpoints = options.keep_checkpoints.max(1);
 
+        let torn_tails = list_torn_wal_tails(&paths.wal_path).unwrap_or_default();
+
         Ok((
             db,
             WalLifecycle { paths, checkpoint_writer, keep_checkpoints },
-            WalOpenReport { recovery: stats, tail_repair },
+            WalOpenReport { recovery: stats, tail_repair, torn_tails },
         ))
     }
 
@@ -272,6 +281,7 @@ impl WalLifecycle {
     ///      the replacement WAL (#6801).
     ///   5. Prunes old checkpoints, keeping the `keep_checkpoints` most recent (#6023). A pruning
     ///      failure is reported in [`CheckpointOutcome::pruned`], never as a checkpoint failure.
+    ///      Torn-tail forensic files (#6901) are pruned to the same count, same policy.
     ///
     /// **Fail-safe invariant (#5832):** the WAL is truncated in step 4 only
     /// after steps 1–3 all succeed. Any earlier failure propagates and leaves
@@ -310,10 +320,12 @@ impl WalLifecycle {
         }
 
         // 5. Prune old checkpoints (#6023), only after the new checkpoint is durable AND the WAL is
-        //    truncated, so pruning never removes a checkpoint the WAL still depends on.
+        //    truncated, so pruning never removes a checkpoint the WAL still depends on. Torn-tail
+        //    forensic files (#6901) share the same retention count.
         let pruned = self.checkpoint_writer.cleanup_old_checkpoints(self.keep_checkpoints);
+        let pruned_torn_tails = prune_torn_wal_tails(&self.paths.wal_path, self.keep_checkpoints);
 
-        Ok(CheckpointOutcome { lsn: checkpoint_lsn, pruned })
+        Ok(CheckpointOutcome { lsn: checkpoint_lsn, pruned, pruned_torn_tails })
     }
 
     /// Publish an **attached** database's current state into that file's own
@@ -355,7 +367,7 @@ impl WalLifecycle {
         }
 
         let pruned = writer.cleanup_old_checkpoints(self.keep_checkpoints);
-        Ok(CheckpointOutcome { lsn: checkpoint_lsn, pruned })
+        Ok(CheckpointOutcome { lsn: checkpoint_lsn, pruned, pruned_torn_tails: Ok(0) })
     }
 }
 
@@ -403,6 +415,30 @@ mod tests {
         let p = WalPaths::derive("test.db2");
         assert_eq!(p.wal_path, PathBuf::from("test.db2.wal"));
         assert_eq!(p.checkpoint_dir, PathBuf::from("test.db2-checkpoints"));
+    }
+
+    /// #6901: torn-tail forensic files are reported at open and pruned to
+    /// `keep_checkpoints` (newest kept) at each checkpoint, for every caller
+    /// of the shared lifecycle (CLI and durable server alike).
+    #[test]
+    fn torn_tail_files_reported_on_open_and_pruned_on_checkpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("prune.vbsql");
+        for name in ["prune.wal.torn-1", "prune.wal.torn-1.1", "prune.wal.torn-5"] {
+            std::fs::write(dir.path().join(name), b"junk").unwrap();
+        }
+        let options = WalOpenOptions { keep_checkpoints: 2, ..WalOpenOptions::default() };
+        let (db, mut lifecycle, report) =
+            WalLifecycle::open(WalPaths::derive(&path), options).unwrap();
+        assert_eq!(report.torn_tails.len(), 3, "open only reports");
+        let outcome = lifecycle.checkpoint(&db).unwrap();
+        assert_eq!(outcome.pruned_torn_tails.unwrap(), 1);
+        let left: Vec<_> = list_torn_wal_tails(&lifecycle.paths().wal_path)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.lsn, f.seq))
+            .collect();
+        assert_eq!(left, vec![(1, 1), (5, 0)]);
     }
 
     /// Checkpoint, more writes, crash (no final checkpoint), reopen: every
