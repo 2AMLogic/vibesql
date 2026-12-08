@@ -35,7 +35,10 @@ pub use backend::{NativeFile, NativeStorage};
 #[cfg(target_arch = "wasm32")]
 pub use backend::{OpfsFile, OpfsStorage};
 pub use backend::{StorageBackend, StorageFile};
-pub use blob::{BlobId, BlobMetadata, BlobStorageConfig, BlobStorageService};
+pub use blob::{
+    BlobId, BlobMetadata, BlobMetadataLookup, BlobStorageConfig, BlobStorageService,
+    DatabaseBlobMetadataLookup,
+};
 pub use buffer::{BufferPool, BufferPoolStats};
 pub use change_events::{
     channel as change_event_channel, ChangeEvent, ChangeEventPk, ChangeEventReceiver,

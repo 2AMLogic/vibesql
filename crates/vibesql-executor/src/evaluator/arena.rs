@@ -753,6 +753,16 @@ impl<'a, 'arena> ArenaExpressionEvaluator<'a, 'arena> {
                     arena_ast::CharacterUnit::Characters => vibesql_ast::CharacterUnit::Characters,
                     arena_ast::CharacterUnit::Octets => vibesql_ast::CharacterUnit::Octets,
                 });
+                // Narrow blob-metadata lookup for STORAGE_SIZE (#6444).
+                let blob_lookup =
+                    self.database.map(vibesql_storage::DatabaseBlobMetadataLookup::new);
+                if let Some(result) = super::functions::eval_blob_lookup_function(
+                    name_str,
+                    &evaluated_args,
+                    blob_lookup.as_ref().map(|l| l as &dyn vibesql_storage::BlobMetadataLookup),
+                ) {
+                    return result;
+                }
                 super::functions::eval_scalar_function(
                     name_str,
                     &evaluated_args,
