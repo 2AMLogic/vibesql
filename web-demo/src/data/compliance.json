@@ -15,25 +15,25 @@
           "id": "select",
           "name": "SELECT Statements",
           "status": "implemented",
-          "docLink": "https://github.com/rjwalters/nistmemsql#select-queries"
+          "docLink": "https://github.com/2AMLogic/vibesql#select-queries"
         },
         {
           "id": "insert",
           "name": "INSERT Operations",
           "status": "implemented",
-          "docLink": "https://github.com/rjwalters/nistmemsql#insert-operations"
+          "docLink": "https://github.com/2AMLogic/vibesql#insert-operations"
         },
         {
           "id": "update",
           "name": "UPDATE Operations",
           "status": "implemented",
-          "docLink": "https://github.com/rjwalters/nistmemsql#update-operations"
+          "docLink": "https://github.com/2AMLogic/vibesql#update-operations"
         },
         {
           "id": "delete",
           "name": "DELETE Operations",
           "status": "implemented",
-          "docLink": "https://github.com/rjwalters/nistmemsql#delete-operations"
+          "docLink": "https://github.com/2AMLogic/vibesql#delete-operations"
         }
       ]
     },

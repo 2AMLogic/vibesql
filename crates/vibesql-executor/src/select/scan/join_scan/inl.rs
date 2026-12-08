@@ -302,7 +302,7 @@ pub(super) fn try_prefix_scan_semi_join(
         AHashSet::with_capacity(left_slice.len());
     let mut matching_keys: AHashSet<vibesql_types::SqlValue> = AHashSet::new();
 
-    let start = std::time::Instant::now();
+    let start = instant::Instant::now();
 
     for left_row in left_slice {
         let join_key = &left_row.values[left_col_idx];

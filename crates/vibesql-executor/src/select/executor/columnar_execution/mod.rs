@@ -425,7 +425,7 @@ impl SelectExecutor<'_> {
 
         // Get columnar representation from cache or convert from storage
         #[cfg(feature = "profile-q6")]
-        let scan_start = std::time::Instant::now();
+        let scan_start = instant::Instant::now();
 
         // Use the database-level columnar cache for Arc-based sharing
         // This avoids the clone overhead (~14ms) on cache hits
@@ -725,7 +725,7 @@ impl SelectExecutor<'_> {
 
         // Execute using native columnar pipeline
         #[cfg(feature = "profile-q6")]
-        let exec_start = std::time::Instant::now();
+        let exec_start = instant::Instant::now();
 
         let mut result = if has_group_by {
             // GROUP BY path: Use hash-based grouping

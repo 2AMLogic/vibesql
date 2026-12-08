@@ -5,27 +5,51 @@ import { validateSql } from '../editor/validation'
 type Editor = MonacoEditor | FallbackEditor
 
 const SQL_KEYWORDS = [
+  'WITH',
+  'RECURSIVE',
   'SELECT',
   'FROM',
   'WHERE',
   'GROUP BY',
   'ORDER BY',
   'HAVING',
+  'OVER',
+  'PARTITION BY',
+  'ROWS BETWEEN',
+  'ROW_NUMBER',
+  'RANK',
+  'DENSE_RANK',
+  'LAG',
+  'LEAD',
+  'EXPLAIN',
+  'EXPLAIN QUERY PLAN',
   'JOIN',
   'INNER JOIN',
   'LEFT JOIN',
   'RIGHT JOIN',
   'FULL JOIN',
+  'CROSS JOIN',
+  'UNION',
+  'UNION ALL',
+  'INTERSECT',
+  'EXCEPT',
   'ON',
   'LIMIT',
   'OFFSET',
   'INSERT',
   'UPDATE',
   'DELETE',
-  'CREATE',
-  'TABLE',
-  'DROP',
-  'ALTER',
+  'RETURNING',
+  'CREATE TABLE',
+  'CREATE INDEX',
+  'CREATE VIEW',
+  'DROP TABLE',
+  'DROP INDEX',
+  'DROP VIEW',
+  'ALTER TABLE',
+  'BEGIN TRANSACTION',
+  'COMMIT',
+  'ROLLBACK',
   'VALUES',
   'SET',
   'DISTINCT',
@@ -37,204 +61,142 @@ const SQL_KEYWORDS = [
 ]
 
 /**
- * Manages SQL editor lifecycle and Monaco upgrades
+ * Manages SQL editor lifecycle (instant nocturnal textarea at t=0ms → nocturnal Monaco editor).
  */
 export class EditorManager {
   private editor: Editor
-  private resultsEditor: Editor
   private monacoInstance: Monaco | null = null
   private hasUpgradedEditors = false
   private upgradePromise: Promise<void> | null = null
+  private onExecuteShortcut: (() => void) | null = null
 
   constructor(
     private editorContainer: HTMLElement,
-    private resultsContainer: HTMLElement,
     defaultSql: string
   ) {
-    // Initialize with fallback editors
     this.editor = createFallbackEditor(editorContainer, {
       value: defaultSql,
-      placeholder: 'Enter SQL query...',
+      placeholder: 'Enter SQL:1999 query... (Ctrl/Cmd + Enter to execute)',
     })
 
-    this.resultsEditor = createFallbackEditor(resultsContainer, {
-      value: 'Query results will appear here\nPress Ctrl/Cmd + Enter to run queries',
-      readOnly: true,
+    // Ensure Ctrl/Cmd+Enter works immediately even before Monaco finishes loading
+    this.editorContainer.addEventListener('keydown', (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !this.hasUpgradedEditors) {
+        e.preventDefault()
+        this.onExecuteShortcut?.()
+      }
     })
   }
 
-  /**
-   * Get the SQL editor instance
-   */
+  setExecuteShortcut(handler: () => void): void {
+    this.onExecuteShortcut = handler
+  }
+
   getEditor(): Editor {
     return this.editor
   }
 
-  /**
-   * Get the results editor instance
-   */
-  getResultsEditor(): Editor {
-    return this.resultsEditor
-  }
-
-  /**
-   * Check if editors have been upgraded to Monaco
-   */
   isUpgraded(): boolean {
     return this.hasUpgradedEditors
   }
 
-  /**
-   * Upgrade both editors to Monaco (lazy loaded on first interaction)
-   */
   async upgradeToMonaco(getTableNames: () => string[], executeHandler: () => void): Promise<void> {
-    // Return existing promise if upgrade already in progress
+    this.onExecuteShortcut = executeHandler
     if (this.upgradePromise) return this.upgradePromise
-
-    // Return immediately if already upgraded
     if (this.hasUpgradedEditors) return
 
-    // Create and track the upgrade promise to prevent concurrent upgrades
-    this.upgradePromise = (async () => {
+    this.upgradePromise = (async (): Promise<void> => {
       this.hasUpgradedEditors = true
 
-      console.log('[EditorManager] Upgrading to Monaco editors...')
-
-      // Upgrade SQL editor
       const sqlEditor = await this.upgradeEditor(
         this.editorContainer,
         this.editor as FallbackEditor,
-        {
-          language: 'sql',
-          theme: 'vs-dark',
-        },
         {
           onDidChangeModelContent: (monaco, monacoEditor) => {
             this.applyValidationMarkers(monaco, monacoEditor)
           },
           onShortcuts: (monaco, monacoEditor) => {
-            this.registerShortcuts(monaco, monacoEditor, executeHandler)
+            this.registerShortcuts(monaco, monacoEditor, () => this.onExecuteShortcut?.())
           },
         }
       )
 
-      // Upgrade results editor
-      const resultsMonacoEditor = await this.upgradeEditor(
-        this.resultsContainer,
-        this.resultsEditor as FallbackEditor,
-        {
-          language: 'plaintext',
-          theme: 'vs-dark',
-          readOnly: true,
-          lineNumbers: 'off',
-        },
-        {}
-      )
-
-      // Update references
       this.editor = sqlEditor
-      this.resultsEditor = resultsMonacoEditor
-
-      // Get Monaco instance
       this.monacoInstance = await loadMonaco()
-
-      // Register completions with Monaco
       this.registerCompletions(this.monacoInstance, getTableNames)
-
-      // Apply initial validation
       this.applyValidationMarkers(this.monacoInstance, sqlEditor)
     })()
 
     return this.upgradePromise
   }
 
-  /**
-   * Register upgrade listeners on editor container
-   */
-  registerUpgradeListeners(upgradeCallback: () => Promise<void>): void {
-    // Add focus listener to upgrade editors
-    this.editorContainer?.addEventListener(
-      'focus',
-      () => {
-        void upgradeCallback()
-      },
-      { capture: true, once: true }
-    )
-
-    // Also upgrade on click
-    this.editorContainer?.addEventListener(
-      'click',
-      () => {
-        void upgradeCallback()
-      },
-      { once: true }
-    )
-  }
-
-  /**
-   * Update theme for Monaco editors
-   */
-  applyTheme(mode: 'light' | 'dark'): void {
+  applyTheme(_mode: 'light' | 'dark'): void {
     if (!this.monacoInstance) return
-    const targetTheme = mode === 'dark' ? 'vs-dark' : 'vs'
-    this.monacoInstance.editor?.setTheme?.(targetTheme)
+    this.defineNocturnalTheme(this.monacoInstance)
+    this.monacoInstance.editor?.setTheme?.('vibesql-night')
   }
 
-  /**
-   * Upgrade a single editor from fallback to Monaco
-   */
+  private defineNocturnalTheme(monaco: Monaco): void {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const editorNs = monaco.editor as any
+    if (!editorNs?.defineTheme) return
+    editorNs.defineTheme('vibesql-night', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [
+        { token: 'keyword.sql', foreground: '3ee0e8', fontStyle: 'bold' },
+        { token: 'keyword', foreground: '3ee0e8' },
+        { token: 'number', foreground: 'ffa028' },
+        { token: 'string.sql', foreground: 'e6c07b' },
+        { token: 'string', foreground: 'e6c07b' },
+        { token: 'comment', foreground: '6e7887' },
+        { token: 'operator.sql', foreground: 'ffa028' },
+      ],
+      colors: {
+        'editor.background': '#0b0e13',
+        'editor.foreground': '#c6cdd6',
+        'editorLineNumber.foreground': '#505a68',
+        'editorLineNumber.activeForeground': '#ffa028',
+        'editorCursor.foreground': '#ffa028',
+        'editor.selectionBackground': '#232a36',
+        'editor.lineHighlightBackground': '#10141b',
+      },
+    })
+  }
+
   private async upgradeEditor(
     container: HTMLElement,
     fallbackEditor: FallbackEditor,
-    options: {
-      value?: string
-      language?: string
-      theme?: string
-      readOnly?: boolean
-      lineNumbers?: 'on' | 'off'
-    },
     callbacks: {
       onDidChangeModelContent?: (monaco: Monaco, editor: MonacoEditor) => void
       onShortcuts?: (monaco: Monaco, editor: MonacoEditor) => void
     }
   ): Promise<MonacoEditor> {
-    console.log('[Editor Upgrade] Starting Monaco load...')
-
-    // Get current value from fallback editor
     const currentValue = fallbackEditor.getValue()
-
-    // Load Monaco
     const monaco = await loadMonaco()
+    this.defineNocturnalTheme(monaco)
 
-    console.log('[Editor Upgrade] Creating Monaco editor...')
-
-    // Destroy fallback editor
     fallbackEditor.destroy()
-
-    // Clear container
     container.innerHTML = ''
 
-    // Create Monaco editor
     const editor = monaco.editor.create(container, {
-      value: currentValue || options.value || '',
-      language: options.language || 'sql',
-      theme: options.theme || 'vs-dark',
-      readOnly: options.readOnly || false,
+      value: currentValue,
+      language: 'sql',
+      theme: 'vibesql-night',
+      readOnly: false,
       minimap: { enabled: false },
       automaticLayout: true,
       fontFamily:
-        'JetBrains Mono, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
-      fontSize: 14,
-      smoothScrolling: true,
+        'ui-monospace, SFMono-Regular, JetBrains Mono, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontSize: 13,
+      smoothScrolling: false,
       scrollBeyondLastLine: false,
-      lineNumbers: options.lineNumbers || 'on',
+      lineNumbers: 'on',
+      padding: { top: 12, bottom: 12 },
     })
 
-    // Apply current theme
-    const isDark = document.documentElement.classList.contains('dark')
-    monaco.editor.setTheme(isDark ? 'vs-dark' : 'vs')
+    monaco.editor.setTheme('vibesql-night')
 
-    // Register callbacks
     if (callbacks.onDidChangeModelContent) {
       editor.onDidChangeModelContent(() => {
         callbacks.onDidChangeModelContent!(monaco, editor)
@@ -245,14 +207,9 @@ export class EditorManager {
       callbacks.onShortcuts(monaco, editor)
     }
 
-    console.log('[Editor Upgrade] Monaco editor ready!')
-
     return editor
   }
 
-  /**
-   * Apply SQL validation markers to Monaco editor
-   */
   private applyValidationMarkers(monaco: Monaco, editor: MonacoEditor): void {
     const model = editor.getModel()
     if (!model || !monaco.editor) return
@@ -276,9 +233,6 @@ export class EditorManager {
     monaco.editor.setModelMarkers(model, 'sql-validation', markers)
   }
 
-  /**
-   * Register SQL keyword and table name completions
-   */
   private registerCompletions(monaco: Monaco, getTableNames: () => string[]): void {
     if (!monaco.languages?.registerCompletionItemProvider) return
 
@@ -319,9 +273,6 @@ export class EditorManager {
     })
   }
 
-  /**
-   * Register keyboard shortcuts (Ctrl+Enter, Ctrl+/, Tab)
-   */
   private registerShortcuts(monaco: Monaco, editor: MonacoEditor, execute: () => void): void {
     const KeyMod = monaco.KeyMod
     const KeyCode = monaco.KeyCode

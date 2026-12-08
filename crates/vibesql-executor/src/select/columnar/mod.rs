@@ -132,7 +132,7 @@ pub fn execute_columnar_aggregate(
 
     // Phase 1: Convert to columnar batch for SIMD acceleration
     #[cfg(feature = "profile-q6")]
-    let batch_start = std::time::Instant::now();
+    let batch_start = instant::Instant::now();
 
     let batch = ColumnarBatch::from_rows(rows)?;
 
@@ -144,7 +144,7 @@ pub fn execute_columnar_aggregate(
 
     // Phase 2: Apply SIMD-accelerated filtering
     #[cfg(feature = "profile-q6")]
-    let filter_start = std::time::Instant::now();
+    let filter_start = instant::Instant::now();
 
     let filtered_batch =
         if predicates.is_empty() { batch.clone() } else { simd_filter_batch(&batch, predicates)? };
@@ -162,7 +162,7 @@ pub fn execute_columnar_aggregate(
 
     // Phase 3: Compute aggregates directly on batch (no row conversion!)
     #[cfg(feature = "profile-q6")]
-    let agg_start = std::time::Instant::now();
+    let agg_start = instant::Instant::now();
 
     // Use batch-native aggregation to avoid to_rows() conversion overhead
     let results = compute_aggregates_from_batch(&filtered_batch, aggregates, schema)?;

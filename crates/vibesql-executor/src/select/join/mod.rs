@@ -151,7 +151,7 @@ impl FromData {
         // If we have an iterator, materialize it
         if let Self::Iterator(iter) = self {
             #[cfg(feature = "profile-q6")]
-            let materialize_start = std::time::Instant::now();
+            let materialize_start = instant::Instant::now();
 
             let rows = std::mem::replace(iter, FromIterator::from_vec(vec![])).collect_vec();
             *self = Self::Materialized(rows);

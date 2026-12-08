@@ -28,10 +28,9 @@
 //! - `dml` - DML operation timing (insert, update, delete)
 //! - `profile` - General profiling output
 
-use std::{
-    sync::atomic::{AtomicU8, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use instant::SystemTime;
 
 /// Output format for debug messages
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,7 +104,7 @@ impl Category {
 /// Get current timestamp in ISO 8601 format
 fn iso_timestamp() -> String {
     let now = SystemTime::now();
-    let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let duration = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     let secs = duration.as_secs();
     let millis = duration.subsec_millis();
 

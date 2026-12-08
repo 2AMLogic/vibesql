@@ -1,288 +1,176 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title data-i18n="home-page-title">VibeSQL - A Pure-Rust SQL Database Built for Speed</title>
+  <title>vibesql — SQL:1999 Origin-Proof Console · 2AM Logic</title>
+  <meta
+    name="description"
+    content="SQL:1999 relational database in safe Rust, written end-to-end by AI agents from an empty git root. 701k+ LOC safe Rust · 0 unsafe · 4,778+ commits · 739/739 SQL:1999 Core · 100% SQLLogicTest (~7.4M queries)."
+  >
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <script>
-    (function() {
-      const savedTheme = localStorage.getItem('theme');
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const theme = savedTheme ?? (prefersDark ? 'dark' : 'light');
-      if (theme === 'dark') {
-        document.documentElement.classList.add('dark');
-      }
-    })();
-  </script>
 </head>
-<body class="bg-white dark:bg-gray-800">
-  <div id="app" class="min-h-screen bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100">
-    <!-- Header -->
-    <header class="bg-white dark:bg-gray-800 shadow-md border-b border-gray-300 dark:border-gray-600">
-      <div class="max-w-7xl mx-auto px-4 py-4 flex justify-between items-center flex-wrap gap-4">
-        <h1 class="text-3xl font-bold text-primary-light dark:text-primary-dark">
-          VibeSQL
-        </h1>
+<body class="bg-night-950 text-fog-200">
+  <div id="app" class="min-h-screen bg-gradient-to-b from-night-950 via-night-900 to-night-950">
+    <!-- Instrument Header -->
+    <header class="border-b border-night-700 bg-night-950/90 backdrop-blur-sm sticky top-0 z-40">
+      <div class="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center flex-wrap gap-3">
+        <div class="flex items-center gap-3">
+          <a href="./" class="font-mono text-2xl font-bold tracking-wider neon-orange">
+            vibesql
+          </a>
+          <span class="inline-block rounded-full border border-neon-orange-dim/60 px-2.5 py-0.5 font-mono text-xs text-neon-orange">
+            origin proof
+          </span>
+        </div>
         <div id="nav-container"></div>
       </div>
     </header>
 
-    <!-- Hero Section -->
-    <section class="bg-gradient-to-b from-blue-50 to-white dark:from-gray-900 dark:to-gray-800 py-20">
-      <div class="max-w-5xl mx-auto px-4 text-center">
-        <h2 class="text-4xl md:text-5xl font-bold text-gray-900 dark:text-gray-100 mb-6" data-i18n-html="home-hero-title">
-          A pure-Rust SQL database<br>built for speed
-        </h2>
-        <p class="text-xl text-gray-600 dark:text-gray-300 mb-4 max-w-3xl mx-auto" data-i18n="home-hero-subtitle">
-          VibeSQL trades storage efficiency for performance. Hybrid row + columnar storage,
-          vectorized execution, and zero unsafe code. Optimized for datasets that fit in memory.
-        </p>
-        <p class="text-lg text-gray-500 dark:text-gray-400 mb-10 max-w-2xl mx-auto" data-i18n="home-hero-subtext">
-          SQL:1999 compliant. Runs natively, in WebAssembly, and as an embedded library.
-        </p>
-        <div class="flex flex-wrap justify-center gap-4">
-          <a href="demo.html" class="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg transition-colors" data-i18n="home-btn-demo">
-            Try in Browser
-          </a>
-          <a href="https://github.com/rjwalters/vibesql" target="_blank" rel="noopener" class="px-6 py-3 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-semibold rounded-lg transition-colors" data-i18n="home-btn-github">
-            GitHub
-          </a>
-          <a href="https://crates.io/crates/vibesql" target="_blank" rel="noopener" class="px-6 py-3 border border-gray-300 dark:border-gray-600 hover:border-blue-500 dark:hover:border-blue-400 text-gray-700 dark:text-gray-300 font-semibold rounded-lg transition-colors" data-i18n="home-btn-crates">
-            crates.io
-          </a>
+    <!-- Main Console & Exhibit -->
+    <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+      <!-- Deadpan Origin-Proof Thesis Banner -->
+      <section class="instrument-panel p-5">
+        <div class="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+          <div class="space-y-2 max-w-4xl">
+            <p class="text-base sm:text-lg text-white leading-snug">
+              SQL:1999 relational database in safe Rust, written end-to-end by AI agents from an empty git root.
+            </p>
+            <p class="font-mono text-xs sm:text-sm text-neon-cyan leading-relaxed">
+              701k+ LOC safe Rust &middot; 0 unsafe &middot; 4,778+ commits &middot; 739/739 SQL:1999 Core &middot; 100% SQLLogicTest (~7.4M queries)
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 lg:justify-end flex-shrink-0">
+            <span
+              id="engine-status"
+              class="inline-flex items-center gap-1.5 rounded-full border border-night-700 px-2.5 py-0.5 font-mono text-xs text-fog-400"
+            >
+              WASM ENGINE &middot; LOADING
+            </span>
+          </div>
         </div>
-      </div>
-    </section>
 
-    <!-- Main Content -->
-    <main class="max-w-7xl mx-auto px-4 py-16 space-y-20">
-
-      <!-- The Niche -->
-      <section>
-        <h2 class="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-8 text-center" data-i18n="home-why-title">Why VibeSQL?</h2>
-
-        <div class="grid md:grid-cols-3 gap-8">
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-            <div class="w-12 h-12 bg-blue-100 dark:bg-blue-900 rounded-lg flex items-center justify-center mb-4">
-              <svg class="w-6 h-6 text-blue-600 dark:text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
-              </svg>
-            </div>
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2" data-i18n="home-hybrid-title">
-              Hybrid Storage
-            </h3>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-hybrid-text">
-              Both row and columnar storage in one engine. Row format for fast point lookups and OLTP.
-              Columnar format for analytical scans with vectorized execution. No need to choose.
-            </p>
-          </div>
-
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-            <div class="w-12 h-12 bg-green-100 dark:bg-green-900 rounded-lg flex items-center justify-center mb-4">
-              <svg class="w-6 h-6 text-green-600 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path>
-              </svg>
-            </div>
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2" data-i18n="home-speed-title">
-              Speed Over Storage
-            </h3>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-speed-text">
-              Deliberately trades disk space for query performance. Redundant storage layouts,
-              aggressive caching, and precomputed indexes mean smaller databases run as fast as possible.
-            </p>
-          </div>
-
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-            <div class="w-12 h-12 bg-purple-100 dark:bg-purple-900 rounded-lg flex items-center justify-center mb-4">
-              <svg class="w-6 h-6 text-purple-600 dark:text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path>
-              </svg>
-            </div>
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2" data-i18n="home-rust-title">
-              Pure Rust, Zero Unsafe
-            </h3>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-rust-text">
-              Written entirely in safe Rust. No C dependencies, no FFI, no unsafe blocks.
-              Compiles to native binaries and WebAssembly from the same codebase.
-            </p>
-          </div>
+        <!-- 1-Click Torture Presets -->
+        <div class="mt-4 pt-3.5 border-t border-night-700/80 flex flex-wrap items-center gap-2">
+          <span class="font-mono text-[11px] uppercase tracking-wider text-fog-400 mr-1">
+            PRESETS:
+          </span>
+          <div id="preset-strip" class="flex flex-wrap gap-1.5"></div>
         </div>
       </section>
 
-      <!-- Architecture at a Glance -->
-      <section>
-        <h2 class="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-8 text-center" data-i18n="home-arch-title">Architecture</h2>
-
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-300 dark:border-gray-600 overflow-hidden">
-          <div class="grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-gray-200 dark:divide-gray-700">
-            <div class="p-8">
-              <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4" data-i18n="home-pipeline-title">Query Pipeline</h3>
-              <div class="space-y-3 text-gray-600 dark:text-gray-300">
-                <div class="flex items-center gap-3">
-                  <span class="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm font-bold flex-shrink-0">1</span>
-                  <span data-i18n-html="home-pipeline-parser"><strong>Parser</strong> &mdash; Full SQL:1999 grammar, arena-allocated AST</span>
-                </div>
-                <div class="flex items-center gap-3">
-                  <span class="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm font-bold flex-shrink-0">2</span>
-                  <span data-i18n-html="home-pipeline-planner"><strong>Planner</strong> &mdash; Cost-based optimizer with join reordering</span>
-                </div>
-                <div class="flex items-center gap-3">
-                  <span class="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm font-bold flex-shrink-0">3</span>
-                  <span data-i18n-html="home-pipeline-executor"><strong>Executor</strong> &mdash; Vectorized execution with batch processing</span>
-                </div>
-                <div class="flex items-center gap-3">
-                  <span class="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm font-bold flex-shrink-0">4</span>
-                  <span data-i18n-html="home-pipeline-storage"><strong>Storage</strong> &mdash; Hybrid row/columnar with B-tree indexes</span>
-                </div>
+      <!-- Live Glass-Box SQL Console -->
+      <section class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start" aria-label="Glass-Box SQL Console">
+        <!-- Main Editor + Glass-Box X-Ray -->
+        <div class="lg:col-span-9 space-y-4">
+          <!-- SQL Input Panel -->
+          <div class="instrument-panel p-4">
+            <div class="flex justify-between items-center mb-3 flex-wrap gap-3">
+              <div class="flex items-center gap-3 flex-wrap">
+                <span class="font-mono text-xs uppercase tracking-wider text-neon-orange font-semibold">
+                  SQL INPUT
+                </span>
+                <div id="database-selector"></div>
+                <span id="storage-status" class="font-mono text-[11px] rounded border border-night-700 px-2 py-0.5 text-fog-400">
+                  INIT
+                </span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="hidden sm:inline font-mono text-[11px] text-fog-400">
+                  Ctrl/Cmd+Enter
+                </span>
+                <button id="execute-btn" type="button" class="hard-cut btn-execute" aria-label="Execute SQL query">
+                  [ RUN SQL ]
+                </button>
               </div>
             </div>
-            <div class="p-8">
-              <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4" data-i18n="home-features-title">Key Features</h3>
-              <ul class="space-y-2 text-gray-600 dark:text-gray-300">
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-window">Window functions (ROW_NUMBER, RANK, LEAD/LAG, NTILE, ...)</span>
-                </li>
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-cte">Common Table Expressions (WITH, recursive CTEs)</span>
-                </li>
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-subquery">Subqueries (correlated, EXISTS, IN, scalar)</span>
-                </li>
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-join">Full JOIN support (INNER, LEFT, RIGHT, FULL, CROSS, NATURAL)</span>
-                </li>
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-triggers">Triggers, views, foreign keys, CHECK constraints</span>
-                </li>
-                <li class="flex items-start gap-2">
-                  <span class="text-green-500 mt-1 flex-shrink-0">&#10003;</span>
-                  <span data-i18n="home-feature-wasm">WASM target with OPFS persistent storage</span>
-                </li>
-              </ul>
-            </div>
+            <div id="editor" class="sql-editor overflow-hidden"></div>
+          </div>
+
+          <!-- Glass-Box Output & ExplainExecutor X-Ray -->
+          <div class="instrument-panel p-4">
+            <div id="results"></div>
           </div>
         </div>
+
+        <!-- 24-Category SQL:1999 Corpus Rail -->
+        <aside class="lg:col-span-3" id="examples" aria-label="SQL:1999 query corpus"></aside>
       </section>
 
-      <!-- Benchmark Highlights -->
-      <section>
-        <div class="flex items-center justify-between mb-8">
-          <h2 class="text-3xl font-bold text-gray-900 dark:text-gray-100" data-i18n="home-perf-title">Performance</h2>
-          <a href="benchmarks.html" class="text-blue-600 dark:text-blue-400 hover:underline font-medium" data-i18n="home-perf-full">
-            Full benchmarks &rarr;
-          </a>
-        </div>
-
-        <div class="grid md:grid-cols-3 gap-6">
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600 text-center">
-            <div class="text-4xl font-bold text-blue-600 dark:text-blue-400 mb-2" id="stat-tpch">--</div>
-            <div class="text-gray-600 dark:text-gray-300 text-sm" data-i18n="home-stat-tpch-label">TPC-H Queries Passing</div>
-            <div class="text-gray-400 dark:text-gray-500 text-xs mt-1" data-i18n="home-stat-tpch-sub">Decision support benchmark</div>
-          </div>
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600 text-center">
-            <div class="text-4xl font-bold text-green-600 dark:text-green-400 mb-2" id="stat-conformance">--</div>
-            <div class="text-gray-600 dark:text-gray-300 text-sm" data-i18n="home-stat-conformance-label">SQLLogicTest Pass Rate</div>
-            <div class="text-gray-400 dark:text-gray-500 text-xs mt-1" data-i18n="home-stat-conformance-sub">6M+ test assertions</div>
-          </div>
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600 text-center">
-            <div class="text-4xl font-bold text-purple-600 dark:text-purple-400 mb-2" id="stat-tpcds">--</div>
-            <div class="text-gray-600 dark:text-gray-300 text-sm" data-i18n="home-stat-tpcds-label">TPC-DS Queries Passing</div>
-            <div class="text-gray-400 dark:text-gray-500 text-xs mt-1" data-i18n="home-stat-tpcds-sub">Complex analytics benchmark</div>
-          </div>
-        </div>
-
-        <p class="text-center text-gray-500 dark:text-gray-400 text-sm mt-4" data-i18n-html="home-perf-note">
-          Benchmarked against SQLite, DuckDB, and MySQL on equivalent workloads.
-          <a href="benchmarks.html" class="text-blue-600 dark:text-blue-400 hover:underline">See full results.</a>
-        </p>
-      </section>
-
-      <!-- Try It / Quick Start -->
-      <section>
-        <h2 class="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-8 text-center" data-i18n="home-start-title">Get Started</h2>
-
-        <div class="grid md:grid-cols-2 gap-8">
-          <!-- Try in Browser -->
-          <a href="demo.html" class="group bg-white dark:bg-gray-800 rounded-lg shadow-lg p-8 border border-gray-300 dark:border-gray-600 hover:border-blue-500 dark:hover:border-blue-400 transition-colors block">
-            <div class="flex items-center gap-3 mb-4">
-              <div class="w-10 h-10 bg-blue-100 dark:bg-blue-900 rounded-lg flex items-center justify-center">
-                <svg class="w-5 h-5 text-blue-600 dark:text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
-                </svg>
-              </div>
-              <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 group-hover:text-blue-600 dark:group-hover:text-blue-400" data-i18n="home-demo-title">
-                Interactive Demo
-              </h3>
+      <!-- Spec-Sheet Evidence & Architecture Cards -->
+      <section class="grid grid-cols-1 md:grid-cols-3 gap-5 pt-2" aria-label="Verification and architecture">
+        <a
+          href="conformance.html"
+          class="hard-cut group instrument-panel p-5 flex flex-col justify-between hover:border-neon-cyan-dim"
+        >
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-sm text-white group-hover:text-neon-cyan">conformance</span>
+              <span class="rounded-full border border-neon-cyan-dim/60 px-2.5 py-0.5 font-mono text-[11px] text-neon-cyan">verified</span>
             </div>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-demo-text">
-              Run SQL queries in your browser. Full database engine compiled to WebAssembly
-              with persistent storage via OPFS. No installation required.
+            <p class="text-sm text-fog-200">
+              739/739 SQL:1999 Core (<code class="font-mono text-xs text-white">sqltest</code>), 628/628 SQLLogicTest files (~7.4M assertions), 7,000+ unit tests, and SQLite TCL conformance suite.
             </p>
-          </a>
+          </div>
+          <div class="mt-4 pt-3 border-t border-night-700/80 font-mono text-xs text-neon-cyan group-hover:underline">
+            [ CONFORMANCE REPORT &rarr; ]
+          </div>
+        </a>
 
-          <!-- Install -->
-          <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-8 border border-gray-300 dark:border-gray-600">
-            <div class="flex items-center gap-3 mb-4">
-              <div class="w-10 h-10 bg-gray-100 dark:bg-gray-700 rounded-lg flex items-center justify-center">
-                <svg class="w-5 h-5 text-gray-600 dark:text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
-                </svg>
-              </div>
-              <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100" data-i18n="home-install-title">
-                Install
-              </h3>
+        <a
+          href="benchmarks.html"
+          class="hard-cut group instrument-panel p-5 flex flex-col justify-between hover:border-neon-cyan-dim"
+        >
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-sm text-white group-hover:text-neon-cyan">benchmarks</span>
+              <span class="rounded-full border border-neon-orange-dim/60 px-2.5 py-0.5 font-mono text-[11px] text-neon-orange">M3 Ultra</span>
             </div>
-            <div class="space-y-3">
-              <div>
-                <div class="text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="home-install-cargo">Cargo</div>
-                <code class="block bg-gray-100 dark:bg-gray-900 rounded px-3 py-2 text-sm font-mono text-gray-800 dark:text-gray-200">cargo install vibesql-cli</code>
-              </div>
-              <div>
-                <div class="text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="home-install-library">As a library</div>
-                <code class="block bg-gray-100 dark:bg-gray-900 rounded px-3 py-2 text-sm font-mono text-gray-800 dark:text-gray-200">cargo add vibesql</code>
-              </div>
+            <p class="text-sm text-fog-200">
+              Measured on Mac Studio M3 Ultra (28 cores, 96 GB RAM) against SQLite, DuckDB, and MySQL across TPC-H (22/22, SF 0.01), TPC-DS (SF 0.01), TPC-C (SF 1.0), and Sysbench.
+            </p>
+          </div>
+          <div class="mt-4 pt-3 border-t border-night-700/80 font-mono text-xs text-neon-orange group-hover:underline">
+            [ BENCHMARKS &amp; METHODOLOGY &rarr; ]
+          </div>
+        </a>
+
+        <div class="instrument-panel p-5 flex flex-col justify-between">
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-sm text-white">glass-box engine</span>
+              <span class="rounded-full border border-night-700 px-2.5 py-0.5 font-mono text-[11px] text-fog-400">MIT / Apache-2.0</span>
             </div>
+            <p class="text-sm text-fog-200">
+              Arena SQL:1999 parser &rarr; cost-based join &amp; index planner (<code class="font-mono text-xs text-white">ExplainExecutor</code>) &rarr; hybrid row + vectorized columnar executor &rarr; B-tree / WAL / OPFS / Raft.
+            </p>
+          </div>
+          <div class="mt-4 pt-3 border-t border-night-700/80 space-y-1.5 font-mono text-xs">
+            <code class="block rounded bg-night-950 border border-night-700 px-2.5 py-1 text-fog-200">cargo install vibesql-cli</code>
+            <code class="block rounded bg-night-950 border border-night-700 px-2.5 py-1 text-fog-200">cargo add vibesql</code>
           </div>
         </div>
       </section>
-
-      <!-- Explore -->
-      <section>
-        <div class="grid md:grid-cols-2 gap-6">
-          <a href="conformance.html" class="group bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600 hover:border-blue-500 dark:hover:border-blue-400 transition-colors">
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 mb-2" data-i18n="home-explore-conformance-title">
-              Conformance Report
-            </h3>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-explore-conformance-text">
-              Detailed breakdown of SQL:1999 standards compliance across 622 test files.
-            </p>
-          </a>
-          <a href="benchmarks.html" class="group bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600 hover:border-blue-500 dark:hover:border-blue-400 transition-colors">
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 mb-2" data-i18n="home-explore-bench-title">
-              Performance Benchmarks
-            </h3>
-            <p class="text-gray-600 dark:text-gray-300" data-i18n="home-explore-bench-text">
-              TPC-H, TPC-DS, TPC-C, and Sysbench results vs SQLite, DuckDB, and MySQL.
-            </p>
-          </a>
-        </div>
-      </section>
-
     </main>
 
     <!-- Footer -->
-    <footer class="mt-12 text-center text-sm text-gray-500 dark:text-gray-400 pb-6 space-y-1">
-      <p data-i18n="home-footer">VibeSQL &mdash; A pure-Rust SQL database built for speed</p>
-      <p id="build-timestamp" class="text-xs text-gray-400 dark:text-gray-500"></p>
+    <footer class="max-w-7xl mx-auto px-4 py-8 mt-8 border-t border-night-700 font-mono text-xs text-fog-400 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <span>
+          An origin-proof exhibit from
+          <a href="https://2amlogic.com" target="_blank" rel="noopener noreferrer" class="text-neon-orange hover:text-neon-cyan hover:underline">2AM Logic</a>
+        </span>
+        <a href="https://github.com/2AMLogic/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          github.com/2AMLogic/vibesql
+        </a>
+        <a href="https://crates.io/crates/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          crates.io/crates/vibesql
+        </a>
+      </div>
+      <p id="build-timestamp" class="text-xs text-fog-400"></p>
     </footer>
   </div>
 
-  <script type="module" src="/src/homepage.ts"></script>
+  <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

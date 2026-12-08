@@ -78,10 +78,17 @@ impl Default for MemoryConfig {
             .and_then(|s| parse_memory_size(&s))
             .unwrap_or(DEFAULT_MEMORY_BUDGET);
 
-        let temp_directory = env::var("VIBESQL_TEMP_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env::temp_dir().join("vibesql"));
+        let temp_directory =
+            env::var("VIBESQL_TEMP_DIR").ok().map(PathBuf::from).unwrap_or_else(|| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    PathBuf::from("/vibesql-tmp")
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    env::temp_dir().join("vibesql")
+                }
+            });
 
         let spill_threshold = env::var("VIBESQL_SPILL_THRESHOLD")
             .ok()

@@ -26,7 +26,7 @@ impl SelectExecutor<'_> {
         schema: &CombinedSchema,
     ) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
         #[cfg(feature = "profile-q6")]
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
 
         // Phase 1: Apply auto-vectorized filtering to get filtered batch
         let filtered_batch = if predicates.is_empty() {
@@ -130,7 +130,7 @@ impl SelectExecutor<'_> {
             .any(|spec| matches!(&spec.source, columnar::AggregateSource::Expression(_)));
 
         #[cfg(feature = "profile-q6")]
-        let expr_start = std::time::Instant::now();
+        let expr_start = instant::Instant::now();
 
         let (expanded_batch, agg_cols) = if has_expression_aggs {
             // Clone the batch so we can add computed expression columns
@@ -261,7 +261,7 @@ impl SelectExecutor<'_> {
         }
 
         #[cfg(feature = "profile-q6")]
-        let group_start = std::time::Instant::now();
+        let group_start = instant::Instant::now();
 
         // Phase 4: Execute SIMD-accelerated GROUP BY aggregation directly on batch
         // Uses columnar_group_by_batch for 3-5x improvement over scalar path

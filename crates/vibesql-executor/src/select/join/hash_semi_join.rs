@@ -355,7 +355,7 @@ pub(super) fn hash_semi_join_with_filter(
     database: &vibesql_storage::Database,
 ) -> Result<FromResult, ExecutorError> {
     let debug = std::env::var("SEMI_JOIN_DEBUG").is_ok();
-    let start = std::time::Instant::now();
+    let start = instant::Instant::now();
 
     // If no additional filter, use the simpler version
     if additional_filter.is_none() {

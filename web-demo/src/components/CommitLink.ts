@@ -5,7 +5,7 @@
  * Supports both full and truncated commit hash display.
  */
 
-const GITHUB_REPO = 'https://github.com/rjwalters/vibesql'
+const GITHUB_REPO = 'https://github.com/2AMLogic/vibesql'
 
 export interface CommitLinkOptions {
   /** Whether to truncate the commit hash to 7 characters (default: true) */
@@ -43,7 +43,7 @@ export function commitLink(commit: string, options: CommitLinkOptions = {}): str
   const displayHash = truncate ? commit.slice(0, 7) : commit
   const href = `${GITHUB_REPO}/commit/${commit}`
 
-  const baseClasses = 'font-mono text-blue-600 dark:text-blue-400 hover:underline'
+  const baseClasses = 'font-mono text-neon-cyan hover:underline'
   const blockClasses = block ? 'block' : ''
   const allClasses = [baseClasses, blockClasses, className].filter(Boolean).join(' ')
 
@@ -68,7 +68,7 @@ export function prLink(
   }
 
   const href = `${GITHUB_REPO}/pull/${prNumber}`
-  const baseClasses = 'text-blue-600 dark:text-blue-400 hover:underline'
+  const baseClasses = 'font-mono text-neon-cyan hover:underline'
   const allClasses = [baseClasses, className].filter(Boolean).join(' ')
 
   return `<a href="${href}" target="_blank" rel="noopener noreferrer" class="${allClasses}">PR #${prNumber}</a>`
@@ -93,7 +93,7 @@ export function createCommitLinkElement(
   a.rel = 'noopener noreferrer'
   a.textContent = truncate ? commit.slice(0, 7) : commit
   a.title = `View commit ${commit}`
-  a.className = `font-mono text-blue-600 dark:text-blue-400 hover:underline ${className}`.trim()
+  a.className = `font-mono text-neon-cyan hover:underline ${className}`.trim()
 
   return a
 }

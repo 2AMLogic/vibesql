@@ -1,134 +1,79 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title data-i18n="benchmarks-title">Performance Benchmarks - VibeSQL</title>
+  <title>vibesql — Benchmarks · 2AM Logic</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-  <!-- Prevent flash of unstyled content by applying theme before page renders -->
-  <script>
-    (function() {
-      const savedTheme = localStorage.getItem('theme');
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const theme = savedTheme ?? (prefersDark ? 'dark' : 'light');
-      if (theme === 'dark') {
-        document.documentElement.classList.add('dark');
-      }
-    })();
-  </script>
 </head>
-<body class="bg-white dark:bg-gray-800">
-  <div id="app" class="min-h-screen bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100">
-    <!-- Header -->
-    <header class="bg-white dark:bg-gray-800 shadow-md border-b border-gray-300 dark:border-gray-600">
-      <div class="max-w-7xl mx-auto px-4 py-4 flex justify-between items-center flex-wrap gap-4">
-        <h1 class="text-3xl font-bold text-primary-light dark:text-primary-dark" data-i18n="benchmarks-heading">
-          VibeSQL - Performance Benchmarks
-        </h1>
+<body class="bg-night-950 text-fog-200">
+  <div id="app" class="min-h-screen bg-gradient-to-b from-night-950 via-night-900 to-night-950">
+    <!-- Instrument Header -->
+    <header class="border-b border-night-700 bg-night-950/90 backdrop-blur-sm sticky top-0 z-40">
+      <div class="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center flex-wrap gap-3">
+        <div class="flex items-center gap-3">
+          <a href="./" class="font-mono text-2xl font-bold tracking-wider neon-orange">
+            vibesql
+          </a>
+          <span class="inline-block rounded-full border border-neon-orange-dim/60 px-2.5 py-0.5 font-mono text-xs text-neon-orange">
+            benchmarks
+          </span>
+        </div>
         <div id="nav-container"></div>
       </div>
     </header>
 
     <!-- Main Content -->
-    <main class="max-w-7xl mx-auto px-4 py-6 space-y-8">
-      <!-- Benchmark Suite Tabs - Dual Section Layout -->
-      <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-4 border border-gray-300 dark:border-gray-600">
+    <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+      <!-- Explicit Hardware, Scale-Factor & Baseline Context Banner (POSITIONING.md Guardrail) -->
+      <section class="instrument-panel p-5 space-y-1.5">
+        <h1 class="font-mono text-lg text-white">Measured Performance Benchmarks</h1>
+        <p class="font-mono text-xs text-neon-cyan">
+          Hardware: Mac Studio M3 Ultra (28 cores, 96 GB RAM) &middot; Baselines: SQLite, DuckDB, MySQL &middot; Stated scale factors per suite (TPC-H SF 0.01, TPC-DS SF 0.01, TPC-C SF 1.0)
+        </p>
+      </section>
+
+      <!-- Benchmark Suite Tabs -->
+      <div class="instrument-panel p-4">
         <div class="flex flex-col lg:flex-row gap-4 lg:gap-8">
-          <!-- Embedded Section -->
           <div class="flex-1">
-            <h3 class="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400 font-semibold mb-2 px-1" data-i18n="bench-section-embedded">Embedded</h3>
-            <nav class="flex flex-wrap gap-2" role="tablist" aria-label="Embedded benchmark suites">
-              <button
-                id="tab-tpcc"
-                role="tab"
-                aria-selected="true"
-                data-mode="embedded"
-                class="benchmark-tab benchmark-tab--active px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+            <h3 class="font-mono text-[11px] uppercase tracking-wider text-fog-400 font-semibold mb-2 px-1" data-i18n="bench-section-embedded">Embedded</h3>
+            <nav class="flex flex-wrap gap-1.5" role="tablist" aria-label="Embedded benchmark suites">
+              <button id="tab-tpcc" role="tab" aria-selected="true" data-mode="embedded" class="hard-cut benchmark-tab benchmark-tab--active px-3 py-1.5 rounded text-xs font-medium">
                 TPC-C
               </button>
-              <button
-                id="tab-tpcds"
-                role="tab"
-                aria-selected="false"
-                data-mode="embedded"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-tpcds" role="tab" aria-selected="false" data-mode="embedded" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 TPC-DS
               </button>
-              <button
-                id="tab-tpch"
-                role="tab"
-                aria-selected="false"
-                data-mode="embedded"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-tpch" role="tab" aria-selected="false" data-mode="embedded" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 TPC-H
               </button>
-              <button
-                id="tab-sysbench-embedded"
-                role="tab"
-                aria-selected="false"
-                data-mode="embedded"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-sysbench-embedded" role="tab" aria-selected="false" data-mode="embedded" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 Sysbench
               </button>
-              <button
-                id="tab-footprint-embedded"
-                role="tab"
-                aria-selected="false"
-                data-mode="embedded"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-footprint-embedded" role="tab" aria-selected="false" data-mode="embedded" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 Footprint
               </button>
             </nav>
           </div>
 
-          <!-- Divider -->
-          <div class="hidden lg:block w-px bg-gray-300 dark:bg-gray-600"></div>
-          <div class="lg:hidden h-px bg-gray-300 dark:bg-gray-600"></div>
+          <div class="hidden lg:block w-px bg-night-700"></div>
+          <div class="lg:hidden h-px bg-night-700"></div>
 
-          <!-- Server Section -->
           <div class="flex-1">
-            <h3 class="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400 font-semibold mb-2 px-1" data-i18n="bench-section-server">Server</h3>
-            <nav class="flex flex-wrap gap-2" role="tablist" aria-label="Server benchmark suites">
-              <button
-                id="tab-tpcc-server"
-                role="tab"
-                aria-selected="false"
-                data-mode="server"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+            <h3 class="font-mono text-[11px] uppercase tracking-wider text-fog-400 font-semibold mb-2 px-1" data-i18n="bench-section-server">Server</h3>
+            <nav class="flex flex-wrap gap-1.5" role="tablist" aria-label="Server benchmark suites">
+              <button id="tab-tpcc-server" role="tab" aria-selected="false" data-mode="server" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 TPC-C
               </button>
-              <button
-                id="tab-tpch-server"
-                role="tab"
-                aria-selected="false"
-                data-mode="server"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-tpch-server" role="tab" aria-selected="false" data-mode="server" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 TPC-H
               </button>
-              <button
-                id="tab-sysbench-server"
-                role="tab"
-                aria-selected="false"
-                data-mode="server"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-sysbench-server" role="tab" aria-selected="false" data-mode="server" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 Sysbench
               </button>
-              <button
-                id="tab-footprint-server"
-                role="tab"
-                aria-selected="false"
-                data-mode="server"
-                class="benchmark-tab px-3 py-1.5 rounded-md text-sm font-medium transition-all focus:outline-none focus:ring-2 focus:ring-primary-light"
-              >
+              <button id="tab-footprint-server" role="tab" aria-selected="false" data-mode="server" class="hard-cut benchmark-tab px-3 py-1.5 rounded text-xs font-medium">
                 Footprint
               </button>
             </nav>
@@ -137,52 +82,50 @@
       </div>
 
       <!-- Summary Cards -->
-      <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-          <h3 class="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2" data-i18n="bench-vs-sqlite">vs SQLite</h3>
-          <p id="avg-speedup-sqlite" class="text-3xl font-bold text-primary-light dark:text-primary-dark" data-i18n="bench-loading">
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div class="instrument-panel p-5">
+          <h3 class="font-mono text-xs text-fog-400 mb-1.5" data-i18n="bench-vs-sqlite">vs SQLite</h3>
+          <p id="avg-speedup-sqlite" class="font-mono text-2xl font-bold text-neon-orange" data-i18n="bench-loading">
             Loading...
           </p>
-          <p id="avg-speedup-sqlite-label" class="text-sm text-gray-500 dark:text-gray-400 mt-1" data-i18n="bench-avg-speedup">average speedup</p>
+          <p id="avg-speedup-sqlite-label" class="font-mono text-xs text-fog-400 mt-1" data-i18n="bench-avg-speedup">average speedup</p>
         </div>
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-          <h3 class="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2" data-i18n="bench-vs-duckdb">vs DuckDB</h3>
-          <p id="avg-speedup-duckdb" class="text-3xl font-bold text-primary-light dark:text-primary-dark" data-i18n="bench-loading">
+        <div class="instrument-panel p-5">
+          <h3 class="font-mono text-xs text-fog-400 mb-1.5" data-i18n="bench-vs-duckdb">vs DuckDB</h3>
+          <p id="avg-speedup-duckdb" class="font-mono text-2xl font-bold text-neon-cyan" data-i18n="bench-loading">
             Loading...
           </p>
-          <p id="avg-speedup-duckdb-label" class="text-sm text-gray-500 dark:text-gray-400 mt-1" data-i18n="bench-avg-speedup">average speedup</p>
+          <p id="avg-speedup-duckdb-label" class="font-mono text-xs text-fog-400 mt-1" data-i18n="bench-avg-speedup">average speedup</p>
         </div>
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-          <h3 class="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2" data-i18n="bench-ops-tested">Operations Tested</h3>
-          <p id="ops-tested" class="text-3xl font-bold text-primary-light dark:text-primary-dark">
+        <div class="instrument-panel p-5">
+          <h3 class="font-mono text-xs text-fog-400 mb-1.5" data-i18n="bench-ops-tested">Operations Tested</h3>
+          <p id="ops-tested" class="font-mono text-2xl font-bold text-white">
             -
           </p>
-          <p id="ops-tested-label" class="text-sm text-gray-500 dark:text-gray-400 mt-1" data-i18n="bench-tpch-ops-label">TPC-H queries</p>
+          <p id="ops-tested-label" class="font-mono text-xs text-fog-400 mt-1" data-i18n="bench-tpch-ops-label">TPC-H queries</p>
         </div>
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-          <h3 class="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2" data-i18n="bench-last-updated">Last Updated</h3>
-          <p id="last-updated" class="text-3xl font-bold text-primary-light dark:text-primary-dark">
+        <div class="instrument-panel p-5">
+          <h3 class="font-mono text-xs text-fog-400 mb-1.5" data-i18n="bench-last-updated">Last Updated</h3>
+          <p id="last-updated" class="font-mono text-2xl font-bold text-white">
             -
           </p>
-          <p class="text-sm text-gray-500 dark:text-gray-400 mt-1" data-i18n="bench-from-main">from main branch</p>
+          <p class="font-mono text-xs text-fog-400 mt-1" data-i18n="bench-from-main">from main branch</p>
         </div>
       </div>
 
-      <!-- Analysis & Roadmap (Discussion) -->
-      <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-        <div id="discussion-content" class="prose prose-sm dark:prose-invert max-w-none text-gray-900 dark:text-gray-100">
-          <!-- Content populated by JavaScript based on selected tab -->
-        </div>
+      <!-- Analysis & Discussion -->
+      <div class="instrument-panel p-6">
+        <div id="discussion-content" class="prose prose-sm prose-invert max-w-none text-fog-200"></div>
       </div>
 
       <!-- Benchmark Results Table -->
-      <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-        <h2 class="text-2xl font-semibold text-gray-900 dark:text-gray-100 mb-4" data-i18n="bench-results-title">
+      <div class="instrument-panel p-6">
+        <h2 class="font-mono text-base font-semibold text-white mb-4" data-i18n="bench-results-title">
           Benchmark Results
         </h2>
         <div class="overflow-x-auto">
-          <table id="results-table" class="w-full text-sm text-left">
-            <thead class="text-xs uppercase bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 border-b border-gray-300 dark:border-gray-600">
+          <table id="results-table" class="w-full font-mono text-xs text-left">
+            <thead class="uppercase bg-night-900 text-neon-cyan border-b border-night-700">
               <tr>
                 <th class="px-4 py-3" data-i18n="bench-table-operation">Operation</th>
                 <th class="px-4 py-3 text-right" data-i18n="bench-table-vibesql">VibeSQL</th>
@@ -190,9 +133,9 @@
                 <th class="px-4 py-3 text-right" data-i18n="bench-table-duckdb">DuckDB</th>
               </tr>
             </thead>
-            <tbody id="results-tbody" class="divide-y divide-gray-300 dark:divide-gray-600">
+            <tbody id="results-tbody" class="divide-y divide-night-700">
               <tr>
-                <td colspan="4" class="px-4 py-8 text-center text-gray-500 dark:text-gray-400" data-i18n="bench-table-loading">
+                <td colspan="4" class="px-4 py-8 text-center text-fog-400" data-i18n="bench-table-loading">
                   Loading benchmark results...
                 </td>
               </tr>
@@ -202,8 +145,8 @@
       </div>
 
       <!-- Performance Chart -->
-      <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-        <h2 class="text-2xl font-semibold text-gray-900 dark:text-gray-100 mb-4" data-i18n="bench-perf-comparison">
+      <div class="instrument-panel p-6">
+        <h2 class="font-mono text-base font-semibold text-white mb-4" data-i18n="bench-perf-comparison">
           Performance Comparison
         </h2>
         <div class="relative" style="height: 400px;">
@@ -212,20 +155,29 @@
       </div>
 
       <!-- Methodology -->
-      <div class="bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-300 dark:border-gray-600">
-        <h2 class="text-2xl font-semibold text-gray-900 dark:text-gray-100 mb-4" data-i18n="bench-methodology-title">
+      <div class="instrument-panel p-6">
+        <h2 class="font-mono text-base font-semibold text-white mb-4" data-i18n="bench-methodology-title">
           Methodology
         </h2>
-        <div id="methodology-content" class="prose prose-sm dark:prose-invert max-w-none text-gray-900 dark:text-gray-100">
-          <!-- Content populated by JavaScript based on selected tab -->
-        </div>
+        <div id="methodology-content" class="prose prose-sm prose-invert max-w-none text-fog-200"></div>
       </div>
     </main>
 
     <!-- Footer -->
-    <footer class="mt-12 text-center text-sm text-gray-500 dark:text-gray-400 pb-6 space-y-1">
-      <p data-i18n="footer-tagline">VibeSQL - SQL:1999 Database in WebAssembly</p>
-      <p id="build-timestamp" class="text-xs text-gray-400 dark:text-gray-500"></p>
+    <footer class="max-w-7xl mx-auto px-4 py-8 mt-8 border-t border-night-700 font-mono text-xs text-fog-400 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <span>
+          An origin-proof exhibit from
+          <a href="https://2amlogic.com" target="_blank" rel="noopener noreferrer" class="text-neon-orange hover:text-neon-cyan hover:underline">2AM Logic</a>
+        </span>
+        <a href="https://github.com/2AMLogic/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          github.com/2AMLogic/vibesql
+        </a>
+        <a href="https://crates.io/crates/vibesql" target="_blank" rel="noopener noreferrer" class="hover:text-neon-cyan">
+          crates.io/crates/vibesql
+        </a>
+      </div>
+      <p id="build-timestamp" class="text-xs text-fog-400"></p>
     </footer>
   </div>
 

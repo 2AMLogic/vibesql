@@ -819,13 +819,20 @@ impl IndexManager {
         table_name: &str,
         index_name: &str,
     ) -> Result<PathBuf, StorageError> {
-        let index_dir = self
-            .database_path
-            .as_ref()
-            .map(|p| p.join("indexes"))
-            .unwrap_or_else(|| std::env::temp_dir().join("vibesql_indexes"));
+        let index_dir =
+            self.database_path.as_ref().map(|p| p.join("indexes")).unwrap_or_else(|| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    PathBuf::from("/vibesql-data/indexes")
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::env::temp_dir().join("vibesql_indexes")
+                }
+            });
 
-        // Create indexes directory if needed
+        // Create indexes directory if needed (native filesystem only; OPFS paths are virtual)
+        #[cfg(not(target_arch = "wasm32"))]
         std::fs::create_dir_all(&index_dir).map_err(|e| {
             StorageError::IoError(format!("Failed to create index directory: {}", e))
         })?;
@@ -2183,7 +2190,7 @@ mod tests {
         let mut manager = IndexManager::new();
         const N: usize = 4000;
 
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
         for i in 0..N {
             let table_name = format!("t{i}");
             let index_name = format!("idx_t{i}");

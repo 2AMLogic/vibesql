@@ -90,7 +90,7 @@ pub fn execute_columnar_batch(
 
     // Phase 1: Apply auto-vectorized filtering
     #[cfg(feature = "profile-q6")]
-    let filter_start = std::time::Instant::now();
+    let filter_start = instant::Instant::now();
 
     let filtered_batch =
         if predicates.is_empty() { batch.clone() } else { simd_filter_batch(batch, predicates)? };
@@ -108,7 +108,7 @@ pub fn execute_columnar_batch(
 
     // Phase 2: Compute aggregates on filtered batch
     #[cfg(feature = "profile-q6")]
-    let agg_start = std::time::Instant::now();
+    let agg_start = instant::Instant::now();
 
     let results = compute_batch_aggregates(&filtered_batch, aggregates)?;
 

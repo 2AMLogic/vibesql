@@ -1,22 +1,29 @@
 // Type declarations for WASM module
-// The WASM package is generated at build time and not available during type checking
-declare module '*/vibesql_wasm' {
+// The WASM package is generated at build time and not available during standalone type checking
+import type {
+  ExecuteResult,
+  ExplainOutput,
+  QueryResult,
+  StatementOutput,
+  TableSchema,
+} from './db/types'
+
+declare module '*/vibesql_wasm.js' {
   export default function init(): Promise<void>
+  export function set_locale(locale: string): void
+  export function get_locale(): string
+  export function get_locale_changed_message(localeName: string): string
   export class Database {
-    execute(sql: string): {
-      columns: string[]
-      rows: (string | number | boolean | null)[][]
-      row_count: number
-    }
-    execute_batch(sql: string): void
-    get_tables(): string[]
-    get_schema(table: string): {
-      name: string
-      columns: Array<{
-        name: string
-        data_type: string
-        nullable: boolean
-      }>
-    }
+    constructor()
+    static newWithPersistence(): Promise<Database>
+    execute(sql: string): ExecuteResult
+    query(sql: string): QueryResult
+    run(sql: string): StatementOutput[]
+    explain(sql: string): ExplainOutput
+    list_tables(): string[]
+    describe_table(table: string): TableSchema
+    load_employees(): ExecuteResult
+    load_northwind(): ExecuteResult
+    version(): string
   }
 }
