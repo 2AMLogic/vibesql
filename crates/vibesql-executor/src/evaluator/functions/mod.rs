@@ -32,6 +32,27 @@ pub(crate) mod string;
 mod system;
 mod vector;
 
+/// Evaluate a scalar function that needs the narrow blob-metadata lookup
+/// (#6444), or return `None` if `name` is not such a function and the caller
+/// should fall through to [`eval_scalar_function`].
+///
+/// This is the *only* place the lookup enters function evaluation: per the
+/// operator ruling on #6444 (2026-12-08) no database handle or general executor
+/// context is threaded through `eval_scalar_function()`. Callers pass `None`
+/// when they have no database, and for schema-attached expressions (CHECK /
+/// generated column / index), which must not depend on other tables' contents.
+pub(super) fn eval_blob_lookup_function(
+    name: &str,
+    args: &[vibesql_types::SqlValue],
+    lookup: Option<&dyn vibesql_storage::BlobMetadataLookup>,
+) -> Option<Result<vibesql_types::SqlValue, ExecutorError>> {
+    if name.eq_ignore_ascii_case("STORAGE_SIZE") {
+        Some(storage::eval_storage_size(args, lookup))
+    } else {
+        None
+    }
+}
+
 /// Evaluate a scalar function on given argument values
 ///
 /// This handles SQL scalar functions that don't depend on table schemas
@@ -253,7 +274,10 @@ pub(super) fn eval_scalar_function(
 
         // Storage/Blob functions
         "STORAGE_URL" => storage::eval_storage_url(args),
-        "STORAGE_SIZE" => storage::eval_storage_size(args),
+        // No blob-metadata lookup on this generic path (DEFAULT materialization,
+        // CURRENT_* shims, ...): STORAGE_SIZE yields NULL here. Evaluators with a
+        // database route it through `eval_blob_lookup_function` first (#6444).
+        "STORAGE_SIZE" => storage::eval_storage_size(args, None),
 
         // Spatial/Geometric functions
         #[cfg(feature = "spatial")]

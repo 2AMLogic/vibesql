@@ -6,9 +6,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 pub mod id;
+pub mod lookup;
 pub mod service;
 
 pub use id::BlobId;
+pub use lookup::{BlobMetadataLookup, DatabaseBlobMetadataLookup};
 pub use service::BlobStorageService;
 
 /// Metadata for a stored blob
