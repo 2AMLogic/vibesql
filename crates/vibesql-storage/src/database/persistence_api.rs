@@ -84,15 +84,58 @@ impl Database {
         hasher.finish() as u32
     }
 
-    /// Sync all pending WAL entries to disk
+    /// Durability barrier for all WAL entries emitted so far.
     ///
-    /// Blocks until all pending entries have been written and flushed.
-    /// This is useful for ensuring durability before returning to the user.
+    /// When persistence is enabled with a file-backed engine, this blocks
+    /// until every entry emitted before the call has been written, flushed,
+    /// and synced to stable storage (`File::sync_data`), and returns `Ok`
+    /// only if that whole barrier succeeded (#6774). An append/flush/sync
+    /// failure — including one from an earlier automatic batch — is returned
+    /// as an error; once the WAL writer has failed, every later call fails
+    /// too.
+    ///
+    /// Preconditions and limits:
+    /// * With **no persistence engine** this is a no-op that returns `Ok(())`: nothing is made
+    ///   durable. Callers that need durability must enable persistence first (see
+    ///   [`Database::persistence_enabled`]).
+    /// * In `Volatile` durability mode the engine discards entries, so there is nothing to sync.
+    /// * An engine over an in-memory sink reports [`Database::persistence_provides_durable_sync`]
+    ///   as `false`; its barrier is only a flush.
+    /// * An error does not roll back in-memory state that was already applied (e.g. a transaction
+    ///   committed before its commit-time sync).
     pub fn sync_persistence(&self) -> Result<(), StorageError> {
         if let Some(engine) = &self.persistence_engine {
             engine.sync()
         } else {
             Ok(())
+        }
+    }
+
+    /// Whether [`Database::sync_persistence`] reaches stable storage: `true`
+    /// only for an enabled, file-backed persistence engine.
+    pub fn persistence_provides_durable_sync(&self) -> bool {
+        self.persistence_engine.as_ref().is_some_and(|e| e.provides_durable_sync())
+    }
+
+    /// Truncate the live WAL after a checkpoint at `checkpoint_lsn` (#6801).
+    ///
+    /// Routes the truncation through the persistence engine's writer thread
+    /// so the running writer is redirected to the replacement WAL file and
+    /// later commits keep reaching the current WAL pathname (a plain
+    /// [`crate::wal::truncate_wal`] on the path would leave the engine
+    /// appending to the old, unlinked inode). See
+    /// [`crate::wal::PersistenceEngine::truncate_wal`] for the error contract.
+    ///
+    /// Returns `Ok(None)` when persistence is not enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn truncate_persistence_wal(
+        &self,
+        checkpoint_lsn: crate::wal::Lsn,
+        safety_buffer: Option<u64>,
+    ) -> Result<Option<crate::wal::TruncateResult>, StorageError> {
+        match &self.persistence_engine {
+            Some(engine) => engine.truncate_wal(checkpoint_lsn, safety_buffer).map(Some),
+            None => Ok(None),
         }
     }
 

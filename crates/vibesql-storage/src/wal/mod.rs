@@ -69,6 +69,7 @@
 
 pub mod checkpoint;
 pub mod durability;
+pub(crate) mod durable_fs;
 pub mod engine;
 pub mod entry;
 pub mod format;
@@ -85,7 +86,7 @@ pub use checkpoint::{
 };
 pub use durability::{DurabilityConfig, DurabilityMode, TransactionDurability};
 pub use engine::{
-    FlushNotifier, PersistenceConfig, PersistenceEngine, PersistenceStats, WalMessage,
+    FlushNotifier, FlushWaiter, PersistenceConfig, PersistenceEngine, PersistenceStats, WalMessage,
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_FLUSH_COUNT, DEFAULT_FLUSH_INTERVAL_MS,
 };
 pub use entry::{Lsn, WalEntry, WalIndexDefinition, WalIndexKind, WalIndexOwner, WalOp, WalOpTag};
@@ -100,4 +101,4 @@ pub use scheduler::{
     DEFAULT_WAL_SIZE_THRESHOLD,
 };
 pub use truncate::{truncate_wal, upgrade_wal_to_current_version, TruncateResult};
-pub use writer::{verify_checksum, WalWriter};
+pub use writer::{verify_checksum, WalSink, WalWriter};

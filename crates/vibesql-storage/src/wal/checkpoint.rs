@@ -44,7 +44,7 @@ use std::{
 
 use crate::{
     persistence::binary::io::{read_u32, read_u64, write_u32, write_u64},
-    wal::entry::Lsn,
+    wal::{durable_fs, entry::Lsn},
     StorageError,
 };
 
@@ -217,8 +217,9 @@ impl CheckpointWriter {
     pub fn new<P: AsRef<Path>>(checkpoint_dir: P) -> Result<Self, StorageError> {
         let checkpoint_dir = checkpoint_dir.as_ref().to_path_buf();
 
-        // Create checkpoint directory if it doesn't exist
-        fs::create_dir_all(&checkpoint_dir).map_err(|e| {
+        // Create checkpoint directory if it doesn't exist, making the new
+        // directory entry durable (#6774).
+        durable_fs::create_dir_all_durable(&checkpoint_dir).map_err(|e| {
             StorageError::IoError(format!("Failed to create checkpoint dir: {}", e))
         })?;
 
@@ -245,8 +246,10 @@ impl CheckpointWriter {
 
     /// Create a checkpoint file with the given data
     ///
-    /// The checkpoint is written atomically: data is first written to a temp file,
-    /// then renamed to the final location.
+    /// The checkpoint is written atomically and durably: data is written to a
+    /// temp file, flushed and fsynced, renamed to the final location, and the
+    /// checkpoint directory is fsynced (#6774). Any failure is returned before
+    /// the checkpoint is reported as created.
     pub fn create_checkpoint(
         &mut self,
         lsn: Lsn,
@@ -269,8 +272,10 @@ impl CheckpointWriter {
         let temp_path = self.checkpoint_dir.join(format!("checkpoint_{}.tmp", checkpoint_id));
         let final_path = self.checkpoint_dir.join(format!("checkpoint_{}.vchk", checkpoint_id));
 
-        // Write to temp file
-        {
+        // Write to temp file, flush, and fsync it before publishing (#6774):
+        // without the fsync a power loss after the rename could leave the
+        // final checkpoint name pointing at a zero-length/partial file.
+        let write_result = (|| {
             let file = File::create(&temp_path).map_err(|e| {
                 StorageError::IoError(format!("Failed to create temp checkpoint: {}", e))
             })?;
@@ -284,14 +289,23 @@ impl CheckpointWriter {
                 StorageError::IoError(format!("Failed to write checkpoint data: {}", e))
             })?;
 
-            writer
-                .flush()
+            let file = writer
+                .into_inner()
                 .map_err(|e| StorageError::IoError(format!("Failed to flush checkpoint: {}", e)))?;
+            durable_fs::sync_temp_file(&file, &temp_path)
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
         }
 
-        // Atomically rename temp file to final path
-        fs::rename(&temp_path, &final_path)
-            .map_err(|e| StorageError::IoError(format!("Failed to finalize checkpoint: {}", e)))?;
+        // Atomically rename temp file to final path, then fsync the checkpoint
+        // directory so the new directory entry is durable. A failure here is
+        // propagated, so the caller never truncates the WAL on the strength of
+        // a checkpoint whose publication is not known to be durable.
+        durable_fs::publish_renamed(&temp_path, &final_path).map_err(|e| {
+            StorageError::IoError(format!("Failed to finalize checkpoint: {}", e.error))
+        })?;
 
         // Get file size
         let file_size = fs::metadata(&final_path)
@@ -957,5 +971,60 @@ mod tests {
             err.to_string().contains("Unsupported checkpoint version"),
             "expected version error, got: {err}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Durable publication (#6774)
+    // ------------------------------------------------------------------
+
+    use crate::wal::durable_fs::{arm_fail_point, FailPoint};
+
+    fn vchk_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "vchk" || x == "tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn test_checkpoint_temp_sync_failure_publishes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = CheckpointWriter::new(dir.path()).unwrap();
+        arm_fail_point(FailPoint::TempSync, &dir.path().join("checkpoint_1.tmp"));
+        assert!(writer.create_checkpoint(10, b"payload", 1).is_err());
+        assert!(vchk_files(dir.path()).is_empty(), "no checkpoint or temp file left behind");
+    }
+
+    #[test]
+    fn test_checkpoint_rename_failure_publishes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = CheckpointWriter::new(dir.path()).unwrap();
+        arm_fail_point(FailPoint::Rename, &dir.path().join("checkpoint_1.vchk"));
+        assert!(writer.create_checkpoint(10, b"payload", 1).is_err());
+        assert!(vchk_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn test_checkpoint_dir_sync_failure_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = CheckpointWriter::new(dir.path()).unwrap();
+        arm_fail_point(FailPoint::DirSync, dir.path());
+        // The rename happened, but the publication is not known to be durable,
+        // so the caller must not treat the checkpoint as created (and must not
+        // truncate the WAL on its strength).
+        assert!(writer.create_checkpoint(10, b"payload", 1).is_err());
+        // A retry succeeds.
+        writer.create_checkpoint(11, b"payload", 1).unwrap();
+    }
+
+    #[test]
+    fn test_checkpoint_writer_creates_missing_nested_dir() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("a").join("checkpoints");
+        let mut writer = CheckpointWriter::new(&nested).unwrap();
+        let info = writer.create_checkpoint(1, b"x", 0).unwrap();
+        assert!(info.path.exists());
     }
 }

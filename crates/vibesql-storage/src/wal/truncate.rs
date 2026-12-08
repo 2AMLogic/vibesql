@@ -29,7 +29,8 @@ use std::{
 
 use crate::{
     wal::{
-        entry::Lsn,
+        durable_fs,
+        entry::{Lsn, WalEntry},
         format::{WAL_HEADER_SIZE, WAL_VERSION},
         reader::{ReadResult, WalReader},
         writer::WalWriter,
@@ -65,14 +66,79 @@ pub struct TruncateResult {
 /// # Returns
 /// Information about what was truncated
 ///
-/// # Safety
-/// This operation is atomic - either the truncation succeeds completely or
-/// the original WAL remains unchanged.
+/// # Atomicity and durability
+/// The replacement WAL is published with temp-file write → flush → fsync →
+/// rename → parent-directory fsync (#6774), so after a successful return the
+/// truncated WAL is durable at `wal_path`. A failure before the rename leaves
+/// the original WAL untouched. A failure *after* the rename (directory fsync)
+/// is reported as an error even though `wal_path` already names the new file.
+///
+/// # Live writers
+/// This replaces the file at `wal_path` with a new inode. A process that still
+/// holds the old WAL open for appending (e.g. a running
+/// [`PersistenceEngine`](crate::wal::PersistenceEngine)) would keep writing to
+/// the unlinked inode and lose those entries on crash (#6801). Truncate a WAL
+/// owned by a live engine through
+/// [`PersistenceEngine::truncate_wal`](crate::wal::PersistenceEngine::truncate_wal)
+/// instead, which performs this on the writer thread and redirects the writer.
 pub fn truncate_wal(
     wal_path: &Path,
     checkpoint_lsn: Lsn,
     safety_buffer: Option<u64>,
 ) -> Result<TruncateResult, StorageError> {
+    truncate_wal_tracked(wal_path, checkpoint_lsn, safety_buffer, false)
+        .map(|(result, _)| result)
+        .map_err(|e| e.error)
+}
+
+/// How [`truncate_wal_tracked`] changed the file at the WAL pathname.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalReplacement {
+    /// Nothing was removed; the file is untouched.
+    Unchanged,
+    /// Every entry was removed and the file was cut back to its header in
+    /// place (same inode). Not fsynced here — see [`truncate_wal_tracked`].
+    TruncatedInPlace,
+    /// A new file was renamed over the pathname (new inode).
+    Renamed,
+}
+
+/// Error from [`truncate_wal_tracked`], recording whether `wal_path` was
+/// already replaced by the new file when the failure happened.
+#[derive(Debug)]
+pub(crate) struct TruncateError {
+    pub error: StorageError,
+    /// `true` when the rename succeeded, i.e. `wal_path` now names the
+    /// replacement WAL (a live writer must be redirected to it).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub replaced: bool,
+}
+
+impl From<StorageError> for TruncateError {
+    fn from(error: StorageError) -> Self {
+        Self { error, replaced: false }
+    }
+}
+
+/// [`truncate_wal`], additionally reporting how the WAL pathname was changed
+/// (and, on error, whether it was already replaced). Used by the persistence
+/// engine to decide whether its live writer must be redirected to a new inode.
+///
+/// With `allow_in_place`, a truncation that removes *every* entry cuts the
+/// existing file back to its header (`set_len`) instead of publishing a new
+/// file. This is only valid for the live engine, which (a) appends through an
+/// `O_APPEND` handle that keeps writing at the new end of the same inode and
+/// (b) covers the size change with its next durability barrier. The in-place
+/// cut is deliberately not fsynced here: the removed entries are all covered by
+/// the already-durable checkpoint, so if the cut is lost in a crash recovery
+/// simply skips them again. This avoids two fsyncs (temp file + directory) on
+/// the CLI's per-statement checkpoint path.
+pub(crate) fn truncate_wal_tracked(
+    wal_path: &Path,
+    checkpoint_lsn: Lsn,
+    safety_buffer: Option<u64>,
+    allow_in_place: bool,
+) -> Result<(TruncateResult, WalReplacement), TruncateError> {
     let safety_buffer = safety_buffer.unwrap_or(DEFAULT_SAFETY_BUFFER);
 
     // Calculate the cutoff LSN (keep entries after this)
@@ -115,38 +181,45 @@ pub fn truncate_wal(
 
     // If nothing to remove, no need to rewrite
     if entries_removed == 0 {
-        return Ok(TruncateResult {
-            entries_removed: 0,
-            entries_kept: entries_to_keep.len() as u64,
-            bytes_saved: 0,
-            oldest_lsn: entries_to_keep.first().map(|e| e.lsn),
-            newest_lsn: entries_to_keep.last().map(|e| e.lsn),
-        });
+        return Ok((
+            TruncateResult {
+                entries_removed: 0,
+                entries_kept: entries_to_keep.len() as u64,
+                bytes_saved: 0,
+                oldest_lsn: entries_to_keep.first().map(|e| e.lsn),
+                newest_lsn: entries_to_keep.last().map(|e| e.lsn),
+            },
+            WalReplacement::Unchanged,
+        ));
     }
 
-    // Write new WAL with remaining entries
-    {
-        let temp_file = File::create(&temp_path)
-            .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
-        let writer = BufWriter::new(temp_file);
-
-        let mut wal_writer = WalWriter::create(writer)?;
-
-        for entry in &entries_to_keep {
-            wal_writer.append(entry)?;
-        }
-
-        wal_writer.flush()?;
+    // Everything is covered by the checkpoint: cut the live file back to its
+    // header in place (see the function docs for why this is crash-safe).
+    if allow_in_place && entries_to_keep.is_empty() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(wal_path)
+            .and_then(|f| f.set_len(WAL_HEADER_SIZE as u64))
+            .map_err(|e| StorageError::IoError(format!("Failed to truncate WAL: {}", e)))?;
+        log::info!("WAL truncated in place: removed {} entries", entries_removed);
+        return Ok((
+            TruncateResult {
+                entries_removed,
+                entries_kept: 0,
+                bytes_saved: original_size.saturating_sub(WAL_HEADER_SIZE as u64),
+                oldest_lsn: None,
+                newest_lsn: None,
+            },
+            WalReplacement::TruncatedInPlace,
+        ));
     }
 
-    // Get new file size
-    let new_size = fs::metadata(&temp_path)
-        .map_err(|e| StorageError::IoError(format!("Failed to stat temp WAL: {}", e)))?
-        .len();
+    // Write new WAL with remaining entries, then fsync it before publishing.
+    let new_size = write_synced_wal(&temp_path, &entries_to_keep)?;
 
-    // Atomically replace old WAL with new one
-    fs::rename(&temp_path, wal_path)
-        .map_err(|e| StorageError::IoError(format!("Failed to replace WAL: {}", e)))?;
+    // Atomically (and durably) replace old WAL with new one.
+    durable_fs::publish_renamed(&temp_path, wal_path)
+        .map_err(|e| TruncateError { error: e.error, replaced: e.replaced })?;
 
     let bytes_saved = original_size.saturating_sub(new_size);
 
@@ -157,13 +230,43 @@ pub fn truncate_wal(
         bytes_saved
     );
 
-    Ok(TruncateResult {
-        entries_removed,
-        entries_kept: entries_to_keep.len() as u64,
-        bytes_saved,
-        oldest_lsn: entries_to_keep.first().map(|e| e.lsn),
-        newest_lsn: entries_to_keep.last().map(|e| e.lsn),
-    })
+    Ok((
+        TruncateResult {
+            entries_removed,
+            entries_kept: entries_to_keep.len() as u64,
+            bytes_saved,
+            oldest_lsn: entries_to_keep.first().map(|e| e.lsn),
+            newest_lsn: entries_to_keep.last().map(|e| e.lsn),
+        },
+        WalReplacement::Renamed,
+    ))
+}
+
+/// Write a fresh current-version WAL containing `entries` to `temp_path`,
+/// flush it, and fsync it. Returns the resulting file size. On failure the
+/// temp file is removed (best effort).
+fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, StorageError> {
+    let result = (|| {
+        let temp_file = File::create(temp_path)
+            .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
+        let mut wal_writer = WalWriter::create(BufWriter::new(temp_file))?;
+        for entry in entries {
+            wal_writer.append(entry)?;
+        }
+        wal_writer.flush()?;
+        let file = wal_writer
+            .into_inner()
+            .into_inner()
+            .map_err(|e| StorageError::IoError(format!("Failed to flush temp WAL: {}", e)))?;
+        durable_fs::sync_temp_file(&file, temp_path)?;
+        file.metadata()
+            .map(|m| m.len())
+            .map_err(|e| StorageError::IoError(format!("Failed to stat temp WAL: {}", e)))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    result
 }
 
 /// Rewrite an existing WAL written at an older format version so its header
@@ -179,8 +282,10 @@ pub fn truncate_wal(
 ///
 /// Returns `Ok(true)` when the file was rewritten, `Ok(false)` when it was
 /// already current (or missing / header-less). A torn/corrupt tail is dropped,
-/// exactly as recovery would stop at it. The replacement is atomic (temp file
-/// + rename): on any error the original WAL is left untouched.
+/// exactly as recovery would stop at it. The replacement is atomic and durable
+/// (temp file + fsync + rename + directory fsync, #6774): an error before the
+/// rename leaves the original WAL untouched; a directory-fsync error after the
+/// rename is still reported.
 pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageError> {
     if fs::metadata(wal_path).map(|m| m.len() < WAL_HEADER_SIZE as u64).unwrap_or(true) {
         return Ok(false);
@@ -211,17 +316,8 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
     }
 
     let temp_path = wal_path.with_extension("wal.tmp");
-    {
-        let temp_file = File::create(&temp_path)
-            .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
-        let mut wal_writer = WalWriter::create(BufWriter::new(temp_file))?;
-        for entry in &entries {
-            wal_writer.append(entry)?;
-        }
-        wal_writer.sync()?;
-    }
-    fs::rename(&temp_path, wal_path)
-        .map_err(|e| StorageError::IoError(format!("Failed to replace WAL: {}", e)))?;
+    write_synced_wal(&temp_path, &entries)?;
+    durable_fs::publish_renamed(&temp_path, wal_path).map_err(|e| e.error)?;
 
     log::info!(
         "WAL format upgraded from v{} to v{} ({} entries rewritten)",
@@ -309,7 +405,7 @@ mod tests {
     use vibesql_types::SqlValue;
 
     use super::*;
-    use crate::wal::entry::{WalEntry, WalOp};
+    use crate::wal::entry::WalOp;
 
     fn create_test_wal(dir: &Path, num_entries: u64) -> PathBuf {
         let wal_path = dir.join("test.wal");
@@ -443,5 +539,63 @@ mod tests {
         // Should keep entries 51-200
         assert_eq!(result.entries_removed, 50);
         assert_eq!(result.entries_kept, 150);
+    }
+
+    // ------------------------------------------------------------------
+    // Durable publication (#6774): fsync temp → rename → fsync directory
+    // ------------------------------------------------------------------
+
+    use crate::wal::durable_fs::{arm_fail_point, FailPoint};
+
+    #[test]
+    fn test_truncate_temp_sync_failure_leaves_wal_intact() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal_path = create_test_wal(temp_dir.path(), 10);
+        let before = fs::read(&wal_path).unwrap();
+        arm_fail_point(FailPoint::TempSync, &wal_path.with_extension("wal.tmp"));
+        assert!(truncate_wal(&wal_path, 5, Some(0)).is_err());
+        assert_eq!(fs::read(&wal_path).unwrap(), before, "original WAL untouched");
+        assert!(!wal_path.with_extension("wal.tmp").exists(), "temp file cleaned up");
+    }
+
+    #[test]
+    fn test_truncate_rename_failure_leaves_wal_intact() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal_path = create_test_wal(temp_dir.path(), 10);
+        let before = fs::read(&wal_path).unwrap();
+        arm_fail_point(FailPoint::Rename, &wal_path);
+        assert!(truncate_wal(&wal_path, 5, Some(0)).is_err());
+        assert_eq!(fs::read(&wal_path).unwrap(), before, "original WAL untouched");
+    }
+
+    #[test]
+    fn test_truncate_dir_sync_failure_is_reported_after_replacement() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal_path = create_test_wal(temp_dir.path(), 10);
+        arm_fail_point(FailPoint::DirSync, temp_dir.path());
+        let err = truncate_wal_tracked(&wal_path, 5, Some(0), false).unwrap_err();
+        assert!(err.replaced, "the failure happened after the rename");
+        // The pathname already names the (complete, synced) replacement.
+        let file = File::open(&wal_path).unwrap();
+        let entries = WalReader::open(BufReader::new(file)).unwrap().read_all().unwrap();
+        assert_eq!(entries.first().map(|e| e.lsn), Some(6));
+        assert_eq!(entries.len(), 5);
+    }
+
+    #[test]
+    fn test_in_place_truncation_keeps_inode_and_header() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal_path = create_test_wal(temp_dir.path(), 10);
+        let (result, how) = truncate_wal_tracked(&wal_path, 10, Some(0), true).unwrap();
+        assert_eq!(how, WalReplacement::TruncatedInPlace);
+        assert_eq!(result.entries_removed, 10);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), WAL_HEADER_SIZE as u64);
+        let file = File::open(&wal_path).unwrap();
+        assert!(WalReader::open(BufReader::new(file)).unwrap().read_all().unwrap().is_empty());
+
+        // Offline truncation never cuts in place; it publishes a new file.
+        let wal_path = create_test_wal(temp_dir.path(), 10);
+        let (_, how) = truncate_wal_tracked(&wal_path, 10, Some(0), false).unwrap();
+        assert_eq!(how, WalReplacement::Renamed);
     }
 }

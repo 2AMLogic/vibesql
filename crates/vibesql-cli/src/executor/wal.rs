@@ -252,10 +252,11 @@ impl WalState {
     /// up to the checkpoint LSN.
     ///
     /// This is the WAL-active replacement for the snapshot-on-save path. It:
-    ///   1. Flushes any pending WAL entries to disk (`sync_persistence`).
+    ///   1. Writes, flushes, and fsyncs any pending WAL entries (`sync_persistence`).
     ///   2. Serializes the in-memory database to uncompressed binary bytes.
     ///   3. Writes a checkpoint at the engine's current LSN.
-    ///   4. Truncates the WAL up to that LSN.
+    ///   4. Truncates the WAL up to that LSN through the live engine, which redirects its writer to
+    ///      the replacement WAL (#6801).
     ///   5. Prunes old checkpoints, keeping the `keep_checkpoints` most recent (issue #6023) so the
     ///      archive does not grow unboundedly. This runs only after steps 1–4 succeed; a pruning
     ///      failure is logged, not propagated, so a successful checkpoint is never reported as
@@ -284,7 +285,14 @@ impl WalState {
 
         // 4. Truncate the WAL up to (and including) the checkpoint LSN. Use a zero safety buffer:
         //    the checkpoint fully captures state at this LSN.
-        if self.paths.wal_path.exists() {
+        //
+        //    The live persistence engine owns this WAL, so the truncation runs on its writer
+        //    thread, which then reopens the replacement file (#6801). Truncating the path directly
+        //    would rename a new inode into place while the engine kept appending to the old,
+        //    unlinked one — every post-checkpoint commit would be lost on crash.
+        if db.persistence_enabled() {
+            db.truncate_persistence_wal(checkpoint_lsn, Some(0))?;
+        } else if self.paths.wal_path.exists() {
             truncate_wal(&self.paths.wal_path, checkpoint_lsn, Some(0))?;
         }
 
@@ -374,7 +382,18 @@ impl WalState {
         // Truncate only a WAL that actually has a header to read: a 0-byte
         // WAL (nothing ever written through a direct open) would fail the
         // header read (#5785).
-        if std::fs::metadata(&paths.wal_path).map(|m| m.len() > 0).unwrap_or(false) {
+        //
+        // Writer ownership (#6801): an attachment has no live persistence
+        // engine in this session (the single engine belongs to `main` and
+        // writes `self.paths.wal_path`), so replacing the attachment's WAL by
+        // rename cannot strand a live writer. The one exception is attaching
+        // the very file `main` is using: that WAL *is* owned by the live
+        // engine, so it must never be renamed out from under it here. Skipping
+        // truncation is always safe — it only reclaims space.
+        let owned_by_live_engine = same_file(&paths.wal_path, &self.paths.wal_path);
+        if !owned_by_live_engine
+            && std::fs::metadata(&paths.wal_path).map(|m| m.len() > 0).unwrap_or(false)
+        {
             truncate_wal(&paths.wal_path, checkpoint_lsn, Some(0))?;
         }
 
@@ -387,6 +406,15 @@ impl WalState {
         }
 
         Ok(())
+    }
+}
+
+/// True when `a` and `b` name the same file (comparing canonical paths when
+/// both exist, the literal paths otherwise).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -546,5 +574,73 @@ mod tests {
             db2.list_tables().iter().any(|t| t == "survivors"),
             "committed DDL must be recovered from the intact WAL"
         );
+    }
+
+    /// Regression for #6801 at the CLI layer: after `WalState::checkpoint`
+    /// truncates the WAL, the live engine must keep writing to the current
+    /// WAL pathname. A, checkpoint, B (synced, no further checkpoint):
+    /// recovering through the WAL path — while the session is still open, so
+    /// no exit-time checkpoint can mask the loss — returns both.
+    #[test]
+    fn test_writes_after_checkpoint_reach_current_wal() {
+        use vibesql_catalog::{ColumnSchema, TableSchema};
+        use vibesql_storage::Row;
+        use vibesql_types::{DataType, SqlValue};
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("post_checkpoint.vbsql");
+        let db_path_str = db_path.to_string_lossy().to_string();
+
+        let (mut db, mut wal_state) = WalState::open(&db_path_str).unwrap();
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, true)],
+        ))
+        .unwrap();
+
+        for i in 1..=3i64 {
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(i)])).unwrap();
+            wal_state.checkpoint(&db).unwrap();
+            db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(100 + i)])).unwrap();
+            db.sync_persistence().unwrap();
+
+            let paths = wal_state.paths.clone();
+            let (recovered, _) = RecoveryManager::new(&paths.checkpoint_dir)
+                .with_wal(&paths.wal_path)
+                .recover()
+                .unwrap();
+            let name = recovered.list_tables().into_iter().find(|t| t.ends_with('t')).unwrap();
+            let count = recovered.get_table(&name).unwrap().scan_live().count();
+            assert_eq!(count as i64, 2 * i, "round {i}: every synced row must be recovered");
+        }
+    }
+
+    /// Attaching the very file `main` uses must not rename `main`'s live WAL
+    /// out from under its engine (#6801 writer-ownership audit).
+    #[test]
+    fn test_checkpoint_attached_never_replaces_live_main_wal() {
+        use vibesql_catalog::{ColumnSchema, TableSchema};
+        use vibesql_types::DataType;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("self_attach.vbsql");
+        let db_path_str = db_path.to_string_lossy().to_string();
+
+        let (mut db, wal_state) = WalState::open(&db_path_str).unwrap();
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, true)],
+        ))
+        .unwrap();
+        db.sync_persistence().unwrap();
+        let wal_before = std::fs::read(&wal_state.paths.wal_path).unwrap();
+
+        wal_state.checkpoint_attached(&Database::new(), &db_path_str, 0).unwrap();
+        assert_eq!(
+            std::fs::read(&wal_state.paths.wal_path).unwrap(),
+            wal_before,
+            "main's live WAL must not be truncated through the attachment path"
+        );
+        assert!(same_file(&wal_state.paths.wal_path, &WalPaths::derive(&db_path_str).wal_path));
     }
 }

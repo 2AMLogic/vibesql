@@ -192,6 +192,107 @@ fn test_uncommitted_dml_not_replayed() {
     assert_eq!(rows[0].values[0], SqlValue::Integer(1));
 }
 
+/// Sorted integer ids of every live row in the (single) table whose name
+/// contains `needle`.
+fn recovered_ids(db: &Database, needle: &str) -> Vec<i64> {
+    let name = db
+        .list_tables()
+        .into_iter()
+        .find(|t| t.to_lowercase().contains(needle))
+        .unwrap_or_else(|| panic!("table {needle} should be recovered"));
+    let mut ids: Vec<i64> = db
+        .get_table(&name)
+        .unwrap()
+        .scan_live()
+        .map(|(_, r)| match &r.values[0] {
+            SqlValue::Integer(i) => *i,
+            other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// #6774: a `DURABLE` transaction is acknowledged (its `COMMIT` returns) only
+/// after the WAL is synced to stable storage, so it is recoverable from the
+/// WAL alone — no checkpoint, and with the engine still running (no
+/// shutdown flush that could mask a missing barrier). A later transaction
+/// that never commits is not recovered.
+///
+/// This asserts acknowledgement ordering and WAL-only recovery; the fsync
+/// itself is verified by the storage crate's fault-injection tests (a
+/// process-level test cannot observe power-loss durability).
+#[test]
+fn test_acknowledged_durable_transaction_recovers_from_wal_only() {
+    use vibesql_storage::wal::TransactionDurability;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("durable_txn.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+
+    let mut db = Database::new();
+    db.enable_persistence(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap());
+    assert!(db.persistence_provides_durable_sync(), "file-backed WAL must claim fsync");
+
+    db.create_table(simple_schema("ledger")).unwrap();
+    db.begin_transaction_with_durability(TransactionDurability::ForceDurable).unwrap();
+    db.insert_row("ledger", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
+    db.commit_transaction().unwrap();
+    let syncs = db.persistence_stats().unwrap().durable_syncs;
+    assert!(syncs >= 1, "a DURABLE commit must perform a storage sync");
+
+    // Uncommitted work at "crash" time. Push it to the file so recovery
+    // definitely sees (and must discard) it.
+    db.begin_transaction().unwrap();
+    db.insert_row("ledger", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
+    db.sync_persistence().unwrap();
+
+    // Recover while the engine is still alive.
+    let (recovered, _) =
+        RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+    assert_eq!(recovered_ids(&recovered, "ledger"), vec![1]);
+    drop(db);
+}
+
+/// #6801: commits made after a checkpoint truncated the WAL must keep
+/// reaching the current WAL pathname. Before the fix the live engine kept
+/// appending to the old, renamed-over inode, so B was lost on crash.
+#[test]
+fn test_commits_after_checkpoint_truncation_recover_from_current_wal() {
+    use vibesql_storage::wal::CheckpointWriter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("post_ckpt.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+
+    let mut db = Database::new();
+    db.enable_persistence(PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap());
+    let mut checkpoints = CheckpointWriter::new(&checkpoint_dir).unwrap();
+
+    db.create_table(simple_schema("post")).unwrap();
+    for round in 0..3i64 {
+        // A — then checkpoint + truncate exactly like `WalState::checkpoint`.
+        db.insert_row("post", Row::from_vec(vec![SqlValue::Integer(round * 10 + 1)])).unwrap();
+        db.sync_persistence().unwrap();
+        let lsn = db.persistence_next_lsn().unwrap() - 1;
+        checkpoints.create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 1).unwrap();
+        db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+
+        // B — synced, but no further checkpoint.
+        db.insert_row("post", Row::from_vec(vec![SqlValue::Integer(round * 10 + 2)])).unwrap();
+        db.sync_persistence().unwrap();
+
+        let (recovered, _) =
+            RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+        let ids = recovered_ids(&recovered, "post");
+        assert!(
+            ids.contains(&(round * 10 + 1)) && ids.contains(&(round * 10 + 2)),
+            "round {round}: A and B must both be recovered, got {ids:?}"
+        );
+    }
+    drop(db);
+}
+
 // ----------------------------------------------------------------------------
 // End-to-end subprocess SIGKILL test (exercises the real CLI wiring)
 // ----------------------------------------------------------------------------

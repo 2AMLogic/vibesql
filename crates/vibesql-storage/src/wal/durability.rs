@@ -7,21 +7,20 @@
 //
 // ## Mode Behaviors
 //
-// | Mode     | WAL Write | WAL Sync | Checkpoint | Use Case               |
-// |----------|-----------|----------|------------|------------------------|
-// | Volatile | Never     | Never    | Never      | Testing, ephemeral     |
-// | Lazy     | Batched   | Periodic | Periodic   | Default, good balance  |
-// | Durable  | On commit | On commit| Periodic   | Important transactions |
-// | Paranoid | Every op  | Every op | Frequent   | Critical data          |
+// "Flush" hands WAL bytes to the OS (survives a process crash, not a power
+// loss). "Sync" is a flush followed by `File::sync_data` (survives power loss
+// as far as the device honors fsync). See docs/transactions.md (#6774).
 //
-// ## Performance Characteristics
+// | Mode     | WAL Write | Storage sync                          |
+// |----------|-----------|---------------------------------------|
+// | Volatile | Never     | Never                                 |
+// | Lazy     | Batched   | Only at explicit sync / checkpoint /  |
+// |          |           | shutdown — batch flushes never fsync  |
+// | Durable  | Per entry | At COMMIT of an explicit transaction  |
+// | Paranoid | Per entry | Same as Durable (no per-op sync yet)  |
 //
-// | Mode     | Single INSERT | Bulk 1M rows | Data Loss Window |
-// |----------|---------------|--------------|------------------|
-// | Volatile | ~1μs          | ~500ms       | All              |
-// | Lazy     | ~1μs          | ~600ms       | ~50-100ms        |
-// | Durable  | ~100μs        | ~1s          | None (committed) |
-// | Paranoid | ~200μs        | ~2s          | None             |
+// All guarantees require an enabled, file-backed persistence engine; without
+// one every mode is in-memory only.
 
 use std::time::Duration;
 
@@ -52,9 +51,9 @@ pub enum DurabilityMode {
     /// - Good balance of speed and safety
     ///
     /// Characteristics:
-    /// - WAL entries batched for efficiency
-    /// - Sync every 50-100ms or N entries
-    /// - Up to ~100ms of data could be lost on crash
+    /// - WAL entries batched and flushed to the OS every N ms or M entries
+    /// - Batch flushes never fsync: a process crash loses at most the unflushed batch, but a power
+    ///   loss can lose everything since the last explicit sync/checkpoint
     #[default]
     Lazy,
 
@@ -66,10 +65,10 @@ pub enum DurabilityMode {
     /// - When committed = durable guarantee needed
     ///
     /// Characteristics:
-    /// - WAL written immediately on commit
-    /// - fsync after each commit
-    /// - Committed transactions are safe
-    /// - Slower than Lazy mode
+    /// - `COMMIT` of an explicit transaction returns only after the WAL is synced
+    ///   (`File::sync_data`); a failed sync is returned as a commit error
+    /// - Auto-commit statements outside a transaction are not synced by themselves
+    /// - Slower than Lazy mode (one storage sync per commit)
     Durable,
 
     /// WAL sync on every write operation.
@@ -80,9 +79,8 @@ pub enum DurabilityMode {
     /// - Compliance requirements
     ///
     /// Characteristics:
-    /// - Every operation synced to disk
-    /// - Highest durability guarantee
-    /// - Significantly slower than other modes
+    /// - Intended to sync every operation, but per-operation sync is **not implemented**: it
+    ///   currently behaves like `Durable` (sync at commit). Do not rely on per-op sync.
     Paranoid,
 }
 
