@@ -20,7 +20,7 @@ use crate::{
 /// Name of the system table used to persist blob metadata (id, size,
 /// content_type, created_at, custom metadata JSON). Auto-created on first
 /// `store_metadata()` call. See issue #3482 / #6443.
-const BLOB_METADATA_TABLE: &str = "vibesql_storage";
+pub(super) const BLOB_METADATA_TABLE: &str = "vibesql_storage";
 
 /// Blob storage service for file/blob operations
 ///

@@ -467,10 +467,31 @@ pub(super) fn execute_rename_table(
         .get_table_mut(&qualified_new_table_name)
         .ok_or_else(|| ExecutorError::TableAlreadyExists(qualified_new_table_name.clone()))?;
 
-    for row in new_table.scan() {
-        restored_table
-            .insert(row.clone())
-            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    // Live rows only: `scan()` also yields bitmap-deleted (not yet compacted)
+    // rows, which the rename used to resurrect. Each row keeps its rowid —
+    // an implicit rowid derives from the physical position (`idx + 1`), which
+    // the re-insert below would otherwise renumber, so materialize it first
+    // (the same thing table compaction does, issue #5835).
+    for (idx, row) in new_table.scan_live() {
+        let mut row = row.clone();
+        if row.row_id.is_none() {
+            row.row_id = Some(idx as u64 + 1);
+        }
+        restored_table.insert(row).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    }
+    // Skipping deleted rows renumbers the survivors' physical positions, but
+    // the index bodies reattached above still hold the old positions: rebuild
+    // every index body (plain, expression and partial) against the new rows.
+    if new_table.deleted_count() > 0 {
+        database.rebuild_indexes(&qualified_new_table_name);
+        crate::expression_index_maintenance::rebuild_expression_indexes_after_compaction(
+            database,
+            &qualified_new_table_name,
+        );
+        crate::partial_index_maintenance::rebuild_partial_indexes_after_compaction(
+            database,
+            &qualified_new_table_name,
+        );
     }
 
     // Retarget this table's `sqlite_sequence` row (if any) from the old name to
@@ -636,6 +657,9 @@ fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: 
             table.schema.clone()
         };
         database.catalog.replace_table_schema(&tbl, updated_schema);
+        // Log the rewritten child schema with the parent's rename, or crash
+        // recovery restores a child still referencing the old parent name.
+        database.emit_wal_replace_table_schema(&tbl);
     }
 }
 
@@ -1184,6 +1208,9 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
             table.schema.clone()
         };
         database.catalog.replace_table_schema(&tbl, updated_schema);
+        // Log the rewritten child schema with the parent's ALTER, or crash
+        // recovery restores a child still referencing the old column.
+        database.emit_wal_replace_table_schema(&tbl);
     }
 }
 

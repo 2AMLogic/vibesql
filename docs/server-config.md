@@ -440,10 +440,6 @@ the recovered state on every start, so checkpoints never regress.
 
 ### Known limitations
 
-- **Checkpoint after deleted rows ([#6905](https://github.com/2AMLogic/vibesql/issues/6905)).** If
-  a table had deleted rows when a checkpoint was taken, an UPDATE or DELETE logged after that
-  checkpoint can replay against the wrong row on crash recovery. A graceful restart is not affected,
-  because it ends with a fresh checkpoint. This is a storage-engine bug and is tracked separately.
 - **One transaction at a time per database.** The storage layer has a single transaction context
   per database (#6910), so durable mode serializes around it rather than folding writes together:
   - While one pgwire session holds an explicit transaction open, an autocommit write from any

@@ -328,7 +328,11 @@ impl IndexManager {
         table_schema: &vibesql_catalog::TableSchema,
         table_rows: &[Row],
     ) {
-        self.rebuild_indexes_skipping_deleted(table_name, table_schema, table_rows, &[]);
+        let unresolvable =
+            self.rebuild_indexes_skipping_deleted(table_name, table_schema, table_rows, &[]);
+        if !unresolvable.is_empty() {
+            log::warn!("cannot rebuild index(es) {} on '{}'", unresolvable.join(", "), table_name);
+        }
     }
 
     /// [`rebuild_indexes`](Self::rebuild_indexes) over a table that may still
@@ -341,19 +345,24 @@ impl IndexManager {
     /// WAL crash recovery needs this: replayed DELETEs tombstone rows in place
     /// without compacting, and the post-replay rebuild must not resurrect them
     /// (issue #6787).
+    ///
+    /// Returns the storage keys of indexes that could not be rebuilt because
+    /// an indexed column is missing from `table_schema`. Their bodies are
+    /// emptied; the caller (`Database::try_rebuild_indexes`) drops them so the
+    /// planner can never consult them.
     pub fn rebuild_indexes_skipping_deleted(
         &mut self,
         table_name: &str,
         table_schema: &vibesql_catalog::TableSchema,
         table_rows: &[Row],
         deleted: &[bool],
-    ) {
+    ) -> Vec<String> {
         let is_live = |row_index: usize| !deleted.get(row_index).copied().unwrap_or(false);
         // Collect index names that need rebuilding
         // Case-insensitive comparison for table name matching
         // Skip expression indexes - they need to be rebuilt by executor with expression evaluation
         // Skip partial indexes - they need predicate evaluation by the executor
-        let indexes_to_rebuild: Vec<String> = self
+        let candidates: Vec<String> = self
             .indexes
             .iter()
             .filter(|(_, metadata)| {
@@ -363,6 +372,26 @@ impl IndexManager {
             })
             .map(|(name, _)| name.clone())
             .collect();
+        // An index whose key column is missing from the table schema (its
+        // definition is out of step with the table, e.g. after a schema change
+        // the index metadata did not follow) cannot be rebuilt. Empty its body
+        // so it can never return stale row ids, rebuild the rest, and return
+        // it to the caller instead of panicking: a panic here made a database
+        // impossible to open after crash recovery.
+        let (indexes_to_rebuild, unresolvable): (Vec<String>, Vec<String>) =
+            candidates.into_iter().partition(|name| {
+                self.indexes.get(name).is_some_and(|metadata| {
+                    metadata.columns.iter().all(|col| {
+                        col.column_name()
+                            .is_some_and(|c| table_schema.get_column_index(c).is_some())
+                    })
+                })
+            });
+        for name in &unresolvable {
+            if let Some(IndexData::InMemory { data }) = self.index_data.get_mut(name) {
+                data.clear();
+            }
+        }
 
         // Rebuild each index
         for index_name in indexes_to_rebuild {
@@ -579,6 +608,7 @@ impl IndexManager {
                 }
             }
         }
+        unresolvable
     }
 
     /// Extract `(row_id, vector)` pairs from the given table rows for the vector

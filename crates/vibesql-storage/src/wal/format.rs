@@ -65,7 +65,19 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 ///   / HNSW) plus per-kind parameters (metric, lists, m, ef_construction), so crash recovery can
 ///   rebuild spatial and vector indexes (issue #6758). v6 definitions decode as B-tree; v1-v5 logs
 ///   are unchanged.
-pub const WAL_VERSION: u32 = 7;
+/// - v8: `Update` and `Delete` ops carry the target row's effective SQLite rowid (present-flag +
+///   u64; `Update` also carries the row's rowid after the update), and replay locates rows by that
+///   stable identity instead of by physical position, which table compaction and checkpoints
+///   (tombstones are not written) both renumber (issue #6893). The post-update rowid makes `UPDATE
+///   ... SET rowid = N` crash-recoverable (issue #6900). Adds the `ReplaceTable` op (tag 0x14), a
+///   table image logged after every `ALTER TABLE` so recovery reproduces the ALTER's schema change
+///   and row rewrite (issue #6900): the complete schema record (constraints and rowid alias stored
+///   directly, not rebuilt from `CREATE TABLE` text), the table's index definitions (B-tree,
+///   spatial, vector), and optionally its live rows with their rowids (omitted for the schema-only
+///   image logged for an FK child whose `REFERENCES` clause a parent rename rewrote). v1-v7
+///   `Update`/`Delete` entries decode without the rowids and replay by physical position, as
+///   before.
+pub const WAL_VERSION: u32 = 8;
 
 /// Size of the WAL header in bytes
 pub const WAL_HEADER_SIZE: usize = 32;

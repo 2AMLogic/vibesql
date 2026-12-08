@@ -281,10 +281,6 @@ async fn wait_for_checkpoint_past(server: &Server, data_dir: &Path, lsn: u64) ->
 /// Checkpoint → INSERT/UPDATE/DELETE → crash → recover; then checkpoint →
 /// more writes → crash → recover again. LSNs must keep advancing across
 /// restarts.
-///
-/// The table has no deleted rows when the first checkpoint is taken: with
-/// deleted rows, post-checkpoint UPDATE/DELETE replay hits the wrong rows
-/// (#6905, a storage bug — see the ignored test below).
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoint_then_writes_then_crash() {
     let deployment = Deployment::new("checkpoint_interval_secs = 1");
@@ -328,11 +324,10 @@ async fn checkpoint_then_writes_then_crash() {
     );
 }
 
-/// Reproducer for #6905 (storage): a checkpoint image drops deleted rows, so
-/// post-checkpoint UPDATE/DELETE WAL entries replay against renumbered rows.
-/// Un-ignore once #6905 is fixed.
+/// Regression for #6905: the table has a deleted row (tombstone) when the
+/// checkpoint is taken; post-checkpoint UPDATE/DELETE WAL entries must still
+/// replay against the right rows after a crash (rowid-keyed replay, #6906).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#6905: post-checkpoint UPDATE/DELETE replay uses stale row ids"]
 async fn checkpoint_after_delete_then_crash_replays_by_stale_row_id() {
     let deployment = Deployment::new("checkpoint_interval_secs = 1");
     let data_dir = deployment.data_dir();

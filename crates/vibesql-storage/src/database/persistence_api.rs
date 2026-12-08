@@ -181,15 +181,232 @@ impl Database {
     ) {
         // Session-scoped tables (temp schemas, ATTACHed database schemas) are
         // never persisted to WAL (#6310).
-        if self.is_temp_table(table_name) {
+        if !self.persistence_enabled() || self.is_temp_table(table_name) {
             return;
         }
+        // Stable row identity (WAL format v8, #6893): every caller emits the
+        // Delete while the row is still stored at `row_id`, so its effective
+        // rowid can be read here. Replay locates the row by this rowid rather
+        // than by the physical position, which compaction and checkpoints
+        // (tombstones are not written) both renumber.
+        let rowid = self.get_table(table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
         self.emit_wal_op(WalOp::Delete {
             table_id: self.table_name_to_id(table_name),
             table_name: table_name.to_string(),
             row_id,
             old_values,
+            rowid,
         });
+    }
+
+    /// Log a full image of `table_name` — its schema and every live row with
+    /// its effective rowid — as a `WalOp::ReplaceTable` (WAL format v8,
+    /// #6900).
+    ///
+    /// Called after a successful `ALTER TABLE`. ALTER rewrites rows and the
+    /// schema directly (ADD COLUMN with a default fills every row, DROP
+    /// COLUMN removes a value from every row, RENAME TO re-inserts the rows
+    /// under the new name, RENAME COLUMN / constraint changes edit the
+    /// schema) without going through any logged path, so without this op a
+    /// crash before the next checkpoint lost the ALTER and every later row op
+    /// on the table replayed against the old shape. Replay swaps the whole
+    /// table for the image, which is deterministic regardless of which ALTER
+    /// variant produced it. Temp / ATTACHed tables are never logged (#6310).
+    ///
+    /// Errors (and logs nothing) when the image cannot be logged: it is larger
+    /// than a WAL entry can be ([`crate::wal::writer::MAX_WAL_ENTRY_SIZE`]) or
+    /// its schema cannot be encoded. The ALTER executor fails the statement.
+    pub fn emit_wal_replace_table(&self, table_name: &str) -> Result<(), StorageError> {
+        self.emit_wal_table_image(table_name, true, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
+    }
+
+    /// Check, before an ALTER mutates anything, that `table_name`'s current
+    /// image fits in one WAL entry, so an ALTER whose image could never be
+    /// logged fails up front instead of after changing the table.
+    pub fn check_wal_table_image_fits(&self, table_name: &str) -> Result<(), StorageError> {
+        match self.wal_table_image_entry_len(table_name)? {
+            Some(len) => checked_wal_entry_len(len, crate::wal::writer::MAX_WAL_ENTRY_SIZE),
+            None => Ok(()),
+        }
+    }
+
+    /// Serialized WAL entry size of `table_name`'s full image, computed
+    /// without materializing a copy of its rows (`None`: not logged).
+    pub(crate) fn wal_table_image_entry_len(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<usize>, StorageError> {
+        let Some(op) = self.build_wal_table_image(table_name, false)? else {
+            return Ok(None);
+        };
+        let mut counter = crate::wal::writer::ByteCounter::default();
+        op.serialize(&mut counter)?;
+        if let Some(table) = self.get_table(table_name) {
+            for (_, row) in table.scan_live() {
+                counter.0 += 8; // rowid
+                crate::wal::entry::write_sql_values(&mut counter, &row.values)?;
+            }
+        }
+        // Entry header (lsn + timestamp) and the image's row count.
+        Ok(Some(counter.0 + 16 + 8))
+    }
+
+    /// Log a schema-only image of `table_name` (its rows are unchanged).
+    ///
+    /// Called for each FK child table whose `REFERENCES` clause a parent
+    /// `RENAME TO` / `RENAME COLUMN` rewrote, in the same transaction as the
+    /// parent's own image, so recovery does not restore a child that still
+    /// references the old parent name ("foreign key mismatch").
+    pub fn emit_wal_replace_table_schema(&self, table_name: &str) {
+        if let Err(e) =
+            self.emit_wal_table_image(table_name, false, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
+        {
+            log::warn!("Cannot log schema of '{}': {}", table_name, e);
+        }
+    }
+
+    /// Log `table_name`'s image, refusing one larger than `max_entry_size`.
+    pub(crate) fn emit_wal_table_image(
+        &self,
+        table_name: &str,
+        with_rows: bool,
+        max_entry_size: usize,
+    ) -> Result<(), StorageError> {
+        if let Some(op) = self.build_wal_table_image(table_name, with_rows)? {
+            wal_op_fits(&op, max_entry_size)?;
+            self.emit_wal_op(op);
+        }
+        Ok(())
+    }
+
+    /// Build the `ReplaceTable` op for `table_name`, or `None` when the table
+    /// is not logged (no persistence, temp / ATTACHed table, no such table).
+    pub(crate) fn build_wal_table_image(
+        &self,
+        table_name: &str,
+        with_rows: bool,
+    ) -> Result<Option<WalOp>, StorageError> {
+        if !self.persistence_enabled() || self.is_temp_table(table_name) {
+            return Ok(None);
+        }
+        let Some(table) = self.get_table(table_name) else {
+            return Ok(None);
+        };
+        let mut schema_data = Vec::new();
+        crate::persistence::binary::schema_record::write_table_schema_record(
+            &mut schema_data,
+            &table.schema,
+        )?;
+        let rows = with_rows.then(|| {
+            table
+                .scan_live()
+                .map(|(pos, row)| crate::wal::WalTableRow {
+                    rowid: crate::table::effective_rowid(&table.schema, row, pos),
+                    values: row.values.to_vec(),
+                })
+                .collect()
+        });
+        Ok(Some(WalOp::ReplaceTable {
+            table_id: self.table_name_to_id(table_name),
+            table_name: table_name.to_string(),
+            schema_data,
+            indexes: self.wal_index_images_for_table(table_name),
+            rows,
+        }))
+    }
+
+    /// Every index definition of `table_name` (B-tree, spatial, IVFFlat,
+    /// HNSW) as the live engine holds it after the ALTER.
+    fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
+        let mut images = Vec::new();
+        for key in self.list_indexes() {
+            let Some(meta) = self.get_index(&key) else { continue };
+            if !meta.matches_table(table_name) {
+                continue;
+            }
+            let catalog_meta = self
+                .catalog
+                .get_schema_indexes(&meta.schema)
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&meta.index_name));
+            if catalog_meta.is_some_and(|m| {
+                matches!(
+                    m.index_type,
+                    vibesql_catalog::IndexType::IVFFlat { .. }
+                        | vibesql_catalog::IndexType::Hnsw { .. }
+                )
+            }) {
+                continue;
+            }
+            let bare_table =
+                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
+            let qualified = format!("{}.{}", meta.schema, bare_table);
+            // A same-named session-scoped table's index (#6310) is never logged.
+            if self.catalog.is_attached_schema(&meta.schema) || self.is_temp_table(&qualified) {
+                continue;
+            }
+            images.push(crate::wal::WalIndexImage {
+                index_name: meta.index_name.clone(),
+                is_unique: meta.unique,
+                definition: WalIndexDefinition {
+                    table_name: meta.table_name.clone(),
+                    qualified_table_name: qualified,
+                    schema: meta.schema.clone(),
+                    columns: meta.columns.clone(),
+                    where_clause: catalog_meta.and_then(|m| m.where_clause.as_deref().cloned()),
+                    sql_source: catalog_meta.and_then(|m| m.sql_source.clone()),
+                    kind: crate::wal::WalIndexKind::BTree,
+                },
+            });
+        }
+
+        // Spatial / vector indexes: catalog definitions (their bodies are
+        // rebuilt from the rows after replay, like a replayed CREATE INDEX).
+        let (table_schema, bare_table) = match table_name.split_once('.') {
+            Some((s, t)) => (s.to_string(), t),
+            None => (self.catalog.get_current_schema().to_string(), table_name),
+        };
+        let ast_metric = crate::wal::recovery::ast_metric;
+        for meta in self.catalog.get_schema_indexes(&table_schema) {
+            let meta_table =
+                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
+            if !meta_table.eq_ignore_ascii_case(bare_table) {
+                continue;
+            }
+            let kind = match &meta.index_type {
+                vibesql_catalog::IndexType::RTree => crate::wal::WalIndexKind::Spatial,
+                vibesql_catalog::IndexType::IVFFlat { metric, lists } => {
+                    crate::wal::WalIndexKind::IVFFlat { metric: ast_metric(metric), lists: *lists }
+                }
+                vibesql_catalog::IndexType::Hnsw { metric, m, ef_construction } => {
+                    crate::wal::WalIndexKind::Hnsw {
+                        metric: ast_metric(metric),
+                        m: *m,
+                        ef_construction: *ef_construction,
+                    }
+                }
+                _ => continue,
+            };
+            let [column] = meta.columns.as_slice() else { continue };
+            let Some(column_name) = column.column_name() else { continue };
+            images.push(crate::wal::WalIndexImage {
+                index_name: meta.name.clone(),
+                is_unique: false,
+                definition: WalIndexDefinition {
+                    table_name: meta.table_name.clone(),
+                    qualified_table_name: format!("{}.{}", table_schema, bare_table),
+                    schema: meta.schema.clone(),
+                    columns: vec![vibesql_ast::IndexColumn::new_column(
+                        column_name.to_string(),
+                        vibesql_ast::OrderDirection::Asc,
+                    )],
+                    where_clause: None,
+                    sql_source: meta.sql_source.clone(),
+                    kind,
+                },
+            });
+        }
+        images
     }
 
     /// Emit a WAL create index entry for persistence
@@ -454,4 +671,19 @@ impl Database {
     pub fn increment_search_count(&self, count: u64) {
         self.search_count.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Refuse a WAL op whose framed entry would exceed `max_entry_size` bytes.
+fn wal_op_fits(op: &WalOp, max_entry_size: usize) -> Result<(), StorageError> {
+    let mut counter = crate::wal::writer::ByteCounter::default();
+    op.serialize(&mut counter)?;
+    // lsn + timestamp header of the entry.
+    checked_wal_entry_len(counter.0 + 16, max_entry_size)
+}
+
+/// [`crate::wal::writer::checked_entry_len`] with a statement-level message.
+fn checked_wal_entry_len(entry_len: usize, max_entry_size: usize) -> Result<(), StorageError> {
+    crate::wal::writer::checked_entry_len(entry_len, max_entry_size).map(|_| ()).map_err(|e| {
+        StorageError::Other(format!("cannot log the change for crash recovery: {}", e))
+    })
 }

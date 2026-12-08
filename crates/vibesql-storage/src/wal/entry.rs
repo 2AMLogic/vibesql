@@ -59,15 +59,62 @@ pub enum WalOp {
         rowid: Option<u64>,
     },
     /// Update a row in a table
+    ///
+    /// `row_id` is the row's physical index at emit time. Physical positions
+    /// do not survive table compaction or a checkpoint (which writes only
+    /// live rows), so as of WAL format v8 (issue #6893) replay locates the
+    /// target by `rowid` — the row's effective SQLite rowid *before* the
+    /// update (see `table::effective_rowid`) — and uses `row_id` only as a
+    /// lookup hint. `new_rowid` is the effective rowid *after* the update,
+    /// so `UPDATE ... SET rowid = N` survives a crash (issue #6900). Both are
+    /// `None` when parsed from a v7-or-earlier log, which replays by
+    /// physical position and keeps the target's rowid (the old behavior).
     Update {
         table_id: u32,
         table_name: String,
         row_id: u64,
         old_values: Vec<SqlValue>,
         new_values: Vec<SqlValue>,
+        rowid: Option<u64>,
+        new_rowid: Option<u64>,
     },
     /// Delete a row from a table
-    Delete { table_id: u32, table_name: String, row_id: u64, old_values: Vec<SqlValue> },
+    ///
+    /// `rowid` (WAL format v8, issue #6893) is the deleted row's effective
+    /// SQLite rowid; replay locates the row by it, with `row_id` (the
+    /// physical index at emit time) only as a hint. `None` when parsed from
+    /// a v7-or-earlier log, which replays by physical position.
+    Delete {
+        table_id: u32,
+        table_name: String,
+        row_id: u64,
+        old_values: Vec<SqlValue>,
+        rowid: Option<u64>,
+    },
+    /// Replace a table's schema and entire contents (WAL format v8, issue
+    /// #6900).
+    ///
+    /// Logged after every `ALTER TABLE`, which rewrites the schema and rows
+    /// outside the logged row paths, and (without rows) for every FK child
+    /// table whose `REFERENCES` clause a parent rename rewrote.
+    ///
+    /// `schema_data` is the complete schema record
+    /// (`persistence::binary::schema_record`): constraints, rowid alias and
+    /// the other properties are stored directly, never rebuilt from the
+    /// `CREATE TABLE` text, which several ALTERs clear. `indexes` are the
+    /// table's index definitions (B-tree, spatial, vector) as the live engine
+    /// holds them after the ALTER; replay drops the table's indexes and any
+    /// same-named index (after RENAME TO it still sits on the old table name,
+    /// #6909) and re-registers exactly these (their bodies are rebuilt after
+    /// replay). `rows` are the table's live rows with their effective
+    /// rowids, or `None` for a schema-only image (rows unchanged).
+    ReplaceTable {
+        table_id: u32,
+        table_name: String,
+        schema_data: Vec<u8>,
+        indexes: Vec<WalIndexImage>,
+        rows: Option<Vec<WalTableRow>>,
+    },
 
     // DDL Operations
     /// Create a new table
@@ -177,6 +224,26 @@ pub enum WalOp {
     CheckpointComplete { checkpoint_id: u64, lsn: Lsn },
 }
 
+/// One row of a [`WalOp::ReplaceTable`] image (WAL format v8, issue #6900).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalTableRow {
+    /// The row's effective SQLite rowid (u64 bit pattern).
+    pub rowid: u64,
+    /// Column values, in the image schema's column order.
+    pub values: Vec<SqlValue>,
+}
+
+/// One index of a [`WalOp::ReplaceTable`] image (WAL format v8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalIndexImage {
+    /// The index name, in its original case.
+    pub index_name: String,
+    /// Whether the index enforces uniqueness.
+    pub is_unique: bool,
+    /// The full index definition.
+    pub definition: WalIndexDefinition,
+}
+
 /// Full definition of a B-tree index, carried by [`WalOp::CreateIndex`] as of
 /// WAL format v6 (issue #6741) so crash recovery can rebuild the index exactly
 /// as the live `CREATE INDEX` created it.
@@ -243,6 +310,7 @@ pub enum WalOpTag {
     DropTable = 0x11,
     CreateIndex = 0x12,
     DropIndex = 0x13,
+    ReplaceTable = 0x14,
     TxnBegin = 0x20,
     TxnCommit = 0x21,
     TxnRollback = 0x22,
@@ -264,6 +332,7 @@ impl WalOpTag {
             0x11 => Ok(WalOpTag::DropTable),
             0x12 => Ok(WalOpTag::CreateIndex),
             0x13 => Ok(WalOpTag::DropIndex),
+            0x14 => Ok(WalOpTag::ReplaceTable),
             0x20 => Ok(WalOpTag::TxnBegin),
             0x21 => Ok(WalOpTag::TxnCommit),
             0x22 => Ok(WalOpTag::TxnRollback),
@@ -334,7 +403,15 @@ impl WalOp {
                     None => write_bool(writer, false)?,
                 }
             }
-            WalOp::Update { table_id, table_name, row_id, old_values, new_values } => {
+            WalOp::Update {
+                table_id,
+                table_name,
+                row_id,
+                old_values,
+                new_values,
+                rowid,
+                new_rowid,
+            } => {
                 writer
                     .write_all(&[WalOpTag::Update as u8])
                     .map_err(|e| StorageError::IoError(e.to_string()))?;
@@ -343,8 +420,11 @@ impl WalOp {
                 write_u64(writer, *row_id)?;
                 write_sql_values(writer, old_values)?;
                 write_sql_values(writer, new_values)?;
+                // WAL format v8 (issues #6893 / #6900): row identity trailer.
+                write_optional_u64(writer, *rowid)?;
+                write_optional_u64(writer, *new_rowid)?;
             }
-            WalOp::Delete { table_id, table_name, row_id, old_values } => {
+            WalOp::Delete { table_id, table_name, row_id, old_values, rowid } => {
                 writer
                     .write_all(&[WalOpTag::Delete as u8])
                     .map_err(|e| StorageError::IoError(e.to_string()))?;
@@ -352,6 +432,34 @@ impl WalOp {
                 write_string(writer, table_name)?;
                 write_u64(writer, *row_id)?;
                 write_sql_values(writer, old_values)?;
+                // WAL format v8 (issue #6893): row identity trailer.
+                write_optional_u64(writer, *rowid)?;
+            }
+            WalOp::ReplaceTable { table_id, table_name, schema_data, indexes, rows } => {
+                writer
+                    .write_all(&[WalOpTag::ReplaceTable as u8])
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                write_u32(writer, *table_id)?;
+                write_string(writer, table_name)?;
+                write_bytes(writer, schema_data)?;
+                write_u32(writer, indexes.len() as u32)?;
+                for index in indexes {
+                    write_string(writer, &index.index_name)?;
+                    writer
+                        .write_all(&[index.is_unique as u8])
+                        .map_err(|e| StorageError::IoError(e.to_string()))?;
+                    write_index_definition(writer, &index.definition)?;
+                }
+                writer
+                    .write_all(&[rows.is_some() as u8])
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                if let Some(rows) = rows {
+                    write_u64(writer, rows.len() as u64)?;
+                    for row in rows {
+                        write_u64(writer, row.rowid)?;
+                        write_sql_values(writer, &row.values)?;
+                    }
+                }
             }
             WalOp::CreateTable { table_id, table_name, schema_data } => {
                 writer
@@ -519,7 +627,23 @@ impl WalOp {
                 let row_id = read_u64(reader)?;
                 let old_values = read_sql_values(reader)?;
                 let new_values = read_sql_values(reader)?;
-                Ok(WalOp::Update { table_id, table_name, row_id, old_values, new_values })
+                // WAL format v8 (issues #6893 / #6900): row identity trailer.
+                // Absent in v7-and-earlier logs — replay falls back to the
+                // physical position and keeps the target's rowid.
+                let (rowid, new_rowid) = if version >= 8 {
+                    (read_optional_u64(reader)?, read_optional_u64(reader)?)
+                } else {
+                    (None, None)
+                };
+                Ok(WalOp::Update {
+                    table_id,
+                    table_name,
+                    row_id,
+                    old_values,
+                    new_values,
+                    rowid,
+                    new_rowid,
+                })
             }
             WalOpTag::Delete => {
                 let table_id = read_u32(reader)?;
@@ -527,7 +651,38 @@ impl WalOp {
                     if dml_has_table_name { read_string(reader)? } else { String::new() };
                 let row_id = read_u64(reader)?;
                 let old_values = read_sql_values(reader)?;
-                Ok(WalOp::Delete { table_id, table_name, row_id, old_values })
+                // WAL format v8 (issue #6893): row identity trailer.
+                let rowid = if version >= 8 { read_optional_u64(reader)? } else { None };
+                Ok(WalOp::Delete { table_id, table_name, row_id, old_values, rowid })
+            }
+            WalOpTag::ReplaceTable => {
+                // Introduced in WAL format v8 (issue #6900); never present in
+                // older logs.
+                let table_id = read_u32(reader)?;
+                let table_name = read_string(reader)?;
+                let schema_data = read_bytes(reader)?;
+                let index_count = read_u32(reader)? as usize;
+                let mut indexes = Vec::with_capacity(index_count.min(256));
+                for _ in 0..index_count {
+                    let index_name = read_string(reader)?;
+                    let is_unique = read_bool(reader)?;
+                    let definition = read_index_definition(reader, version)?;
+                    indexes.push(WalIndexImage { index_name, is_unique, definition });
+                }
+                let rows = if read_bool(reader)? {
+                    let count = read_u64(reader)? as usize;
+                    // Cap the pre-allocation: `count` comes from disk.
+                    let mut rows = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        let rowid = read_u64(reader)?;
+                        let values = read_sql_values(reader)?;
+                        rows.push(WalTableRow { rowid, values });
+                    }
+                    Some(rows)
+                } else {
+                    None
+                };
+                Ok(WalOp::ReplaceTable { table_id, table_name, schema_data, indexes, rows })
             }
             WalOpTag::CreateTable => {
                 let table_id = read_u32(reader)?;
@@ -617,7 +772,10 @@ impl WalOp {
 
 // Helper functions for serialization
 
-fn write_sql_values<W: Write>(writer: &mut W, values: &[SqlValue]) -> Result<(), StorageError> {
+pub(crate) fn write_sql_values<W: Write>(
+    writer: &mut W,
+    values: &[SqlValue],
+) -> Result<(), StorageError> {
     write_u32(writer, values.len() as u32)?;
     for value in values {
         write_sql_value(writer, value)?;
@@ -645,6 +803,24 @@ fn read_string<R: Read>(reader: &mut R) -> Result<String, StorageError> {
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).map_err(|e| StorageError::IoError(e.to_string()))?;
     String::from_utf8(buf).map_err(|e| StorageError::IoError(format!("Invalid UTF-8: {}", e)))
+}
+
+fn write_optional_u64<W: Write>(writer: &mut W, v: Option<u64>) -> Result<(), StorageError> {
+    match v {
+        Some(v) => {
+            write_bool(writer, true)?;
+            write_u64(writer, v)
+        }
+        None => write_bool(writer, false),
+    }
+}
+
+fn read_optional_u64<R: Read>(reader: &mut R) -> Result<Option<u64>, StorageError> {
+    if read_bool(reader)? {
+        Ok(Some(read_u64(reader)?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn write_optional_string<W: Write>(writer: &mut W, s: Option<&str>) -> Result<(), StorageError> {
@@ -936,6 +1112,8 @@ mod tests {
                     SqlValue::Integer(2),
                     SqlValue::Varchar(arcstr::ArcStr::from("new")),
                 ],
+                rowid: Some(7),
+                new_rowid: Some(70),
             },
         );
 
@@ -958,6 +1136,7 @@ mod tests {
                 table_name: "main.users".to_string(),
                 row_id: 100,
                 old_values: vec![SqlValue::Integer(1), SqlValue::Null],
+                rowid: Some(101),
             },
         );
 

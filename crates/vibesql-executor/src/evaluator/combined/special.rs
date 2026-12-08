@@ -345,6 +345,17 @@ impl CombinedExpressionEvaluator<'_> {
             arg_values.push(self.eval(arg, row)?);
         }
 
+        // Narrow blob-metadata lookup for STORAGE_SIZE (#6444). The combined
+        // evaluator never evaluates schema-attached expressions (see below).
+        let blob_lookup = self.database.map(vibesql_storage::DatabaseBlobMetadataLookup::new);
+        if let Some(result) = super::super::functions::eval_blob_lookup_function(
+            name,
+            &arg_values,
+            blob_lookup.as_ref().map(|l| l as &dyn vibesql_storage::BlobMetadataLookup),
+        ) {
+            return result;
+        }
+
         // Call shared scalar function evaluator
         let sql_mode = self.database.map(|db| db.sql_mode()).unwrap_or_default();
         let enable_regexp = self.database.map(|db| db.enable_regexp_functions()).unwrap_or(false);

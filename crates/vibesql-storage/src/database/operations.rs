@@ -1007,13 +1007,15 @@ impl Operations {
         self.index_manager.clear_partial_index_data(table_name);
     }
 
-    /// Rebuild user-defined indexes after bulk operations that change row indices
+    /// Rebuild user-defined indexes after bulk operations that change row
+    /// indices. Returns the storage keys of indexes that could not be rebuilt
+    /// (an indexed column is missing from the table schema).
     pub fn rebuild_indexes(
         &mut self,
         catalog: &vibesql_catalog::Catalog,
         tables: &HashMap<String, Table>,
         table_name: &str,
-    ) {
+    ) -> Vec<String> {
         // Normalize table name for lookup (matches catalog normalization)
         let normalized_name = if catalog.is_case_sensitive_identifiers() {
             table_name.to_string()
@@ -1031,10 +1033,10 @@ impl Operations {
             if let Some(table) = tables.get(&qualified_name) {
                 table
             } else {
-                return;
+                return Vec::new();
             }
         } else {
-            return;
+            return Vec::new();
         };
         let table_rows: Vec<Row> = table.scan().to_vec();
         // Bitmap-deleted (not yet compacted) rows keep their physical slot but
@@ -1049,7 +1051,7 @@ impl Operations {
 
         let table_schema = match catalog.get_table(table_name) {
             Some(schema) => schema,
-            None => return,
+            None => return Vec::new(),
         };
 
         self.index_manager.rebuild_indexes_skipping_deleted(
@@ -1057,7 +1059,7 @@ impl Operations {
             table_schema,
             &table_rows,
             &deleted,
-        );
+        )
     }
 
     /// Empty and mark pending-rebuild every expression / partial index on
