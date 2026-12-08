@@ -46,125 +46,36 @@
 // discarded (their ops are buffered but never applied). A truncated WAL tail
 // (partial final write) recovers up to the last complete, checksum-valid entry.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
+pub use vibesql_storage::wal::WalPaths;
+#[cfg(test)]
+use vibesql_storage::wal::{lifecycle::same_file, RecoveryManager, DEFAULT_KEEP_CHECKPOINTS};
 use vibesql_storage::{
-    wal::{
-        truncate_wal, CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryConfig,
-        RecoveryManager, DEFAULT_KEEP_CHECKPOINTS,
-    },
+    wal::{CheckpointOutcome, PersistenceConfig, WalLifecycle, WalOpenOptions},
     Database, StorageError,
 };
 
-/// Sibling paths derived from a database file path for WAL-active mode.
-#[derive(Debug, Clone)]
-pub struct WalPaths {
-    /// Active write-ahead log file (`<base>.wal`, see [`WalPaths::derive`]
-    /// for how `<base>` is derived).
-    pub wal_path: PathBuf,
-    /// Checkpoint archive directory (`<base>-checkpoints/`).
-    pub checkpoint_dir: PathBuf,
-}
-
-/// The canonical VibeSQL database-file extension.
-///
-/// Paths carrying it keep the historical *stem*-based sibling layout so every
-/// database written by an earlier VibeSQL still finds its WAL and checkpoint
-/// archive after the #6531 collision fix (and so the documented layout in
-/// `CLAUDE.md` / the module header above stays true).
-const CANONICAL_DB_EXTENSION: &str = "vbsql";
-
-impl WalPaths {
-    /// Derive WAL sibling paths from a database file path.
-    ///
-    /// `mydata.vbsql` -> `{ wal: mydata.wal, checkpoints: mydata-checkpoints/ }`
-    ///
-    /// **Collision safety (#6531).** The derivation used to drop *any*
-    /// extension (`with_extension("wal")` for the WAL, `file_stem()` for the
-    /// checkpoint dir), so `test.db2` and `test.db3` in one directory both
-    /// resolved to `test.wal` + `test-checkpoints/` and would clobber each
-    /// other's durability files. That became directly reachable once `ATTACH`
-    /// started routing through this derivation, because `test.db2`/`test.db3`
-    /// is exactly how SQLite's TCL corpus names auxiliary databases.
-    ///
-    /// Only the canonical [`CANONICAL_DB_EXTENSION`] is stripped now; every
-    /// other path keeps its **full file name** as the sibling base:
-    ///
-    /// ```text
-    /// mydata.vbsql -> mydata.wal        mydata-checkpoints/     (unchanged)
-    /// mydata       -> mydata.wal        mydata-checkpoints/     (unchanged)
-    /// test.db2     -> test.db2.wal      test.db2-checkpoints/   (was test.wal)
-    /// test.db3     -> test.db3.wal      test.db3-checkpoints/   (was test.wal)
-    /// ```
-    ///
-    /// Both access paths to one file — a direct `main` open and an `ATTACH` —
-    /// go through this single function, so they always agree on where a
-    /// file's durability siblings live.
-    pub fn derive(db_path: &str) -> Self {
-        let path = Path::new(db_path);
-
-        // Sibling base name: the stem for the canonical `.vbsql` extension
-        // (backward compatibility), the full file name otherwise.
-        let is_canonical =
-            path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(CANONICAL_DB_EXTENSION));
-        let base = if is_canonical { path.file_stem() } else { path.file_name() }
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        let wal_name = format!("{base}.wal");
-        let checkpoint_name = format!("{base}-checkpoints");
-        match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => WalPaths {
-                wal_path: parent.join(wal_name),
-                checkpoint_dir: parent.join(checkpoint_name),
-            },
-            None => WalPaths {
-                wal_path: PathBuf::from(wal_name),
-                checkpoint_dir: PathBuf::from(checkpoint_name),
-            },
-        }
-    }
-
-    /// True when the checkpoint archive directory contains at least one
-    /// `.vchk` file.
-    ///
-    /// Used to detect a legacy snapshot-only database (issue #5807): a
-    /// `.vbsql` file written before WAL mode has no checkpoint archive, and
-    /// its snapshot must be loaded as the recovery base instead of being
-    /// silently ignored.
-    pub fn has_checkpoint_files(&self) -> bool {
-        std::fs::read_dir(&self.checkpoint_dir)
-            .map(|entries| {
-                entries.flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "vchk"))
-            })
-            .unwrap_or(false)
-    }
-}
-
 /// Active WAL state held by `SqlExecutor` when `[database] wal = true`.
 ///
-/// Holds the derived sibling paths and a `CheckpointWriter` for the checkpoint
-/// archive directory. The `PersistenceEngine` itself lives on the `Database`
-/// (installed via `Database::enable_persistence`).
+/// A thin CLI wrapper around the storage crate's shared
+/// [`WalLifecycle`] (the same implementation the durable standalone server
+/// uses, #6773). This layer only adds the CLI's reporting: the CLI installs
+/// no `log` backend, so recovery fallbacks, torn-tail repairs and pruning
+/// failures are printed to stderr here.
 pub struct WalState {
-    paths: WalPaths,
-    checkpoint_writer: CheckpointWriter,
-    /// Number of checkpoint files to retain after each successful checkpoint
-    /// (issue #6023). Clamped to a minimum of 1 at construction so the newest
-    /// checkpoint always survives pruning.
-    keep_checkpoints: usize,
+    inner: WalLifecycle,
 }
 
 impl WalState {
     /// Recover a database from `<stem>-checkpoints/` + `<stem>.wal`, then attach
     /// a live `PersistenceEngine` so subsequent writes are logged to the WAL.
     ///
-    /// Returns the recovered (and persistence-enabled) `Database` together with
-    /// the `WalState` the executor must keep for checkpoint-on-save.
-    ///
     /// (The binary itself goes through [`WalState::open_with_base`]; this
     /// wrapper is used by the in-crate tests.)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open(db_path: &str) -> Result<(Database, WalState), StorageError> {
         Self::open_with_base(db_path, None, false, DEFAULT_KEEP_CHECKPOINTS)
     }
@@ -176,30 +87,27 @@ impl WalState {
     ///   WAL-default.
     /// * `recover_fallback` — explicit opt-in (`--recover-fallback`) to recover from an older
     ///   checkpoint when the newest is unreadable. Off (the default), an unreadable checkpoint is a
-    ///   hard open error. Every checkpoint skipped under the opt-in is reported loudly on stderr —
-    ///   the CLI installs no `log` backend, so `log::warn!` from the recovery engine would be
-    ///   silently discarded.
+    ///   hard open error. Every checkpoint skipped under the opt-in is reported loudly on stderr.
     pub fn open_with_base(
         db_path: &str,
         base: Option<Database>,
         recover_fallback: bool,
         keep_checkpoints: usize,
     ) -> Result<(Database, WalState), StorageError> {
-        let paths = WalPaths::derive(db_path);
-
-        // Step 1: recover from the last checkpoint + replay post-checkpoint WAL.
-        let config = RecoveryConfig {
-            allow_checkpoint_fallback: recover_fallback,
-            ..RecoveryConfig::default()
+        let options = WalOpenOptions {
+            base,
+            recover_fallback,
+            keep_checkpoints,
+            persistence: PersistenceConfig::default(),
         };
-        let manager =
-            RecoveryManager::with_config(&paths.checkpoint_dir, config).with_wal(&paths.wal_path);
-        let (mut db, stats) = manager.recover_with_base(base)?;
+        let (db, inner, report) = WalLifecycle::open(WalPaths::derive(db_path), options)?;
+        let paths = inner.paths();
 
         // Surface skipped checkpoints prominently (issue #5807). This can only
         // be non-empty under the explicit --recover-fallback opt-in, but the
         // consequence (opening state older than the newest checkpoint) must
         // still be impossible to miss.
+        let stats = &report.recovery;
         if !stats.skipped_checkpoints.is_empty() {
             eprintln!(
                 "WARNING: recovery skipped {} unreadable checkpoint file(s) in {}:",
@@ -217,27 +125,10 @@ impl WalState {
             );
         }
 
-        // Step 2: attach the live persistence engine so new ops hit the WAL.
-        //
-        // Crucially, resume LSN numbering *past* everything recovery saw
-        // (`last_lsn` covers the loaded checkpoint and every WAL entry). Each new
-        // checkpoint is stamped from `persistence_next_lsn`, and recovery selects
-        // the checkpoint with the highest LSN. If we restarted LSNs at 1 on every
-        // open (the pre-#5766 behavior), a later process's checkpoint could carry
-        // a *lower* LSN than an earlier one and recovery would resurrect stale,
-        // pre-mutation state — silently losing committed DELETE/UPDATE/INSERT data
-        // across CLI restarts. Resuming at `last_lsn + 1` keeps checkpoint LSNs
-        // monotonic so the newest committed state always wins.
-        let resume_lsn = stats.last_lsn.saturating_add(1);
-        let engine = PersistenceEngine::open_with_start_lsn(
-            &paths.wal_path,
-            PersistenceConfig::default(),
-            resume_lsn,
-        )?;
         // The engine cut a torn / corrupt WAL tail before appending (#6896).
         // Those bytes were already ignored by the recovery above, so no state
-        // changes, but say so loudly: the CLI installs no `log` backend.
-        if let Some(repair) = engine.tail_repair() {
+        // changes, but say so loudly.
+        if let Some(repair) = &report.tail_repair {
             eprintln!(
                 "WARNING: {} ended in {} invalid byte(s) (torn or corrupt entry after LSN {}); \
                  truncated to the last valid entry before appending. The discarded bytes were \
@@ -251,146 +142,32 @@ impl WalState {
                     .map_or("<none>".into(), |p| p.display().to_string())
             );
         }
-        db.enable_persistence(engine);
 
-        let checkpoint_writer = CheckpointWriter::new(&paths.checkpoint_dir)?;
+        Ok((db, WalState { inner }))
+    }
 
-        // Clamp to a minimum of 1: `keep_checkpoints = 0` would otherwise prune
-        // every checkpoint (including the newest) after a save, leaving nothing
-        // for recovery to load. Keeping at least the newest checkpoint upholds
-        // the fail-closed recovery policy (#5807/#5850). Documented for the CLI
-        // knob in `.vibesqlrc.example` and `DatabaseConfig::keep_checkpoints`.
-        let keep_checkpoints = keep_checkpoints.max(1);
-
-        Ok((db, WalState { paths, checkpoint_writer, keep_checkpoints }))
+    /// The derived sibling paths of the `main` database.
+    #[cfg(test)]
+    pub fn paths(&self) -> &WalPaths {
+        self.inner.paths()
     }
 
     /// Create a checkpoint of the current database state and truncate the WAL
-    /// up to the checkpoint LSN.
+    /// up to the checkpoint LSN (see [`WalLifecycle::checkpoint`]).
     ///
-    /// This is the WAL-active replacement for the snapshot-on-save path. It:
-    ///   1. Writes and flushes any pending WAL entries to the OS (`flush_persistence`; no fsync —
-    ///      the fsynced checkpoint covers them, and the WAL is fsynced only if the checkpoint
-    ///      fails).
-    ///   2. Serializes the in-memory database to uncompressed binary bytes.
-    ///   3. Writes a checkpoint at the engine's current LSN.
-    ///   4. Truncates the WAL up to that LSN through the live engine, which redirects its writer to
-    ///      the replacement WAL (#6801).
-    ///   5. Prunes old checkpoints, keeping the `keep_checkpoints` most recent (issue #6023) so the
-    ///      archive does not grow unboundedly. This runs only after steps 1–4 succeed; a pruning
-    ///      failure is logged, not propagated, so a successful checkpoint is never reported as
-    ///      failed.
-    ///
-    /// **Fail-safe invariant (issue #5832):** the WAL is truncated in step 4
-    /// only after steps 1–3 all succeed. Any failure — serialization error,
-    /// unwritable checkpoint directory, I/O error — propagates immediately and
-    /// leaves the WAL untouched, so committed changes are always recoverable
-    /// on the next open. Callers must surface the error loudly and exit
-    /// non-zero (see `crate::util::report_save_failure`); a checkpoint failure
-    /// must never be silent (cross-link #5807 / PR #5850's fail-closed policy).
+    /// **Fail-safe invariant (issue #5832):** the WAL is truncated only after
+    /// the checkpoint is durably written. Any failure propagates and leaves
+    /// the WAL untouched, so committed changes are always recoverable on the
+    /// next open. Callers must surface the error loudly and exit non-zero (see
+    /// `crate::util::report_save_failure`).
     pub fn checkpoint(&mut self, db: &Database) -> Result<(), StorageError> {
-        // 1. Push everything already emitted into the WAL file (flush, no fsync). The WAL is not
-        //    fsynced here: the checkpoint written in step 3 is itself fsynced and covers every
-        //    entry up to `checkpoint_lsn`, and those entries are then truncated. Skipping the WAL
-        //    fsync saves one fsync per modifying statement on the CLI path (#6774 review).
-        db.flush_persistence()?;
-
-        // 2. Determine the LSN this checkpoint covers. `persistence_next_lsn` returns the next LSN
-        //    the engine will assign, so every entry with LSN < that is captured by this checkpoint
-        //    snapshot and safe to truncate.
-        let checkpoint_lsn = db.persistence_next_lsn().unwrap_or(1).saturating_sub(1);
-
-        // 3. Serialize the database and write the checkpoint. If that fails, the WAL is the only
-        //    durable copy of those entries, so fsync it before reporting the error.
-        let published = db.to_uncompressed_bytes().and_then(|data| {
-            let num_tables = db.list_tables().len() as u32;
-            self.checkpoint_writer.create_checkpoint(checkpoint_lsn, &data, num_tables)
-        });
-        if let Err(e) = published {
-            if let Err(sync_err) = db.sync_persistence() {
-                return Err(StorageError::IoError(format!(
-                    "{e}; additionally, syncing the WAL after the failed checkpoint failed: \
-                     {sync_err}"
-                )));
-            }
-            return Err(e);
-        }
-
-        // 4. Truncate the WAL up to (and including) the checkpoint LSN. Use a zero safety buffer:
-        //    the checkpoint fully captures state at this LSN.
-        //
-        //    The live persistence engine owns this WAL, so the truncation runs on its writer
-        //    thread, which then reopens the replacement file (#6801). Truncating the path directly
-        //    would rename a new inode into place while the engine kept appending to the old,
-        //    unlinked one — every post-checkpoint commit would be lost on crash.
-        if db.persistence_enabled() {
-            db.truncate_persistence_wal(checkpoint_lsn, Some(0))?;
-        } else if self.paths.wal_path.exists() {
-            truncate_wal(&self.paths.wal_path, checkpoint_lsn, Some(0))?;
-        }
-
-        // 5. Prune old checkpoints (issue #6023). This runs ONLY after the new checkpoint is
-        //    durably written AND the WAL has been truncated, so pruning can never remove a
-        //    checkpoint the WAL still depends on and the newest checkpoint is always present
-        //    (fail-closed recovery, #5807/#5850). `keep_checkpoints` is clamped to >= 1 at
-        //    construction.
-        //
-        //    A cleanup failure is a logged warning, NOT a checkpoint failure:
-        //    the durable checkpoint + truncated WAL already succeeded, so the
-        //    save must still return Ok.
-        //
-        //    Success is logged via `log::debug!` (not stderr): a routine save
-        //    must stay silent on stderr — an existing contract that other tests
-        //    rely on — and the CLI installs no `log` backend, so this is a
-        //    no-op for end users but observable if one is attached. A *failure*
-        //    is surfaced loudly on stderr, since the CLI would otherwise discard
-        //    a `log::warn!` and the operator must know pruning did not happen.
-        match self.checkpoint_writer.cleanup_old_checkpoints(self.keep_checkpoints) {
-            Ok(removed) if removed > 0 => {
-                log::debug!(
-                    "Pruned {removed} old checkpoint(s), keeping the {} most recent in {}",
-                    self.keep_checkpoints,
-                    self.paths.checkpoint_dir.display()
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!(
-                    "WARNING: failed to prune old checkpoints in {} (checkpoint itself succeeded): {}",
-                    self.paths.checkpoint_dir.display(),
-                    e
-                );
-            }
-        }
-
+        let outcome = self.inner.checkpoint(db)?;
+        self.report_pruning(outcome, &self.inner.paths().checkpoint_dir);
         Ok(())
     }
 
     /// Publish an **attached** database's current state into that file's own
-    /// checkpoint archive (#6531).
-    ///
-    /// This is the attachment-side counterpart of [`WalState::checkpoint`]:
-    /// it gives writes made through an attached alias the same
-    /// checkpoint/WAL durability a `main`-schema write gets, so an
-    /// alias-side write is visible to a later direct open of that path (and
-    /// vice versa — see `load_attached_database_file`, which recovers an
-    /// attachment through the same archive).
-    ///
-    /// `attached_db` is the standalone database the attached file now
-    /// represents (its objects live in the default schema, exactly as a
-    /// direct open of the path would reconstruct them). `recovered_lsn` is
-    /// the highest LSN this session observed when it loaded the attachment
-    /// (0 when nothing was recovered).
-    ///
-    /// **LSN monotonicity.** The checkpoint is stamped one past the highest
-    /// of `recovered_lsn` and the newest checkpoint currently in the archive,
-    /// so it always wins recovery's newest-checkpoint selection and can never
-    /// resurrect pre-mutation state (the #5766 hazard).
-    ///
-    /// **Fail-safe ordering.** The WAL is truncated only after the checkpoint
-    /// is durably written — same invariant as [`WalState::checkpoint`]
-    /// (#5832). Checkpoint pruning is best-effort and never turns a
-    /// successful checkpoint into a failure (#6023).
+    /// checkpoint archive (#6531); see [`WalLifecycle::checkpoint_attached`].
     ///
     /// Note that an attached schema's individual statements are still not
     /// WAL-logged as they execute (the `Database` carries one persistence
@@ -402,52 +179,36 @@ impl WalState {
         path: &str,
         recovered_lsn: u64,
     ) -> Result<(), StorageError> {
-        let paths = WalPaths::derive(path);
-        let mut writer = CheckpointWriter::new(&paths.checkpoint_dir)?;
-
-        let latest_lsn = writer.latest_checkpoint()?.map(|info| info.lsn).unwrap_or(0);
-        let checkpoint_lsn = recovered_lsn.max(latest_lsn).saturating_add(1);
-
-        let data = attached_db.to_uncompressed_bytes()?;
-        let num_tables = attached_db.list_tables().len() as u32;
-        writer.create_checkpoint(checkpoint_lsn, &data, num_tables)?;
-
-        // Truncate only a WAL that actually has a header to read: a 0-byte
-        // WAL (nothing ever written through a direct open) would fail the
-        // header read (#5785).
-        //
-        // Writer ownership (#6801): an attachment has no live persistence
-        // engine in this session (the single engine belongs to `main` and
-        // writes `self.paths.wal_path`), so replacing the attachment's WAL by
-        // rename cannot strand a live writer. The one exception is attaching
-        // the very file `main` is using: that WAL *is* owned by the live
-        // engine, so it must never be renamed out from under it here. Skipping
-        // truncation is always safe — it only reclaims space.
-        let owned_by_live_engine = same_file(&paths.wal_path, &self.paths.wal_path);
-        if !owned_by_live_engine
-            && std::fs::metadata(&paths.wal_path).map(|m| m.len() > 0).unwrap_or(false)
-        {
-            truncate_wal(&paths.wal_path, checkpoint_lsn, Some(0))?;
-        }
-
-        if let Err(e) = writer.cleanup_old_checkpoints(self.keep_checkpoints) {
-            eprintln!(
-                "WARNING: failed to prune old checkpoints in {} (checkpoint itself succeeded): {}",
-                paths.checkpoint_dir.display(),
-                e
-            );
-        }
-
+        let outcome = self.inner.checkpoint_attached(attached_db, path, recovered_lsn)?;
+        self.report_pruning(outcome, &WalPaths::derive(path).checkpoint_dir);
         Ok(())
     }
-}
 
-/// True when `a` and `b` name the same file (comparing canonical paths when
-/// both exist, the literal paths otherwise).
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    /// Report the best-effort checkpoint pruning (#6023).
+    ///
+    /// A cleanup failure is a warning, NOT a checkpoint failure: the durable
+    /// checkpoint + truncated WAL already succeeded. Success is logged via
+    /// `log::debug!` (not stderr): a routine save must stay silent on stderr —
+    /// an existing contract other tests rely on. A *failure* is surfaced
+    /// loudly on stderr, since the CLI would otherwise discard a `log::warn!`.
+    fn report_pruning(&self, outcome: CheckpointOutcome, checkpoint_dir: &Path) {
+        match outcome.pruned {
+            Ok(removed) if removed > 0 => {
+                log::debug!(
+                    "Pruned {removed} old checkpoint(s), keeping the {} most recent in {}",
+                    self.inner.keep_checkpoints(),
+                    checkpoint_dir.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "WARNING: failed to prune old checkpoints in {} (checkpoint itself succeeded): {}",
+                    checkpoint_dir.display(),
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -574,7 +335,7 @@ mod tests {
         .unwrap();
         db.sync_persistence().unwrap();
 
-        let paths = wal_state.paths.clone();
+        let paths = wal_state.paths().clone();
         let wal_before = std::fs::read(&paths.wal_path).unwrap();
         assert!(!wal_before.is_empty(), "WAL must contain the CreateTable op");
 
@@ -637,7 +398,7 @@ mod tests {
             db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(100 + i)])).unwrap();
             db.sync_persistence().unwrap();
 
-            let paths = wal_state.paths.clone();
+            let paths = wal_state.paths().clone();
             let (recovered, _) = RecoveryManager::new(&paths.checkpoint_dir)
                 .with_wal(&paths.wal_path)
                 .recover()
@@ -688,7 +449,7 @@ mod tests {
             db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
             db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
             db.sync_persistence().unwrap();
-            wal_state.paths.wal_path.clone()
+            wal_state.paths().wal_path.clone()
         };
         let len = std::fs::metadata(&wal_path).unwrap().len();
         std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap().set_len(len - 1).unwrap();
@@ -730,15 +491,15 @@ mod tests {
         ))
         .unwrap();
         db.sync_persistence().unwrap();
-        let wal_before = std::fs::read(&wal_state.paths.wal_path).unwrap();
+        let wal_before = std::fs::read(&wal_state.paths().wal_path).unwrap();
 
         wal_state.checkpoint_attached(&Database::new(), &db_path_str, 0).unwrap();
         assert_eq!(
-            std::fs::read(&wal_state.paths.wal_path).unwrap(),
+            std::fs::read(&wal_state.paths().wal_path).unwrap(),
             wal_before,
             "main's live WAL must not be truncated through the attachment path"
         );
-        assert!(same_file(&wal_state.paths.wal_path, &WalPaths::derive(&db_path_str).wal_path));
+        assert!(same_file(&wal_state.paths().wal_path, &WalPaths::derive(&db_path_str).wal_path));
     }
 
     /// The per-statement checkpoint must not fsync the WAL: the fsynced
