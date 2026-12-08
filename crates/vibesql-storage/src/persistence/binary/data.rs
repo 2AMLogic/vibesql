@@ -145,7 +145,27 @@ pub fn write_data<W: Write>(writer: &mut W, db: &Database) -> Result<(), Storage
 /// - For `version >= 13`: each row additionally carries its effective rowid (u64) between the MVCC
 ///   prefix and the column values (issue #5835). Older files reconstruct rows with `row_id = None`
 ///   (the pre-fix physical-position renumbering).
+///
+/// Spatial / IVFFlat / HNSW index bodies (registered catalog-only by the v20
+/// catalog section, issue #6786) are built from the loaded rows before this
+/// returns. Use [`read_data_deferring_index_bodies`] when more row changes are
+/// about to be applied first (WAL replay).
 pub fn read_data<R: Read>(
+    reader: &mut R,
+    db: &mut Database,
+    version: u8,
+) -> Result<(), StorageError> {
+    read_data_deferring_index_bodies(reader, db, version)?;
+    crate::wal::recovery::build_deferred_spatial_and_vector_indexes(db);
+    Ok(())
+}
+
+/// [`read_data`] without building the spatial / IVFFlat / HNSW index bodies.
+///
+/// For WAL recovery: replayed row mutations bypass index maintenance, so the
+/// bodies must be built once, after the whole WAL has been applied, via
+/// [`crate::wal::recovery::build_deferred_spatial_and_vector_indexes`].
+pub(crate) fn read_data_deferring_index_bodies<R: Read>(
     reader: &mut R,
     db: &mut Database,
     version: u8,

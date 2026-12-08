@@ -904,11 +904,10 @@ fn script_succeeds(binary: &str, db: &Path, home: &Path, sql: &str) -> bool {
 /// then dropped within the unreplayed segment must stay dropped (the
 /// re-create succeeds).
 ///
-/// Note: only the WAL-replay half of #6758 is covered here. Persisting these
-/// index kinds in the binary *checkpoint* is a separate gap (#6786): the clean
-/// exit after a probe checkpoints the database, which drops a spatial index
-/// and downgrades a vector index to B-tree, so each probe below runs against
-/// a fresh crash state.
+/// Each probe below runs against a fresh crash state (the clean exit after a
+/// probe checkpoints the database). Persisting these index kinds in the
+/// checkpoint itself is covered by
+/// `test_spatial_and_vector_indexes_survive_clean_checkpoint_reopen` (#6786).
 #[cfg(unix)]
 #[test]
 fn test_spatial_and_vector_indexes_survive_crash_replay() {
@@ -988,4 +987,148 @@ fn test_spatial_and_vector_indexes_survive_crash_replay() {
         ),
         "indexes dropped before the crash must not be resurrected by recovery"
     );
+}
+
+/// End-to-end regression for issue #6786 (completing #6758): spatial, IVFFlat
+/// and HNSW indexes must survive a clean exit (checkpoint) + reopen with their
+/// real index type and a working body. Before binary format v20 the spatial
+/// index vanished and the vector indexes came back as plain B-tree indexes.
+#[cfg(unix)]
+#[test]
+fn test_spatial_and_vector_indexes_survive_clean_checkpoint_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("vec_checkpoint.vbsql");
+    let bin = vibesql_binary();
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+
+    // --- Session 1: create everything, then exit cleanly (checkpoint). (SQL
+    // has no VECTOR literal syntax, so `v` stays empty here; populated vector
+    // bodies are covered by the vibesql-storage persistence tests.)
+    let out = run_script_output(
+        bin,
+        &db_path,
+        home.path(),
+        "CREATE TABLE v(id INTEGER, e VECTOR(3));\n\
+         CREATE TABLE g(id INTEGER, geom TEXT);\n\
+         INSERT INTO g VALUES(1, 'POINT(1 2)');\n\
+         INSERT INTO g VALUES(2, 'POINT(30 40)');\n\
+         CREATE INDEX g_id ON g(id);\n\
+         CREATE SPATIAL INDEX g_geo ON g(geom);\n\
+         CREATE INDEX v_ivf ON v USING ivfflat (e vector_cosine_ops) WITH (lists = 2);\n\
+         CREATE INDEX v_hnsw ON v USING hnsw (e vector_ip_ops) \
+         WITH (m = 8, ef_construction = 32);\n",
+    );
+    assert!(
+        out.status.success(),
+        "session 1 must succeed; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(checkpoint_dir.is_dir(), "the clean exit must have written a checkpoint");
+
+    // In-process view of the persisted state (the CLI's `SHOW INDEX` reports
+    // every index as BTREE regardless of kind, so it cannot prove the type):
+    // recover exactly as the CLI open does and inspect the catalog + bodies.
+    let assert_persisted_indexes = |round: u32, spatial_rows: usize| {
+        use vibesql_catalog::{IndexType, VectorDistanceMetric as M};
+        let (db, _) = RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path).recover().unwrap();
+        let kind_of = |name: &str| {
+            db.catalog
+                .find_index_by_name(name)
+                .unwrap_or_else(|| panic!("round {round}: {name} missing from the catalog"))
+                .index_type
+                .clone()
+        };
+        assert!(matches!(kind_of("g_id"), IndexType::BTree), "round {round}");
+        assert!(matches!(kind_of("g_geo"), IndexType::RTree), "round {round}");
+        assert!(
+            matches!(kind_of("v_ivf"), IndexType::IVFFlat { metric: M::Cosine, lists: 2 }),
+            "round {round}: v_ivf must keep its kind/params, got {:?}",
+            kind_of("v_ivf")
+        );
+        assert!(
+            matches!(
+                kind_of("v_hnsw"),
+                IndexType::Hnsw { metric: M::InnerProduct, m: 8, ef_construction: 32 }
+            ),
+            "round {round}: v_hnsw must keep its kind/params, got {:?}",
+            kind_of("v_hnsw")
+        );
+        let spatial = db.get_spatial_index("g_geo").expect("spatial body rebuilt");
+        assert_eq!(spatial.len(), spatial_rows, "round {round}: spatial body populated");
+        assert_eq!(db.get_ivfflat_indexes_for_table("v").len(), 1, "round {round}");
+        let hnsw = db.get_hnsw_indexes_for_table("v");
+        assert_eq!(hnsw.len(), 1, "round {round}");
+        assert_eq!((hnsw[0].1.m(), hnsw[0].1.ef_construction()), (8, 32), "round {round}");
+    };
+
+    // --- Reopen (twice: the first round's clean exits re-checkpoint, so the
+    // second proves the round trip is stable). Round 1 also inserts a row
+    // through live index maintenance on the rebuilt spatial body.
+    for round in 1..=2u32 {
+        let out = run_script_output(
+            bin,
+            &db_path,
+            home.path(),
+            "SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name;\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "round {round}: reopen failed: {stderr}");
+        assert!(!stderr.contains("could not rebuild"), "round {round}: {stderr}");
+        for name in ["g_geo", "g_id", "v_hnsw", "v_ivf"] {
+            assert!(
+                stdout.contains(name),
+                "round {round}: {name} must be in sqlite_master after reopen; got:\n{stdout}"
+            );
+        }
+
+        // The spatial index body is used and correct: the indexed predicate
+        // returns exactly the rows inside the polygon.
+        let expected = if round == 1 { vec!["1"] } else { vec!["1", "3"] };
+        let out = query_raw(
+            bin,
+            &db_path,
+            home.path(),
+            "SELECT id FROM g WHERE ST_Intersects(geom, \
+             ST_GeomFromText('POLYGON((0 0, 5 0, 5 5, 0 5, 0 0))')) ORDER BY id",
+        );
+        // Raw format separates records with U+001E.
+        let ids: Vec<&str> = out
+            .split(|c: char| c == '\u{1e}' || c == '\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(ids, expected, "round {round}: spatial predicate; got:\n{out:?}");
+
+        assert_persisted_indexes(round, if round == 1 { 2 } else { 3 });
+
+        if round == 1 {
+            assert!(script_succeeds(
+                bin,
+                &db_path,
+                home.path(),
+                "INSERT INTO g VALUES(3, 'POINT(2 2)');\n"
+            ));
+        }
+    }
+
+    // Re-creating any of them is rejected as a duplicate: the catalog entry
+    // really is back (not an unrelated open failure).
+    for create in [
+        "CREATE SPATIAL INDEX g_geo ON g(geom);\n",
+        "CREATE INDEX v_ivf ON v USING ivfflat (e vector_cosine_ops) WITH (lists = 2);\n",
+        "CREATE INDEX v_hnsw ON v USING hnsw (e) WITH (m = 8, ef_construction = 32);\n",
+    ] {
+        let out = run_script_output(bin, &db_path, home.path(), create);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success() && text.contains("already exists"),
+            "`{create}` must be rejected as a duplicate after reopen; got:\n{text}"
+        );
+    }
 }

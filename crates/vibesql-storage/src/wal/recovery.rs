@@ -41,7 +41,8 @@ use crate::{
     persistence::binary::{
         catalog::convert_ast_columns_to_catalog,
         constraints::{rehydrate_constraints_from_sql_source, ParentColumnLookup},
-        read_catalog_v, read_data, read_header,
+        data::read_data_deferring_index_bodies,
+        read_catalog_v, read_header,
     },
     wal::{
         checkpoint::{read_checkpoint_data, CheckpointInfo, CheckpointWriter},
@@ -359,11 +360,13 @@ impl RecoveryManager {
         if let Some(ref wal_path) = self.wal_path {
             if wal_path.exists() {
                 self.replay_wal(&mut db, wal_path, checkpoint_lsn, &mut stats)?;
-                // Spatial / vector index bodies are built once, from the final
-                // replayed rows (issue #6758).
-                build_deferred_spatial_and_vector_indexes(&mut db);
             }
         }
+
+        // Spatial / vector index bodies — registered catalog-only by WAL
+        // replay (issue #6758) or by the checkpoint loader (issue #6786) —
+        // are built once, from the final recovered rows.
+        build_deferred_spatial_and_vector_indexes(&mut db);
 
         Ok((db, stats))
     }
@@ -602,8 +605,10 @@ impl RecoveryManager {
         // Read catalog section with version awareness
         let mut db = read_catalog_v(&mut reader, version)?;
 
-        // Read data section (version-aware: v6 has no per-row MVCC prefix; v7+ does)
-        read_data(&mut reader, &mut db, version)?;
+        // Read data section (version-aware: v6 has no per-row MVCC prefix; v7+ does).
+        // Spatial / vector index bodies are deferred until after WAL replay
+        // (`recover_with_base`), since replay may still change the rows.
+        read_data_deferring_index_bodies(&mut reader, &mut db, version)?;
 
         Ok((db, header.lsn))
     }
@@ -1197,15 +1202,17 @@ fn ast_metric(m: &vibesql_catalog::VectorDistanceMetric) -> vibesql_ast::VectorD
 
 /// Build the storage bodies of spatial / IVFFlat / HNSW indexes whose catalog
 /// entry exists but whose body does not — i.e. those registered by
-/// [`replay_create_spatial_or_vector_index`] during WAL replay (issue #6758).
+/// [`replay_create_spatial_or_vector_index`] during WAL replay (issue #6758)
+/// or by the binary catalog loader's spatial/vector section (format v20,
+/// issue #6786; called from `persistence::binary::data::read_data`).
 ///
-/// Runs once after the whole WAL has been applied, so each body is built from
+/// Runs once the rows are final, so each body is built from
 /// the table's final recovered rows with the same storage APIs the live
 /// `CREATE INDEX` executor uses. A body that cannot be built is reported
 /// loudly on stderr and its catalog entry is removed, so the catalog never
 /// advertises an index the planner cannot use. Returns the number of bodies
 /// built.
-fn build_deferred_spatial_and_vector_indexes(db: &mut Database) -> u64 {
+pub(crate) fn build_deferred_spatial_and_vector_indexes(db: &mut Database) -> u64 {
     use vibesql_catalog::IndexType;
 
     let pending: Vec<vibesql_catalog::IndexMetadata> = db
@@ -1235,9 +1242,9 @@ fn build_deferred_spatial_and_vector_indexes(db: &mut Database) -> u64 {
         match build_spatial_or_vector_body(db, &meta, &qualified_table) {
             Ok(()) => built += 1,
             Err(why) => {
-                log::warn!("Failed to rebuild index {} during recovery: {}", meta.name, why);
+                log::warn!("Failed to rebuild index {} during load/recovery: {}", meta.name, why);
                 eprintln!(
-                    "warning: WAL recovery could not rebuild index '{}' on {}: {}. The index \
+                    "warning: database load could not rebuild index '{}' on {}: {}. The index \
                      is NOT restored; re-create it with CREATE INDEX.",
                     meta.name, qualified_table, why
                 );

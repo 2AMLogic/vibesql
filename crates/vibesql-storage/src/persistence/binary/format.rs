@@ -109,7 +109,18 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   `version >= 19` and treats absence as `sql_source = None` (prior reconstruction behavior). A
 ///   v19 file opened by a v18 binary is rejected cleanly by `read_header` (version > VERSION).
 ///   Issue #6734.
-pub const VERSION: u8 = 19;
+/// - v20: Added the spatial / IVFFlat / HNSW index section (written last, after the creation-order
+///   section). Each record carries the index name, table, owning schema, indexed column, a kind tag
+///   (0 = spatial, 1 = IVFFlat, 2 = HNSW) with its parameters (IVFFlat: metric + lists; HNSW:
+///   metric + m + ef_construction), and the optional verbatim `CREATE INDEX` text. Only definitions
+///   are stored; the bodies are rebuilt from the loaded rows after the data section. IVFFlat/HNSW
+///   indexes are no longer written to the B-tree index section. Before v20 a spatial index was
+///   never written (lost on every checkpoint) and an IVFFlat/HNSW index reloaded as a plain B-tree
+///   index. v19 and earlier files remain readable: the read path is gated on `version >= 20` and
+///   treats absence as "no spatial/vector indexes" (their vector indexes still reload as B-tree,
+///   exactly as before). A v20 file opened by a v19 binary is rejected cleanly by `read_header`
+///   (version > VERSION). Issues #6758 / #6786.
+pub const VERSION: u8 = 20;
 
 /// Type tags for binary serialization
 #[repr(u8)]
