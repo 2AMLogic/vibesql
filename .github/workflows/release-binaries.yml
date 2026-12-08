@@ -1,0 +1,355 @@
+name: Release binaries
+
+# Builds the `vibesql` CLI and `vibesql-server` executables for
+# x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu on native runners,
+# smoke-tests the packaged archives on a matching architecture, and writes a
+# SHA256SUMS manifest. On a `v*` tag push it attaches the archives and
+# SHA256SUMS to that tag's GitHub Release, creating the release as a DRAFT if it
+# does not exist yet; `/repo:release` publishes the draft with the CHANGELOG
+# notes once crates.io, PyPI and this workflow have all succeeded (see
+# .repo/release-policy.md and docs/deployment/BINARIES.md).
+#
+# Manual runs default to a dry run, and pull requests that touch this pipeline
+# always are one: build, smoke test, package and checksum as workflow artifacts
+# only; no GitHub Release is touched.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # Exercise the release pipeline (as a dry run; never publishes) on PRs that
+  # change it, since workflow_dispatch only works once the file is on main.
+  pull_request:
+    paths:
+      - '.github/workflows/release-binaries.yml'
+      - 'scripts/release-binaries-smoke.sh'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: >-
+          Dry run: build, smoke-test and package as workflow artifacts only.
+          Untick only on a tag ref to (re)attach assets to that tag's release.
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+# One run per ref at a time; never cancel a run that may be attaching assets
+# (only superseded pull-request dry runs are cancelled).
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: "" # .cargo/config.toml selects sccache, which runners lack
+  # Compiler the published binaries are built with. Deliberately pinned and
+  # independent of the workspace MSRV (`rust-version` in Cargo.toml), which is
+  # only the oldest compiler source builds are supported on.
+  RELEASE_TOOLCHAIN: "1.100.1"
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      msrv: ${{ steps.meta.outputs.msrv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Publication happens only for a tag push, or a manual run with dry_run
+      # unticked; either way the ref must be the tag matching the workspace
+      # version, so a mismatch fails here, before anything is built.
+      - name: Resolve version and publish mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          table() { sed -n "/^\[$1\]/,/^\[/p" Cargo.toml; }
+          version=$(table workspace.package | sed -n 's/^version = "\(.*\)"/\1/p')
+          msrv=$(table workspace.package | sed -n 's/^rust-version = "\(.*\)"/\1/p')
+          [ -n "$version" ] || { echo "::error::no version in [workspace.package]"; exit 1; }
+          [ -n "$msrv" ] || { echo "::error::no rust-version in [workspace.package]"; exit 1; }
+
+          publish=false
+          if [ "$EVENT_NAME" = push ] || [ "$DRY_RUN" = false ]; then
+            publish=true
+            if [ "$REF_TYPE" != tag ]; then
+              echo "::error::Publishing needs a tag ref; run with dry_run=true on branch '$REF_NAME'."
+              exit 1
+            fi
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "publish=$publish"
+            echo "msrv=$msrv"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version $version (MSRV $msrv), publish=$publish, release compiler $RELEASE_TOOLCHAIN"
+
+  msrv:
+    name: MSRV check (Rust ${{ needs.prepare.outputs.msrv }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11
+        with:
+          toolchain: ${{ needs.prepare.outputs.msrv }}
+
+      # Verifies the declared `rust-version` against the committed lockfile.
+      - name: cargo check on the MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native builds on Ubuntu 22.04 (glibc 2.35) keep the glibc floor of
+          # the binaries lower than a 24.04 build would.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install release toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11
+        with:
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
+
+      - name: Check native host triple
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          rustc --version
+          if [ "$host" != "$TARGET" ]; then
+            echo "::error::runner host is $host, expected native $TARGET"
+            exit 1
+          fi
+
+      # No dependency cache: release binaries are always built from a clean
+      # state against the committed lockfile.
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" -p vibesql-server -p vibesql-cli
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="vibesql-v${VERSION}-${TARGET}"
+          stage="stage/$name"
+          mkdir -p "$stage" dist
+          for bin in vibesql vibesql-server; do
+            install -m 0755 "target/$TARGET/release/$bin" "$stage/$bin"
+          done
+          cp LICENSE-APACHE LICENSE-MIT README.md "$stage/"
+          # Reproducible archive: fixed order, owner and mtime (commit time).
+          epoch=$(git log -1 --format=%ct)
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$epoch" -C stage -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+
+      - name: Record runtime requirements
+        run: |
+          set -euo pipefail
+          {
+            echo "### $TARGET"
+            echo ""
+            echo "Built on $(lsb_release -ds) with $(rustc --version)."
+            echo ""
+            for bin in vibesql vibesql-server; do
+              path="target/$TARGET/release/$bin"
+              glibc=$(objdump -T "$path" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+              needed=$(readelf -d "$path" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | paste -sd ' ' -)
+              echo "- \`$bin\`: $(du -h "$path" | cut -f1), needs ${glibc:-no versioned glibc symbols}; shared libraries: $needed"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    name: Smoke test ${{ matrix.target }}
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Run on a newer distro than the build host, without a Rust
+          # toolchain in the picture, to exercise the archive as a user would.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-binaries-smoke.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist
+
+      - name: Verify checksum and extract
+        run: |
+          set -euo pipefail
+          name="vibesql-v${VERSION}-${TARGET}"
+          (cd dist && sha256sum -c "$name.tar.gz.sha256")
+          mkdir extract
+          tar -xzf "dist/$name.tar.gz" -C extract
+          ls -l "extract/$name"
+          file "extract/$name/vibesql" "extract/$name/vibesql-server"
+
+      - name: Smoke test
+        run: bash scripts/release-binaries-smoke.sh "extract/vibesql-v${VERSION}-${TARGET}" "$VERSION"
+
+  checksums:
+    name: Assemble SHA256SUMS
+    needs: [prepare, msrv, build, smoke]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.tar.gz.sha256
+          expected=(
+            "vibesql-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "vibesql-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+          )
+          for f in "${expected[@]}"; do
+            [ -f "$f" ] || { echo "::error::missing archive $f"; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          rm ./*.tar.gz.sha256
+          {
+            echo "## Release binaries v$VERSION"
+            echo ""
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries-v${{ needs.prepare.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attach to GitHub Release
+    needs: [prepare, checksums]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the draft release and upload assets
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries-v${{ needs.prepare.outputs.version }}
+          path: dist
+
+      # Rerun policy:
+      # - The release is created (as a draft) only when none exists for the
+      #   tag; an existing release's title, notes and draft state are never
+      #   changed.
+      # - An asset that is already attached is left alone if it is byte-
+      #   identical, and the job FAILS if it differs: replacing a published
+      #   binary is an operator decision (delete the asset, then rerun).
+      - name: Create draft release if missing, then attach assets
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release $TAG exists; attaching assets without touching its notes."
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+              --notes "Draft created by release-binaries.yml with the Linux binaries attached. The release procedure (/repo:release) replaces these notes with the CHANGELOG entry and publishes it."
+            echo "Created draft release $TAG."
+          fi
+
+          existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          mkdir -p ../existing
+          for f in *.tar.gz SHA256SUMS; do
+            if grep -qxF "$f" <<<"$existing"; then
+              gh release download "$TAG" --pattern "$f" --dir ../existing --clobber
+              if cmp -s "$f" "../existing/$f"; then
+                echo "::notice::$f is already attached and identical; skipping."
+                continue
+              fi
+              echo "::error::$f is already attached to $TAG with different contents. Delete it from the release (gh release delete-asset $TAG $f) and rerun to replace it."
+              exit 1
+            fi
+            gh release upload "$TAG" "$f"
+            echo "Uploaded $f"
+          done
+
+      - name: Summary
+        run: |
+          {
+            echo "## Attached to $TAG"
+            echo ""
+            gh release view "$TAG" --json isDraft,url,assets \
+              --jq '"Draft: \(.isDraft) - \(.url)\n" + ([.assets[] | "- \(.name)"] | join("\n"))'
+          } >> "$GITHUB_STEP_SUMMARY"

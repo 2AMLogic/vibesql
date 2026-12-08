@@ -87,6 +87,13 @@ resolver = "2"
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+# Minimum supported Rust version (MSRV), verified with
+# `cargo +1.95.0 check --workspace --all-targets --locked`: 1.94 fails because
+# the locked rustyline 19 uses `cfg_select!` (stable in 1.95) and the locked
+# sysinfo dev-dependency declares rust-version 1.95. This is a floor for source
+# builds, not the compiler release binaries are built with (that one is pinned
+# in .github/workflows/release-binaries.yml). See docs/deployment/BINARIES.md.
+rust-version = "1.95"
 authors = ["vibesql contributors"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/2AMLogic/vibesql"

@@ -45,6 +45,24 @@ cargo run --release --bin vibesql
 cd web-demo && pnpm install && pnpm dev
 ```
 
+Source builds need Rust 1.95 or newer (the workspace `rust-version`).
+
+### Prebuilt Linux binaries
+
+Releases attach `vibesql` (CLI) and `vibesql-server` binaries for x86_64 and
+aarch64 GNU/Linux (glibc), with a `SHA256SUMS` manifest:
+
+```bash
+VERSION=0.2.1 TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
+gh release download "v$VERSION" --repo 2AMLogic/vibesql \
+  --pattern "*$TARGET.tar.gz" --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "vibesql-v$VERSION-$TARGET.tar.gz"
+```
+
+See [Prebuilt Linux binaries](docs/deployment/BINARIES.md) for glibc/CPU
+requirements, installation and verification.
+
 ### CLI Example
 
 ```bash

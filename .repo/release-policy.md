@@ -42,7 +42,8 @@ Before pushing the tag, prompt the operator literally with the irreversibility
 warning:
 
 > Pushing tag `v<X.Y.Z>` will trigger automatic publishes to **crates.io**
-> (workspace crates) and **PyPI** (`vibesql` Python package). Both publishes are
+> (workspace crates) and **PyPI** (`vibesql` Python package), and build the
+> Linux binaries into a **draft** GitHub Release. The registry publishes are
 > **irreversible** — crates.io and PyPI do not allow re-publishing the same
 > version. Push? (y/N)
 
@@ -58,41 +59,73 @@ If branch protection on `main` blocks the direct push:
 
 ## seam: post-push
 
-After pushing the tag, TWO release workflows fire from `push: tags: ['v*']`:
+After pushing the tag, THREE release workflows fire from `push: tags: ['v*']`:
 
 - `.github/workflows/release-crates.yml` → publishes workspace crates to crates.io
 - `.github/workflows/release-pypi.yml` → builds wheels (Linux/macOS/Windows) and
   publishes `vibesql` to PyPI
+- `.github/workflows/release-binaries.yml` → builds, smoke-tests and checksums
+  the `vibesql` + `vibesql-server` Linux binaries (x86_64 and aarch64), checks
+  the MSRV, then attaches the archives and `SHA256SUMS` to the tag's GitHub
+  Release, creating it as a **draft** if it does not exist yet. It never
+  publishes the release or edits its notes.
 
-Poll BOTH workflows for completion before continuing to `pre-github-release`:
+Poll ALL THREE workflows for completion before continuing to `pre-github-release`:
 
 ```bash
-gh run list --workflow release-crates.yml --limit 1 --json status,conclusion
-gh run list --workflow release-pypi.yml --limit 1 --json status,conclusion
+for wf in release-crates.yml release-pypi.yml release-binaries.yml; do
+  gh run list --workflow "$wf" --branch "v$NEW_VERSION" --limit 1 \
+    --json workflowName,status,conclusion
+done
 ```
 
-Optional: `gh run watch <run-id>` for live progress. Time out after 30 minutes
-and ask the operator. If either workflow fails, stop and triage — do NOT proceed
-to GitHub Release creation on top of a partial publish.
+Optional: `gh run watch <run-id>` for live progress. Time out after 45 minutes
+(the binary builds are the slowest) and ask the operator. If any workflow fails,
+stop and triage — do NOT publish the GitHub Release on top of a partial publish.
+A failed `release-binaries.yml` attaches nothing (its publish job only runs once
+every build, smoke test and the MSRV check pass); fix and rerun it, or
+dispatch it on the tag with `-f dry_run=false`.
 
 ## seam: pre-github-release
 
-Do NOT run `gh release create` until both workflows from `post-push` report
-`success`. Compose the release notes from the just-promoted CHANGELOG block:
+Do NOT publish the GitHub Release until all three workflows from `post-push`
+report `success`. By then `release-binaries.yml` has created the release as a
+**draft** with the binary assets attached, so this step EDITS and publishes that
+draft rather than creating a new release (a second `gh release create` would
+make a duplicate release for the same tag). Compose the release notes from the
+just-promoted CHANGELOG block:
 
 ```bash
 NEW_VERSION=<X.Y.Z>
 notes=$(awk '/^## \['"$NEW_VERSION"'\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md)
 
-gh release create "v$NEW_VERSION" \
+# The draft must carry exactly these three assets before it is published.
+gh release view "v$NEW_VERSION" --json isDraft,assets \
+  --jq '"draft=\(.isDraft)", (.assets[].name)'
+#   draft=true
+#   SHA256SUMS
+#   vibesql-v<X.Y.Z>-aarch64-unknown-linux-gnu.tar.gz
+#   vibesql-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz
+
+gh release edit "v$NEW_VERSION" \
   --title "v$NEW_VERSION" \
-  --notes "$notes"
+  --notes "$notes" \
+  --draft=false
 ```
 
-The `release-crates.yml` workflow does NOT create the GitHub Release on its own
-(it only verifies the tag matches `Cargo.toml`'s version and publishes). The
-GitHub Release is the canonical human-facing announcement and is created here.
-No build artifacts are attached — both registry mirrors are the binary
+If no release exists at all (e.g. the operator agreed to ship without binaries
+after a `release-binaries.yml` failure), fall back to
+`gh release create "v$NEW_VERSION" --title "v$NEW_VERSION" --notes "$notes"`
+and attach the binaries later by dispatching
+`gh workflow run release-binaries.yml --ref "v$NEW_VERSION" -f dry_run=false`.
+
+Neither registry workflow creates the GitHub Release (`release-crates.yml` only
+verifies the tag matches `Cargo.toml`'s version and publishes). The GitHub
+Release is the canonical human-facing announcement and is published here. Its
+assets are the prebuilt Linux binaries for `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu` (one `vibesql-v<X.Y.Z>-<target>.tar.gz` per target,
+each containing `vibesql` and `vibesql-server`) plus a `SHA256SUMS` manifest;
+see `docs/deployment/BINARIES.md`. crates.io and PyPI remain the library
 distribution.
 
 ## seam: post-summary

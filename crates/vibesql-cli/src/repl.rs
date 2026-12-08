@@ -243,7 +243,7 @@ impl Repl {
     }
 
     fn print_banner(&self) {
-        println!("{}", vibe_msg!("cli-banner", version = "0.1.0"));
+        println!("{}", vibe_msg!("cli-banner", version = env!("CARGO_PKG_VERSION")));
         println!("{}\n", vibe_msg!("cli-help-hint"));
     }
 
