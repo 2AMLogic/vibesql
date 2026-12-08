@@ -36,28 +36,37 @@ vibesql-executor = { version = "0.2.0", path = "../vibesql-executor" }
 vibesql-parser = { version = "0.2.0", path = "../vibesql-parser" }
 vibesql-storage = { version = "0.2.0", path = "../vibesql-storage" }
 vibesql-types = { version = "0.2.0", path = "../vibesql-types" }
-# `storage-v2` unseals the RaftLogStorage/RaftStateMachine traits (the v2
-# storage API) so this crate can implement them; `serde` because our log
-# entry payloads and vote state will be serialized for durability in PR 2.
+# `serde` because log entries, votes, snapshot metadata, and the TCP wire
+# messages are serialized (durable log, snapshot files, transport). The
+# v2 storage API (RaftLogStorage/RaftStateMachine) is the only one in 0.10,
+# so the 0.9 `storage-v2` unseal flag is gone. Default features stay on:
+# `tokio-rt` is the runtime this crate runs on.
 #
 # POLICY: this crate tracks openraft STABLE releases only — never alphas.
 # This is ADR-0004's #1 driver (correctness risk: prefer code "hardened by
-# production use, not a first draft") applied consistently. A #5389 spike
-# against 0.10.0-alpha.21 confirmed 0.10 is a wholesale storage+network
-# trait rewrite (361 build errors, no upstream changelog); reverse-
-# engineering a pre-release migration in consensus-critical code is exactly
-# the risk the policy exists to avoid. #5389 (LeaseRead fast path) is parked
-# blocked-on-upstream until openraft 0.10 ships stable; the migration
-# inventory lives on that issue. Do not bump to a non-stable openraft here.
-openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
+# production use, not a first draft") applied consistently. The 0.9 -> 0.10
+# migration (#5389) waited for 0.10.0 stable (2026-11-10) and follows the
+# upstream guide `openraft/src/docs/upgrade_guide/upgrade-v09-v10.md`. Do not
+# bump to a non-stable openraft here.
+openraft = { version = "0.10.2", features = ["serde"] }
+# The v1 chunked-snapshot network (`network_v1::RaftNetwork` + `Adapter` +
+# `ChunkedSnapshotReceiver`). openraft 0.10 core only ships `RaftNetworkV2`
+# (whole-snapshot `full_snapshot`); the legacy adapter keeps our transports'
+# existing chunked `InstallSnapshot` leg — bounded frames, offset-checked
+# reassembly — unchanged across the upgrade. `serde` derives the moved wire
+# types (`AppendEntriesResponse`, `InstallSnapshotRequest`, ...).
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
+# `TryStreamExt` for the 0.10 stream-based `RaftStateMachine::apply`.
+futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 # `rt`/`net`/`io-util` power the TCP transport (Phase A3, PR 2): the
 # per-node listener task and length-prefix framed connections. `time` bounds
 # each outbound RPC by openraft's hard TTL. `sync` predates this (metrics
-# watch channel, oneshots).
-tokio = { version = "1.0", features = ["sync", "rt", "net", "io-util", "time"] }
+# watch channel, oneshots). `macros` for `tokio::select!` in the accept loop
+# (openraft 0.9 used to enable it transitively; 0.10 does not).
+tokio = { version = "1.0", features = ["sync", "rt", "net", "io-util", "time", "macros"] }
 # Static `cluster.toml` membership parsing (Phase A3, PR 2). Same version
 # the server crate already uses for its config file.
 toml = "1.1"

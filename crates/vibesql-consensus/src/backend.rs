@@ -130,7 +130,7 @@ pub type Result<T> = std::result::Result<T, ConsensusError>;
 /// Native `async fn` in traits is used deliberately (stable since Rust
 /// 1.75), and the `async_fn_in_trait` lint stays allowed. Phase A2 resolved
 /// the question this lint flags: wiring the first real backend
-/// (`OpenraftBackend`, openraft 0.9) required **no** `Send` bounds on the
+/// (`OpenraftBackend`, openraft 0.9; still true on 0.10) required **no** `Send` bounds on the
 /// returned futures and no dyn dispatch — openraft's `Raft` handle methods
 /// already return `Send` futures, and current consumers await these methods
 /// from generic (static-dispatch) contexts. If a later phase needs to hold a

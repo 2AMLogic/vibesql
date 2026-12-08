@@ -67,19 +67,21 @@ use std::{
     time::Duration,
 };
 
+use futures_util::TryStreamExt;
 use openraft::{
-    error::{ClientWriteError, InstallSnapshotError, RPCError, RaftError, Unreachable},
+    async_runtime::WatchReceiver,
+    errors::{ClientWriteError, InitializeError, RPCError, RaftError, Unreachable},
     network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
-    storage::{LogFlushed, RaftLogStorage, RaftStateMachine},
-    BasicNode, Config, Entry, EntryPayload, LogId, LogState, Raft, RaftLogReader,
-    RaftSnapshotBuilder, ServerState, SnapshotMeta, SnapshotPolicy, StorageError, StoredMembership,
-    Vote,
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+    storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine},
+    BasicNode, Config, EntryPayload, LogState, Raft, RaftLogReader, RaftSnapshotBuilder,
+    ServerState, SnapshotPolicy, StoredMembership,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
+    SnapshotReceiverFactory,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
     backend::{ConsensusBackend, ConsensusError, LogIndex, Result, Role, Snapshot},
@@ -91,16 +93,83 @@ use crate::{
 openraft::declare_raft_types!(
     /// Raft type configuration for VibeSQL consensus.
     ///
-    /// The application payload (`D`) is an opaque byte buffer: the
-    /// [`ConsensusBackend`] entry type is serialized at the adapter boundary
-    /// so openraft types never leak to consumers (ADR-0004). The response
-    /// (`R`) is [`AppResponse`]: the dense application log index assigned
-    /// by the state machine, plus — for the MVCC machine (Raft Phase B1,
-    /// PR 2 of #5199, `crate::mvcc_raft`) — the apply outcome.
+    /// The application payload (`D`) is an opaque byte buffer ([`AppData`]):
+    /// the [`ConsensusBackend`] entry type is serialized at the adapter
+    /// boundary so openraft types never leak to consumers (ADR-0004). The
+    /// response (`R`) is [`AppResponse`]: the dense application log index
+    /// assigned by the state machine, plus — for the MVCC machine (Raft
+    /// Phase B1, PR 2 of #5199, `crate::mvcc_raft`) — the apply outcome.
+    ///
+    /// Every other associated type keeps openraft's default, which for
+    /// 0.10 is exactly the 0.9 behaviour this crate was built on: `u64`
+    /// node ids and terms, [`BasicNode`], and the *advanced* leader id
+    /// (`leader_id_adv`, several leaders per term allowed — 0.9's default
+    /// without `single-term-leader`), so log ids, votes, and stored
+    /// membership serialize byte-for-byte as before (durable logs and
+    /// snapshot files written by 0.9 reopen unchanged; see the upstream
+    /// guide's "Data and wire compatibility").
     pub(crate) TypeConfig:
-        D = Vec<u8>,
+        D = AppData,
         R = AppResponse,
 );
+
+/// Shorthands for the engine's type-config-derived types (openraft 0.10
+/// parameterizes these by the committed-leader-id / membership types
+/// instead of the node id).
+pub(crate) type LogId = openraft::type_config::alias::LogIdOf<TypeConfig>;
+pub(crate) type Vote = openraft::type_config::alias::VoteOf<TypeConfig>;
+pub(crate) type Entry = openraft::type_config::alias::EntryOf<TypeConfig>;
+pub(crate) type StoredMembershipT = openraft::type_config::alias::StoredMembershipOf<TypeConfig>;
+pub(crate) type SnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfig>;
+pub(crate) type RaftMetrics = openraft::RaftMetrics<TypeConfig>;
+/// The engine's metrics watch (0.10 returns the runtime's watch receiver;
+/// read it with `WatchReceiver::borrow_watched`).
+pub(crate) type MetricsRx = openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>;
+/// The snapshot payload handle every state machine, snapshot builder, and
+/// network in this crate agrees on (openraft 0.10 moved `SnapshotData` out
+/// of the type config; the three must match). An in-memory cursor, because
+/// the legacy chunked sender/receiver need tokio's `AsyncRead`/`AsyncWrite`/
+/// `AsyncSeek`, which `Cursor<Vec<u8>>` provides.
+pub(crate) type SnapshotData = Cursor<Vec<u8>>;
+pub(crate) type EngineSnapshot = openraft::type_config::alias::SnapshotOf<TypeConfig, SnapshotData>;
+
+/// Build a log id (test/fixture helper; `LogId::new` needs the committed
+/// leader id spelled out under 0.10).
+#[cfg(test)]
+pub(crate) fn log_id(term: u64, node_id: u64, index: u64) -> LogId {
+    use openraft::vote::RaftLeaderId;
+    LogId::new(openraft::impls::leader_id_adv::LeaderId::new(term, node_id), index)
+}
+
+/// The opaque application payload replicated through the log (`D` of
+/// [`TypeConfig`]): the serde_json encoding of one consensus entry.
+///
+/// A newtype only because openraft 0.10 requires `D: Display`;
+/// `#[serde(transparent)]` keeps the encoding identical to the bare
+/// `Vec<u8>` 0.9 stored, so durable logs written before the upgrade decode
+/// unchanged.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct AppData(pub(crate) Vec<u8>);
+
+impl Debug for AppData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AppData({} bytes)", self.0.len())
+    }
+}
+
+impl std::fmt::Display for AppData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+/// Map a storage-side [`std::io::Error`] through unchanged: openraft 0.10's
+/// storage traits return plain `io::Error` and add the subject/verb context
+/// themselves.
+pub(crate) fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
 
 /// The engine-level apply response (`R` of [`TypeConfig`]), produced by a
 /// state machine for each applied entry and handed back to `client_write`
@@ -219,6 +288,11 @@ impl RaftTuning {
         // keeps healthy multi-node clusters from triggering spurious
         // elections.
         let config = Config {
+            // 0.9's constant 500 ms retry backoff toward an unreachable
+            // peer (0.10 defaults to 200 ms doubling to 1 s; see the
+            // upstream upgrade guide's "Behavior changes"). Kept so a
+            // restarted node is re-contacted on the same cadence as before.
+            backoff: Some("500ms 500ms 500ms".to_string()),
             heartbeat_interval: 50,
             election_timeout_min: 200,
             election_timeout_max: 400,
@@ -242,16 +316,16 @@ impl RaftTuning {
 #[derive(Debug, Default)]
 struct LogStoreInner {
     /// The last log id purged from the log (snapshot replaced it).
-    last_purged_log_id: Option<LogId<u64>>,
+    last_purged_log_id: Option<LogId>,
     /// Raft log entries keyed by raw raft index.
-    log: BTreeMap<u64, Entry<TypeConfig>>,
+    log: BTreeMap<u64, Entry>,
     /// Last committed log id saved by openraft (optional API).
-    committed: Option<LogId<u64>>,
+    committed: Option<LogId>,
     /// Vote state (term + voted_for). In-memory here, so it does not survive
     /// restarts — acceptable only because this store is for tests/dev. The
     /// durable configuration ([`DurableLogStore`]) persists it, because
     /// losing it across restarts breaks election safety.
-    vote: Option<Vote<u64>>,
+    vote: Option<Vote>,
 }
 
 /// In-memory [`RaftLogStorage`] for the single-node Phase A2 configuration
@@ -276,21 +350,23 @@ impl RaftLogReader<TypeConfig> for InMemoryLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(
         &mut self,
         range: RB,
-    ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<u64>> {
+    ) -> std::io::Result<Vec<Entry>> {
         let inner = self.lock();
         Ok(inner.log.range(range).map(|(_, entry)| entry.clone()).collect())
+    }
+
+    async fn read_vote(&mut self) -> std::io::Result<Option<Vote>> {
+        Ok(self.lock().vote)
     }
 }
 
 impl RaftLogStorage<TypeConfig> for InMemoryLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(
-        &mut self,
-    ) -> std::result::Result<LogState<TypeConfig>, StorageError<u64>> {
+    async fn get_log_state(&mut self) -> std::io::Result<LogState<TypeConfig>> {
         let inner = self.lock();
         let last_log_id =
-            inner.log.values().next_back().map(|e| e.log_id).or(inner.last_purged_log_id);
+            inner.log.values().next_back().map(|e| e.log_id).or_else(|| inner.last_purged_log_id);
         Ok(LogState { last_purged_log_id: inner.last_purged_log_id, last_log_id })
     }
 
@@ -298,36 +374,27 @@ impl RaftLogStorage<TypeConfig> for InMemoryLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> std::result::Result<(), StorageError<u64>> {
+    async fn save_vote(&mut self, vote: &Vote) -> std::io::Result<()> {
         self.lock().vote = Some(*vote);
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
-        Ok(self.lock().vote)
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> std::result::Result<(), StorageError<u64>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> std::io::Result<()> {
         self.lock().committed = committed;
         Ok(())
     }
 
-    async fn read_committed(
-        &mut self,
-    ) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
+    async fn read_committed(&mut self) -> std::io::Result<Option<LogId>> {
         Ok(self.lock().committed)
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> std::result::Result<(), StorageError<u64>>
+        callback: IOFlushed<TypeConfig>,
+    ) -> std::io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         {
@@ -339,25 +406,29 @@ impl RaftLogStorage<TypeConfig> for InMemoryLogStore {
         // In-memory storage: entries are "flushed" the moment they are
         // inserted. The durable store ([`DurableLogStore`]) invokes this only
         // after an fsync of the on-disk log.
-        callback.log_io_completed(Ok(()));
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
+    /// Keep entries up to and including `last_log_id`, delete the rest
+    /// (openraft 0.10's `truncate_after`; 0.9's `truncate(log_id)` deleted
+    /// from `log_id` on — the boundary moved by one).
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> std::io::Result<()> {
+        let start = last_log_id.map_or(0, |id| id.index + 1);
         let mut inner = self.lock();
-        inner.log.split_off(&log_id.index);
+        inner.log.split_off(&start);
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
+    async fn purge(&mut self, log_id: LogId) -> std::io::Result<()> {
         // No durable-snapshot check here, unlike `DurableLogStore::purge`:
         // this store is for tests/dev only, and its log is exactly as
         // volatile as the in-memory snapshots that justify purging it — a
         // restart loses both, so there is no acknowledged-durability gap for
         // the Phase A4 safety rule to protect.
         let mut inner = self.lock();
-        inner.last_purged_log_id = Some(log_id);
         inner.log = inner.log.split_off(&(log_id.index + 1));
+        inner.last_purged_log_id = Some(log_id);
         Ok(())
     }
 }
@@ -369,7 +440,7 @@ impl RaftLogStorage<TypeConfig> for InMemoryLogStore {
 /// A snapshot held by the state machine.
 #[derive(Debug, Clone)]
 struct StoredSnapshot {
-    meta: SnapshotMeta<u64, BasicNode>,
+    meta: SnapshotMeta,
     data: Vec<u8>,
     /// Number of application entries covered by `data` (the dense
     /// [`LogIndex`] the [`ConsensusBackend::snapshot`] artifact reports).
@@ -378,14 +449,11 @@ struct StoredSnapshot {
 
 #[derive(Debug, Default)]
 struct StateMachineInner {
-    last_applied: Option<LogId<u64>>,
-    last_membership: StoredMembership<u64, BasicNode>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembershipT,
     /// Applied application entries (serialized payloads). Position `i`
     /// holds application log index `i + 1` (1-based, Raft convention).
     entries: Vec<Vec<u8>>,
-    /// Monotonic snapshot counter (uniquified with a timestamp in the
-    /// snapshot id, since this counter restarts with the process).
-    snapshot_seq: u64,
     current_snapshot: Option<StoredSnapshot>,
 }
 
@@ -457,11 +525,7 @@ impl InMemoryStateMachine {
     /// the Raft core starts: applied state, `last_applied`, and membership
     /// all resume from the snapshot, and openraft then replays only the log
     /// suffix above `meta.last_log_id`.
-    fn seed_from_snapshot(
-        &self,
-        meta: SnapshotMeta<u64, BasicNode>,
-        data: Vec<u8>,
-    ) -> std::io::Result<()> {
+    fn seed_from_snapshot(&self, meta: SnapshotMeta, data: Vec<u8>) -> std::io::Result<()> {
         let entries = decode_payload(&data).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -489,11 +553,9 @@ impl InMemoryStateMachine {
     /// restarts of the restored node.
     fn restore_seed(&self, entries: Vec<Vec<u8>>) -> std::io::Result<()> {
         let data = encode_payload(&entries).map_err(std::io::Error::other)?;
-        let meta = SnapshotMeta {
-            last_log_id: None,
-            last_membership: StoredMembership::default(),
-            snapshot_id: format!("restore-{}", current_timestamp_ms()),
-        };
+        // openraft 0.10 identifies a snapshot by the position it covers
+        // (`last_log_id`), not by an id; a seed covers no raft position.
+        let meta = SnapshotMeta { last_log_id: None, last_membership: StoredMembership::default() };
         if let Some(store) = &self.store {
             store.save(&meta, &data)?;
         }
@@ -522,8 +584,8 @@ impl InMemoryStateMachine {
 /// membership entry from) a faster peer rejects its own initialize with
 /// `NotAllowed`. Both paths converge on the same membership, so that
 /// rejection is tolerated.
-pub(crate) async fn initialize_membership(
-    raft: &Raft<TypeConfig>,
+pub(crate) async fn initialize_membership<SM: RaftStateMachine<TypeConfig>>(
+    raft: &Raft<TypeConfig, SM>,
     members: BTreeMap<u64, BasicNode>,
     bootstrap: Bootstrap,
 ) -> Result<()> {
@@ -531,9 +593,7 @@ pub(crate) async fn initialize_membership(
         return Ok(());
     }
     match raft.initialize(members).await {
-        Ok(()) | Err(RaftError::APIError(openraft::error::InitializeError::NotAllowed(_))) => {
-            Ok(())
-        }
+        Ok(()) | Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
         Err(e) => Err(ConsensusError::Backend(format!("failed to initialize cluster: {e}"))),
     }
 }
@@ -557,9 +617,9 @@ pub(crate) fn current_timestamp_ms() -> u64 {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for InMemoryStateMachine {
-    async fn build_snapshot(
-        &mut self,
-    ) -> std::result::Result<openraft::Snapshot<TypeConfig>, StorageError<u64>> {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> std::io::Result<EngineSnapshot> {
         // Pin the MVCC vacuum horizon for the whole build: the snapshot is a
         // consistent view at `last_applied`, so versions visible at that
         // index must not be reclaimed until the blob is built, durable, and
@@ -569,21 +629,15 @@ impl RaftSnapshotBuilder<TypeConfig> for InMemoryStateMachine {
         let _horizon_pin = self.pin.acquire();
 
         // Capture state and meta atomically under the state-machine lock.
+        // (openraft 0.10 identifies a snapshot by the raft position it
+        // covers — two snapshots at the same `last_log_id` are the same
+        // state — so there is no snapshot id to mint any more.)
         let (meta, data, app_index) = {
-            let mut inner = self.lock();
-            let data = encode_payload(&inner.entries).map_err(|e| StorageError::IO {
-                source: openraft::StorageIOError::write_state_machine(&e),
-            })?;
-            inner.snapshot_seq += 1;
+            let inner = self.lock();
+            let data = encode_payload(&inner.entries).map_err(io_err)?;
             let meta = SnapshotMeta {
                 last_log_id: inner.last_applied,
                 last_membership: inner.last_membership.clone(),
-                snapshot_id: format!(
-                    "snapshot-{}-{}-{}",
-                    inner.last_applied.map_or(0, |id| id.index),
-                    inner.snapshot_seq,
-                    current_timestamp_ms(),
-                ),
             };
             (meta, data, inner.entries.len() as u64)
         };
@@ -591,71 +645,71 @@ impl RaftSnapshotBuilder<TypeConfig> for InMemoryStateMachine {
         // Persist BEFORE registering: openraft must never see (and purge
         // against) a snapshot that is not yet durable.
         if let Some(store) = &self.store {
-            store.save(&meta, &data).map_err(|e| StorageError::IO {
-                source: openraft::StorageIOError::write_snapshot(Some(meta.signature()), &e),
-            })?;
+            store.save(&meta, &data)?;
         }
 
         self.lock().current_snapshot =
             Some(StoredSnapshot { meta: meta.clone(), data: data.clone(), app_index });
 
-        Ok(openraft::Snapshot { meta, snapshot: Box::new(Cursor::new(data)) })
+        Ok(EngineSnapshot { meta, snapshot: Cursor::new(data) })
         // `_horizon_pin` drops here: the horizon was held across read,
         // persistence, and registration.
     }
 }
 
 impl RaftStateMachine<TypeConfig> for InMemoryStateMachine {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(
-        &mut self,
-    ) -> std::result::Result<
-        (Option<LogId<u64>>, StoredMembership<u64, BasicNode>),
-        StorageError<u64>,
-    > {
+    async fn applied_state(&mut self) -> std::io::Result<(Option<LogId>, StoredMembershipT)> {
         let inner = self.lock();
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> std::result::Result<Vec<AppResponse>, StorageError<u64>>
+    /// openraft 0.10 hands entries over as a stream of `(entry, responder)`
+    /// pairs. The batch is drained first, then applied under one lock
+    /// acquisition (a std mutex guard cannot live across the stream's
+    /// `.await`), and the responses go out only after the whole batch is
+    /// applied — the same all-or-nothing visibility as 0.9's
+    /// return-a-`Vec` contract.
+    async fn apply<Strm>(&mut self, entries: Strm) -> std::io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
-        I::IntoIter: Send,
+        Strm:
+            futures_util::Stream<Item = std::io::Result<EntryResponder<TypeConfig>>> + Unpin + Send,
     {
-        let mut inner = self.lock();
-        let mut responses = Vec::new();
-        for entry in entries {
-            inner.last_applied = Some(entry.log_id);
-            let response = match entry.payload {
-                // Protocol entries carry no application payload; they do not
-                // consume an application log index.
-                EntryPayload::Blank => AppResponse::Protocol,
-                EntryPayload::Membership(membership) => {
-                    inner.last_membership = StoredMembership::new(Some(entry.log_id), membership);
-                    AppResponse::Protocol
-                }
-                EntryPayload::Normal(data) => {
-                    inner.entries.push(data);
-                    AppResponse::Index(inner.entries.len() as u64)
-                }
-            };
-            responses.push(response);
+        let batch: Vec<EntryResponder<TypeConfig>> = entries.try_collect().await?;
+        let mut responses = Vec::with_capacity(batch.len());
+        {
+            let mut inner = self.lock();
+            for (entry, responder) in batch {
+                inner.last_applied = Some(entry.log_id);
+                let response = match entry.payload {
+                    // Protocol entries carry no application payload; they do
+                    // not consume an application log index.
+                    EntryPayload::Blank => AppResponse::Protocol,
+                    EntryPayload::Membership(membership) => {
+                        inner.last_membership =
+                            StoredMembership::new(Some(entry.log_id), membership);
+                        AppResponse::Protocol
+                    }
+                    EntryPayload::Normal(data) => {
+                        inner.entries.push(data.0);
+                        AppResponse::Index(inner.entries.len() as u64)
+                    }
+                };
+                responses.push((responder, response));
+            }
         }
-        Ok(responses)
+        for (responder, response) in responses {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
     }
 
     /// Replace the state machine's contents from a received snapshot:
@@ -666,18 +720,15 @@ impl RaftStateMachine<TypeConfig> for InMemoryStateMachine {
     /// must not confirm an install it could forget across a crash).
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> std::result::Result<(), StorageError<u64>> {
+        meta: &SnapshotMeta,
+        snapshot: SnapshotData,
+    ) -> std::io::Result<()> {
         let data = snapshot.into_inner();
-        let entries = decode_payload(&data).map_err(|e| StorageError::IO {
-            source: openraft::StorageIOError::write_snapshot(Some(meta.signature()), &e),
-        })?;
+        let entries = decode_payload(&data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
 
         if let Some(store) = &self.store {
-            store.save(meta, &data).map_err(|e| StorageError::IO {
-                source: openraft::StorageIOError::write_snapshot(Some(meta.signature()), &e),
-            })?;
+            store.save(meta, &data)?;
             // openraft already issued the post-install log purge — before
             // this snapshot was durable, so the log store deferred it
             // rather than record a purge nothing covered. Record it now,
@@ -690,9 +741,7 @@ impl RaftStateMachine<TypeConfig> for InMemoryStateMachine {
             // and this record is healed by the recovery repair in
             // `DurableStorage::open`.
             if let (Some(log_store), Some(last)) = (&self.log_store, meta.last_log_id) {
-                log_store.purge_compacted(last).map_err(|e| StorageError::IO {
-                    source: openraft::StorageIOError::write_snapshot(Some(meta.signature()), &e),
-                })?;
+                log_store.purge_compacted(last)?;
             }
         }
 
@@ -705,14 +754,23 @@ impl RaftStateMachine<TypeConfig> for InMemoryStateMachine {
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> std::result::Result<Option<openraft::Snapshot<TypeConfig>>, StorageError<u64>> {
+    async fn get_current_snapshot(&mut self) -> std::io::Result<Option<EngineSnapshot>> {
         let inner = self.lock();
-        Ok(inner.current_snapshot.as_ref().map(|s| openraft::Snapshot {
+        Ok(inner.current_snapshot.as_ref().map(|s| EngineSnapshot {
             meta: s.meta.clone(),
-            snapshot: Box::new(Cursor::new(s.data.clone())),
+            snapshot: Cursor::new(s.data.clone()),
         }))
+    }
+}
+
+/// The receive buffer for the legacy chunked `InstallSnapshot` leg
+/// (`openraft_legacy::network_v1::ChunkedSnapshotReceiver`, which moved
+/// here from 0.9's `RaftStateMachine::begin_receiving_snapshot`).
+impl SnapshotReceiverFactory<TypeConfig> for InMemoryStateMachine {
+    type SnapshotReceiver = SnapshotData;
+
+    async fn begin_receiving_snapshot(&mut self) -> std::io::Result<SnapshotData> {
+        Ok(Cursor::new(Vec::new()))
     }
 }
 
@@ -730,19 +788,46 @@ impl RaftStateMachine<TypeConfig> for InMemoryStateMachine {
 #[derive(Debug, Default)]
 pub(crate) struct NoopNetwork;
 
-fn unreachable_rpc<E: std::error::Error>() -> RPCError<u64, BasicNode, E> {
+fn unreachable_rpc<E: std::error::Error>() -> RPCError<TypeConfig, E> {
     RPCError::Unreachable(Unreachable::new(&std::io::Error::other(
         "single-node consensus group has no peers (network lands in Raft Phase A3)",
     )))
 }
 
-impl openraft::RaftNetwork<TypeConfig> for NoopNetwork {
+/// Every transport in this crate implements openraft's **v1** network
+/// trait (three RPCs, chunked `InstallSnapshot`) and is handed to the engine
+/// wrapped in the legacy [`Adapter`](openraft_legacy::network_v1::Adapter),
+/// which provides 0.10's `RaftNetworkV2` on top — chunking `full_snapshot`
+/// into `InstallSnapshot` requests exactly as 0.9's default did.
+pub(crate) type V1Network<N> = openraft_legacy::network_v1::Adapter<TypeConfig, N, SnapshotData>;
+
+/// A state machine a transport's *server* side can feed inbound RPCs into:
+/// `Raft<TypeConfig, SM>` then implements the legacy
+/// [`ChunkedSnapshotReceiver`](openraft_legacy::network_v1::ChunkedSnapshotReceiver)
+/// (chunk reassembly for the v1 `InstallSnapshot` leg). openraft 0.10 made
+/// `Raft` generic over its state machine, so the transports are generic over
+/// this instead of naming the echo or MVCC machine.
+pub(crate) trait ServableStateMachine:
+    RaftStateMachine<TypeConfig, SnapshotData = SnapshotData>
+    + SnapshotReceiverFactory<TypeConfig, SnapshotReceiver = SnapshotData>
+{
+}
+
+impl<T> ServableStateMachine for T where
+    T: RaftStateMachine<TypeConfig, SnapshotData = SnapshotData>
+        + SnapshotReceiverFactory<TypeConfig, SnapshotReceiver = SnapshotData>
+{
+}
+
+impl openraft_legacy::network_v1::RaftNetwork<TypeConfig> for NoopNetwork {
     async fn append_entries(
         &mut self,
         _rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> std::result::Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>>
-    {
+    ) -> std::result::Result<
+        AppendEntriesResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig>>,
+    > {
         Err(unreachable_rpc())
     }
 
@@ -751,17 +836,18 @@ impl openraft::RaftNetwork<TypeConfig> for NoopNetwork {
         _rpc: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> std::result::Result<
-        InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
+        InstallSnapshotResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
     > {
         Err(unreachable_rpc())
     }
 
     async fn vote(
         &mut self,
-        _rpc: VoteRequest<u64>,
+        _rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> std::result::Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
+    {
         Err(unreachable_rpc())
     }
 }
@@ -770,10 +856,10 @@ impl openraft::RaftNetwork<TypeConfig> for NoopNetwork {
 pub(crate) struct NoopNetworkFactory;
 
 impl openraft::RaftNetworkFactory<TypeConfig> for NoopNetworkFactory {
-    type Network = NoopNetwork;
+    type Network = V1Network<NoopNetwork>;
 
     async fn new_client(&mut self, _target: u64, _node: &BasicNode) -> Self::Network {
-        NoopNetwork
+        V1Network::new(NoopNetwork)
     }
 }
 
@@ -954,9 +1040,9 @@ impl DurableStorage {
 /// [`with_data_dir`](Self::with_data_dir) persists log + vote on disk and
 /// recovers them on restart.
 pub struct OpenraftBackend<E> {
-    raft: Raft<TypeConfig>,
+    raft: Raft<TypeConfig, InMemoryStateMachine>,
     state_machine: InMemoryStateMachine,
-    metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, BasicNode>>,
+    metrics: MetricsRx,
     /// Accept-loop task of the TCP transport (`None` for the single-node
     /// and channel-network configurations). Aborted on [`shutdown`] and on
     /// drop; the loop owns its accepted connections through a `JoinSet`, so
@@ -1051,14 +1137,14 @@ impl<E> OpenraftBackend<E> {
     /// poll this to discover where to retry; B2 (#5200) builds leader-aware
     /// routing on it.
     pub fn current_leader(&self) -> Option<u64> {
-        self.metrics.borrow().current_leader
+        self.metrics.borrow_watched().current_leader
     }
 
     /// Raw raft index of the last snapshot this node knows of — built
     /// locally (by policy or [`ConsensusBackend::snapshot`]) or installed
     /// from the leader. `None` until one exists.
     pub fn snapshot_log_index(&self) -> Option<u64> {
-        self.metrics.borrow().snapshot.map(|id| id.index)
+        self.metrics.borrow_watched().snapshot.as_ref().map(|id| id.index)
     }
 
     /// Raw raft index through which this node's log has been purged
@@ -1066,16 +1152,16 @@ impl<E> OpenraftBackend<E> {
     /// [`snapshot_log_index`](Self::snapshot_log_index): purge is gated on
     /// the durable snapshot.
     pub fn purged_log_index(&self) -> Option<u64> {
-        self.metrics.borrow().purged.map(|id| id.index)
+        self.metrics.borrow_watched().purged.as_ref().map(|id| id.index)
     }
 
     fn current_role(&self) -> Role {
-        role_from_state(self.metrics.borrow().state)
+        role_from_state(self.metrics.borrow_watched().state)
     }
 
     #[cfg(test)]
     pub(crate) fn current_term(&self) -> u64 {
-        self.metrics.borrow().current_term
+        self.metrics.borrow_watched().current_term
     }
 
     /// Open (or create) the durable log under `dir` and start the node.
@@ -1127,6 +1213,7 @@ impl<E> OpenraftBackend<E> {
     where
         LS: RaftLogStorage<TypeConfig>,
         NF: openraft::RaftNetworkFactory<TypeConfig>,
+        NF::Network: openraft::network::NetSnapshot<TypeConfig, SnapshotData = SnapshotData>,
     {
         let config = Arc::new(tuning.raft_config()?);
 
@@ -1527,10 +1614,19 @@ where
         let payload =
             serde_json::to_vec(&entry).map_err(|e| ConsensusError::Backend(e.to_string()))?;
 
-        let response = self.raft.client_write(payload).await.map_err(|e| match e {
-            RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
-                ConsensusError::NotLeader { leader_hint: forward.leader_id }
-            }
+        let response = self.raft.client_write(AppData(payload)).await.map_err(|e| match e {
+            // `LogEntryDiscarded` is new in openraft 0.10: the entry was
+            // appended locally, then truncated when this node adopted
+            // another leader's log (a deposed leader's uncommitted write).
+            // 0.9 reported exactly this case as `ForwardToLeader`, and the
+            // adapter keeps that mapping: `NotLeader` already carries "this
+            // write did not take effect here; the hint leads now". As
+            // before, a caller that retries a write whose outcome it never
+            // observed must deduplicate at the application level.
+            RaftError::APIError(
+                ClientWriteError::ForwardToLeader(forward)
+                | ClientWriteError::LogEntryDiscarded(forward),
+            ) => ConsensusError::NotLeader { leader_hint: forward.leader_id },
             other => ConsensusError::Backend(other.to_string()),
         })?;
 
@@ -1567,7 +1663,7 @@ where
     /// shortcut that serialized the state machine directly, bypassing the
     /// builder, is gone (judge follow-up from PR #5351).
     async fn snapshot(&self) -> Result<Snapshot> {
-        let Some(target) = self.metrics.borrow().last_applied else {
+        let Some(target) = self.metrics.borrow_watched().last_applied else {
             // Nothing applied yet (not even a membership entry): there is no
             // log id for openraft to build a snapshot at, and nothing for
             // the builder to capture. Unreachable through the public
@@ -1613,10 +1709,40 @@ where
 mod tests {
     use std::collections::BTreeSet;
 
-    use openraft::{CommittedLeaderId, Membership};
+    use openraft::Membership;
     use tempfile::TempDir;
 
     use super::*;
+
+    /// openraft 0.10's own storage conformance suite
+    /// (`openraft::testing::log::Suite`, the upgrade guide's first port
+    /// check) against the in-memory log store + echo state machine: the
+    /// `truncate_after`/`purge` boundaries, vote-through-the-reader, the
+    /// stream-based apply, and the startup consistency checks.
+    ///
+    /// (`DurableLogStore` is deliberately *not* run through it: its purge
+    /// is gated on the durable snapshot and defers uncovered purges — the
+    /// Phase A4 safety rule — which the generic suite, having no snapshot
+    /// store, would read as a purge that did not happen. Its boundaries are
+    /// covered by `crate::durable`'s own tests.)
+    #[tokio::test]
+    async fn openraft_storage_suite_passes_for_the_in_memory_store() {
+        struct Builder;
+        impl
+            openraft::testing::log::StoreBuilder<TypeConfig, InMemoryLogStore, InMemoryStateMachine>
+            for Builder
+        {
+            async fn build(
+                &self,
+            ) -> std::result::Result<
+                ((), InMemoryLogStore, InMemoryStateMachine),
+                openraft::StorageError<TypeConfig>,
+            > {
+                Ok(((), InMemoryLogStore::default(), InMemoryStateMachine::volatile()))
+            }
+        }
+        openraft::testing::log::Suite::test_all(Builder).await.unwrap();
+    }
 
     /// `shutdown` stops the Raft core cleanly: subsequent proposals fail
     /// fast (rather than hanging), while reads of already-applied state
@@ -1718,15 +1844,11 @@ mod tests {
         machine.lock().entries = vec![b"keep me".to_vec()];
 
         let meta = SnapshotMeta {
-            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 1), 9)),
+            last_log_id: Some(log_id(1, 1, 9)),
             last_membership: StoredMembership::default(),
-            snapshot_id: "bogus".to_string(),
         };
         let mut handle = machine.clone();
-        handle
-            .install_snapshot(&meta, Box::new(Cursor::new(b"not a payload".to_vec())))
-            .await
-            .unwrap_err();
+        handle.install_snapshot(&meta, Cursor::new(b"not a payload".to_vec())).await.unwrap_err();
 
         let inner = machine.lock();
         assert_eq!(inner.entries, vec![b"keep me".to_vec()]);
@@ -1775,7 +1897,7 @@ mod tests {
         {
             let mut inner = machine.lock();
             inner.entries = vec![b"a".to_vec(), b"b".to_vec()];
-            inner.last_applied = Some(LogId::new(CommittedLeaderId::new(1, 1), 3));
+            inner.last_applied = Some(log_id(1, 1, 3));
         }
 
         let built = machine.build_snapshot().await.unwrap();
@@ -1804,7 +1926,8 @@ mod tests {
 
             // Purge the log up to the durable snapshot. (Triggering purge is
             // manual here; *when* to purge — the policy — is PR 2.)
-            let snapshot_log_id = backend.metrics.borrow().snapshot.expect("snapshot built");
+            let snapshot_log_id =
+                backend.metrics.borrow_watched().snapshot.expect("snapshot built");
             backend.raft.trigger().purge_log(snapshot_log_id.index).await.unwrap();
             backend
                 .raft
@@ -1877,17 +2000,16 @@ mod tests {
         let entries: Vec<Vec<u8>> =
             (1..=app_entries).map(|i| serde_json::to_vec(&format!("entry-{i}")).unwrap()).collect();
         let data = encode_payload(&entries).unwrap();
-        let leader = CommittedLeaderId::new(1, 1);
         let meta = SnapshotMeta {
-            last_log_id: Some(LogId::new(leader, raft_index)),
+            last_log_id: Some(log_id(1, 1, raft_index)),
             last_membership: StoredMembership::new(
-                Some(LogId::new(leader, 1)),
+                Some(log_id(1, 1, 1)),
                 Membership::new(
                     vec![BTreeSet::from([NODE_ID])],
                     BTreeMap::from([(NODE_ID, BasicNode::default())]),
-                ),
+                )
+                .expect("every voter has a node"),
             ),
-            snapshot_id: format!("installed-{raft_index}"),
         };
         let (store, _) = SnapshotStore::open(dir).unwrap();
         store.save(&meta, &data).unwrap();

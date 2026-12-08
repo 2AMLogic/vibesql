@@ -303,6 +303,35 @@ Success criteria for this decision:
 * ADR-0001: Language Choice (Rust) — ecosystem availability of openraft is a
   direct consequence
 
+## Amendment: openraft 0.10 (2026-12, #5389)
+
+`vibesql-consensus` moved from openraft 0.9.25 to **0.10.2** once 0.10 shipped
+stable (0.10.0, 2026-11-10), following the crate's stable-releases-only policy
+(see `crates/vibesql-consensus/Cargo.toml`). The churn stayed inside the
+consensus crate, as the "API churn" mitigation above intended: no consumer
+(`vibesql-server`) code changed for the upgrade itself.
+
+* **Type config / data**: default associated types (advanced leader id, `u64`
+  terms and node ids, `BasicNode`) keep every persisted shape — log records,
+  votes, snapshot metadata — byte-compatible, so durable data written under
+  0.9 reopens unchanged (pinned by fixture tests generated with 0.9.25). The
+  payload `D` became an `AppData(Vec<u8>)` newtype (0.10 requires `Display`)
+  with `#[serde(transparent)]` for the same reason.
+* **Storage**: the v2 storage traits are the only ones; errors are plain
+  `io::Error`; `truncate` → `truncate_after`; `read_vote` moved to the log
+  reader; `apply` takes a stream of `(entry, responder)` pairs. Both state
+  machines drain the batch and answer every responder only after the whole
+  batch applied, so the fatal-apply halt keeps its all-or-nothing contract.
+* **Network**: both transports keep the v1 three-RPC shape and chunked
+  `InstallSnapshot` leg via `openraft-legacy`'s `Adapter` (0.10 core only
+  ships `RaftNetworkV2`), so frame bounds and snapshot chunking are
+  unchanged. Pre-Vote stays off (the default); a native `RaftNetworkV2` with
+  `pre_vote`/`transfer_leader` is follow-up work.
+* **Rollout**: the RPC envelope is JSON, but openraft does not test mixed
+  0.9/0.10 clusters and error bodies changed shape. Treat the upgrade as
+  forward-only with a cold cluster restart (stop all nodes, back up, upgrade,
+  start).
+
 ---
 
 **Status**: ACCEPTED ✅
