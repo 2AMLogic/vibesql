@@ -78,14 +78,17 @@
 //!   leader partitioned into a minority — and may therefore trail the cluster's committed state
 //!   arbitrarily.
 //! - [`MvccRaftNode::query_linearizable`] — **linearizable**: confirms this node's leadership
-//!   through openraft's ReadIndex protocol ([`Raft::ensure_linearizable`]: one empty-AppendEntries
-//!   heartbeat round acknowledged by a quorum, then a wait until the local state machine reaches
-//!   the confirmed read index) before running the same local query. A node that knows it is not the
-//!   leader fails with [`ConsensusError::NotLeader`] and a leader hint; a node that still believes
-//!   it leads but cannot confirm a quorum (partitioned into a minority, deposed but not yet aware)
-//!   fails with [`ConsensusError::NotLeader`] carrying **no** hint — its own view is exactly what
-//!   could not be confirmed, so hinting at itself would route callers straight back to a
-//!   possibly-stale node.
+//!   through [`Raft::ensure_linearizable`] under the configured [`RaftTuning::read_policy`], waits
+//!   until the local state machine reaches the confirmed read index, then runs the same local
+//!   query. Under **ReadIndex** (the default), every read sends one empty-AppendEntries heartbeat
+//!   round that a quorum must acknowledge. Under opt-in **LeaseRead** (#5389), a read skips that
+//!   round while the leader's last quorum acknowledgement is younger than the read lease, and runs
+//!   the round otherwise. See *Clock skew* below for what LeaseRead assumes. A node that knows it
+//!   is not the leader fails with [`ConsensusError::NotLeader`] and a leader hint; a node that
+//!   still believes it leads but cannot confirm a quorum (partitioned into a minority, deposed but
+//!   not yet aware) fails with [`ConsensusError::NotLeader`] carrying **no** hint — its own view is
+//!   exactly what could not be confirmed, so hinting at itself would route callers straight back to
+//!   a possibly-stale node.
 //! - [`MvccRaftNode::query_at_least`] — **read-your-writes** (PR 2 of 2, clock-free): a session
 //!   carries the **dense application index** its last write's propose returned as a token; any node
 //!   — leader or follower — serves the read once its locally applied dense index reaches the token
@@ -137,27 +140,49 @@
 //!
 //! ## Clock skew: what it can and cannot affect
 //!
-//! The ReadIndex path above is **clock-free**: its correctness rests
-//! solely on a quorum acknowledging the leader's term, never on
-//! wall-clock or monotonic time, so no amount of clock skew or NTP
-//! stepping can make `query_linearizable` return stale data. Clocks
+//! The ReadIndex path above (the default read policy) is **clock-free**.
+//! Its correctness rests solely on a quorum acknowledging the leader's
+//! term, never on wall-clock or monotonic time. Under ReadIndex, no amount
+//! of clock skew or NTP stepping can make `query_linearizable` return stale
+//! data. Clocks
 //! influence only *liveness* (heartbeat and election timeouts run on
 //! each node's local clock).
 //!
-//! The **lease fast path** — serving linearizable reads inside a
-//! quorum-acked time window without a per-read heartbeat round — is
-//! deliberately **not** implemented in this PR. openraft 0.9.24 keeps a
-//! leader lease internally, but only to suppress elections (its
-//! `docs::protocol::leader_lease`); it exposes no lease-based read
-//! policy — `ensure_linearizable` always runs the quorum round
-//! (`ReadPolicy::LeaseRead` arrives with openraft 0.10's
-//! `Raft::ensure_linearizable(read_policy)`). Hand-rolling lease timing
-//! outside the engine would re-introduce the classic lease failure
-//! mode — a deposed leader serving reads past lease expiry under clock
-//! *rate* drift — so the fast path is deferred to an openraft upgrade
-//! (or a follow-on) rather than approximated here. When it lands, the
-//! standard requirements apply: lease duration < election timeout minus
-//! a safety margin, monotonic clock only, warn on NTP step.
+//! The **lease fast path** (opt-in, #5389) is
+//! [`LinearizableReadPolicy::LeaseRead`](crate::LinearizableReadPolicy). It
+//! serves a linearizable read without a heartbeat round when the leader's
+//! latest quorum acknowledgement is younger than the read lease:
+//! `election_timeout_max − lease_read_safety_margin_ms`. With the defaults
+//! that is 400 − 200 = 200 ms. Otherwise it falls back to the ReadIndex
+//! round. **ReadIndex stays the default.**
+//!
+//! - **Whose clock**: openraft's. The ack timestamp and the comparison both come from the engine's
+//!   `ensure_linearizable` with a capped `max_quorum_ack_age`, on its monotonic clock
+//!   (`tokio::time::Instant`), never the wall clock. Hand-rolled lease timing outside the engine
+//!   was considered and **rejected**: our own ack bookkeeping could drift from the engine's vote
+//!   lease, reintroducing the classic failure where a deposed leader serves reads past lease expiry
+//!   under clock *rate* drift.
+//! - **Why it is safe**: the ack timestamp is the RPC's *send* time `t`. A follower that
+//!   acknowledged it refuses to vote for another candidate until `election_timeout_max` after it
+//!   *received* the RPC, and receipt follows `t`. The leader only serves until `t +
+//!   election_timeout_max − margin`. So while any follower in the acking quorum would still refuse
+//!   to vote, no new leader can have been elected or have committed a newer write.
+//! - **Clock assumption**: monotonic clocks may differ in *offset* but must agree in *rate*. Over
+//!   one lease window the leader's clock must not run slower than a follower's by more than `margin
+//!   / election_timeout_max`; the default tolerates 50%. A host suspend or VM freeze that stops the
+//!   leader's monotonic clock breaks the assumption outright. Prefer ReadIndex where that can
+//!   happen.
+//! - **NTP steps**: they move only the wall clock, so they cannot shorten or lengthen a lease. A
+//!   lease-read node still runs a clock-step monitor that logs a `WARN` (and counts it in
+//!   [`MvccRaftNode::clock_steps_observed`]) when wall and monotonic time diverge by more than 50
+//!   ms within a 1 s sample. That divergence is the signature of a step, a suspend, or a freeze.
+//! - **Fencing**: a leader cut off from its quorum may keep serving lease reads only until its
+//!   lease expires. Those reads are still linearizable, because no rival leader can exist yet.
+//!   After expiry every read needs the quorum round and fails with `NotLeader { leader_hint: None
+//!   }`, as under ReadIndex. `tests/leader_reads.rs` runs its partition-fencing scenario under both
+//!   policies.
+//! - **Scope**: static membership only. Lease reads during a membership change are not exercised
+//!   here.
 //!
 //! Of the PR 2 read modes, [`query_at_least`](MvccRaftNode::query_at_least)
 //! is fully clock-free (pure index comparison — skew-immune like the
@@ -199,7 +224,7 @@ use std::collections::BTreeMap;
 use std::{
     fmt::Debug,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{atomic::AtomicU64, Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -224,6 +249,7 @@ use crate::{
         Bootstrap, EngineSnapshot, InMemoryLogStore, LogId, MetricsRx, RaftTuning,
         RecoveredDurable, SnapshotData, SnapshotMeta, StoredMembershipT, TypeConfig,
     },
+    read_policy::{linearizer_option, spawn_clock_step_monitor, LinearizableReadPolicy},
     snapshot::{SnapshotHorizonPin as _, SnapshotStore},
     state_machine::{
         deserialize_database, ApplyOutcome, QueryResult, TxnEntry, VibesqlStateMachine,
@@ -668,14 +694,21 @@ pub struct MvccRaftNode {
     /// [`RaftTuning::staleness_beacon_ms`] is non-zero) — see the module
     /// docs' bounded-staleness section. Aborted on shutdown and on drop.
     beacon_task: Option<tokio::task::JoinHandle<()>>,
+    /// The configured linearizable read policy and, for `LeaseRead`, the
+    /// validated read lease (see [`RaftTuning::read_lease`]).
+    read_policy: LinearizableReadPolicy,
+    read_lease: Duration,
+    /// Clock-step monitor (`None` unless lease reads are enabled), and the
+    /// number of steps it has observed. Aborted on shutdown and on drop.
+    clock_monitor_task: Option<tokio::task::JoinHandle<()>>,
+    clock_steps: Arc<AtomicU64>,
 }
 
 impl Drop for MvccRaftNode {
     fn drop(&mut self) {
-        if let Some(task) = &self.listener_task {
-            task.abort();
-        }
-        if let Some(task) = &self.beacon_task {
+        for task in
+            [&self.listener_task, &self.beacon_task, &self.clock_monitor_task].into_iter().flatten()
+        {
             task.abort();
         }
     }
@@ -882,7 +915,26 @@ impl MvccRaftNode {
                 tuning.staleness_beacon_ms,
             )
         });
-        Ok(Self { raft, sm, metrics, listener_task: None, beacon_task })
+        let read_policy = tuning.read_policy;
+        let clock_steps = Arc::new(AtomicU64::new(0));
+        let (read_lease, clock_monitor_task) = match read_policy {
+            LinearizableReadPolicy::ReadIndex => (Duration::ZERO, None),
+            LinearizableReadPolicy::LeaseRead => (
+                tuning.read_lease()?,
+                Some(spawn_clock_step_monitor(node_id, Arc::clone(&clock_steps))),
+            ),
+        };
+        Ok(Self {
+            raft,
+            sm,
+            metrics,
+            listener_task: None,
+            beacon_task,
+            read_policy,
+            read_lease,
+            clock_monitor_task,
+            clock_steps,
+        })
     }
 
     /// Execute one autocommit write statement through consensus. See
@@ -1117,15 +1169,19 @@ impl MvccRaftNode {
     }
 
     /// Run a read-only SELECT with **linearizable** semantics (Raft
-    /// Phase B2, #5200, PR 1): openraft's ReadIndex protocol
-    /// ([`Raft::ensure_linearizable`]) first confirms this node's
-    /// leadership with a quorum heartbeat round and waits for the local
-    /// state machine to reach the confirmed read index; only then does
-    /// the query run locally. The whole path is clock-free — see the
-    /// module docs' read-path section, including why the lease fast path
-    /// is deferred. Costs one heartbeat round-trip per read (bounded by
-    /// the heartbeat-interval RPC TTL), which is still far cheaper than
-    /// the full log-append round a replicated write pays.
+    /// Phase B2, #5200; read policies #5389). Leadership is confirmed
+    /// through [`Raft::ensure_linearizable`] under the node's configured
+    /// [`RaftTuning::read_policy`]. Then the local state machine waits to
+    /// reach the confirmed read index, and the query runs locally.
+    ///
+    /// - [`LinearizableReadPolicy::ReadIndex`] (default) runs one quorum heartbeat round per read.
+    ///   This path is clock-free. It costs one heartbeat round-trip, which is still far cheaper
+    ///   than the full log-append round a replicated write pays.
+    /// - [`LinearizableReadPolicy::LeaseRead`] (opt-in) skips that round while the last quorum
+    ///   acknowledgement is younger than the read lease, and falls back to the round otherwise. It
+    ///   assumes bounded clock-rate drift.
+    ///
+    /// See the module docs' read-path and clock-skew sections.
     ///
     /// Fails with [`ConsensusError::NotLeader`]:
     /// - carrying a leader hint when this node knows it is not the leader (route the read there);
@@ -1134,10 +1190,22 @@ impl MvccRaftNode {
     ///   so hinting at itself would route callers back to a possibly-stale node.
     pub async fn query_linearizable(&self, sql: &str) -> Result<QueryResult> {
         self.raft
-            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .ensure_linearizable(linearizer_option(self.read_policy, self.read_lease))
             .await
             .map_err(|e| self.map_read_error(e))?;
         self.sm.machine.query(sql)
+    }
+
+    /// The linearizable read policy this node was booted with.
+    pub fn read_policy(&self) -> LinearizableReadPolicy {
+        self.read_policy
+    }
+
+    /// How many wall-clock steps (NTP step, host suspend, VM freeze) the
+    /// lease-read clock monitor has observed since boot. Always `0` under
+    /// [`LinearizableReadPolicy::ReadIndex`], where no monitor runs.
+    pub fn clock_steps_observed(&self) -> u64 {
+        self.clock_steps.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Map a failed leadership confirmation onto the adapter error,
@@ -1351,6 +1419,9 @@ impl MvccRaftNode {
             task.abort();
         }
         if let Some(task) = &self.beacon_task {
+            task.abort();
+        }
+        if let Some(task) = &self.clock_monitor_task {
             task.abort();
         }
         self.raft.shutdown().await.map_err(|e| ConsensusError::Backend(e.to_string()))
@@ -2170,6 +2241,71 @@ mod tests {
         // And the leader serves the linearizable read it just confirmed.
         let rows = cluster.node(leader).query_linearizable("SELECT id FROM t").await.unwrap();
         assert!(rows.is_empty(), "no rows inserted yet, got: {rows:?}");
+    }
+
+    /// Opt-in LeaseRead (#5389) keeps the read-path contract on a healthy
+    /// cluster. The leader serves linearizable reads that see its own
+    /// just-acknowledged writes, and followers still redirect with a hint.
+    /// The default stays ReadIndex. (Partition fencing under LeaseRead is
+    /// covered over real sockets in `tests/leader_reads.rs`.)
+    #[tokio::test]
+    async fn lease_read_policy_serves_leader_reads_and_redirects_followers() {
+        assert_eq!(
+            MvccCluster::new(1).await.node(1).read_policy(),
+            LinearizableReadPolicy::ReadIndex,
+            "ReadIndex must stay the default"
+        );
+
+        let tuning =
+            RaftTuning { read_policy: LinearizableReadPolicy::LeaseRead, ..RaftTuning::default() };
+        let cluster = MvccCluster::build(3, false, tuning).await;
+        cluster.execute_on_leader("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+        let leader = cluster.wait_for_agreed_leader().await;
+        let follower = follower_of(&cluster, leader);
+        for id in 1..=3 {
+            assert_eq!(cluster.node(id).read_policy(), LinearizableReadPolicy::LeaseRead);
+        }
+
+        for i in 1..=20i64 {
+            cluster.execute_on_leader(&format!("INSERT INTO t VALUES ({i})")).await;
+            let rows =
+                cluster.node(leader).query_linearizable("SELECT COUNT(*) FROM t").await.unwrap();
+            assert_eq!(rows.rows, vec![vec![SqlValue::Integer(i)]], "read-your-writes at {i}");
+        }
+
+        match cluster.node(follower).query_linearizable("SELECT id FROM t").await {
+            Err(ConsensusError::NotLeader { leader_hint }) => assert_eq!(leader_hint, Some(leader)),
+            other => panic!("a follower must redirect lease reads too, got: {other:?}"),
+        }
+        assert_eq!(cluster.node(leader).clock_steps_observed(), 0);
+    }
+
+    /// An out-of-range lease margin fails node boot with a typed config
+    /// error instead of serving reads on an unsafe lease.
+    #[tokio::test]
+    async fn invalid_lease_margin_fails_boot() {
+        let router = ChannelRouter::default();
+        let members: BTreeMap<u64, BasicNode> = BTreeMap::from([(1, BasicNode::default())]);
+        let tuning = RaftTuning {
+            read_policy: LinearizableReadPolicy::LeaseRead,
+            lease_read_safety_margin_ms: 0,
+            ..RaftTuning::default()
+        };
+        let err = MvccRaftNode::join_channel_cluster(
+            1,
+            &members,
+            &router,
+            InMemoryLogStore::default(),
+            MvccStateMachine::volatile(),
+            Bootstrap::Initialize,
+            tuning,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ConsensusError::Config(ref msg) if msg.contains("lease_read_safety_margin_ms")),
+            "{err:?}"
+        );
     }
 
     // -----------------------------------------------------------------

@@ -332,6 +332,48 @@ consensus crate, as the "API churn" mitigation above intended: no consumer
   forward-only with a cold cluster restart (stop all nodes, back up, upgrade,
   start).
 
+### Linearizable read policy: ReadIndex default, LeaseRead opt-in
+
+0.10 exposes lease-based linearizable reads (`ensure_linearizable` with a
+capped `max_quorum_ack_age`). `MvccRaftNode::query_linearizable` now routes
+the policy configured in `RaftTuning::read_policy`. On the server that is
+`[replication] linearizable_read_policy = "read_index" | "lease_read"`, plus
+the optional `lease_read_safety_margin_ms`.
+
+* **ReadIndex stays the default.** It costs one quorum heartbeat round per
+  read and assumes nothing about clocks.
+* **LeaseRead is opt-in.** A read skips the round while the leader's last
+  quorum acknowledgement is younger than the *read lease*, which is
+  `election_timeout_max − margin` (400 − 200 = 200 ms by default). The margin
+  is validated so that `margin ≥ 1` and the lease covers at least two
+  heartbeat intervals. When the lease is stale, the read falls back to the
+  ReadIndex round. A partitioned leader therefore serves at most one lease's
+  worth of reads (still linearizable, since no rival can exist yet) and is
+  then fenced.
+* **Why it is safe.** The ack timestamp is the RPC *send* time. A follower
+  that acknowledged it refuses to vote for anyone else until
+  `election_timeout_max` after *receiving* it. So a leader serving until
+  `send + election_timeout_max − margin` cannot overlap a successor while
+  monotonic clocks agree in rate to within `margin / election_timeout_max`
+  (50% with the defaults).
+* **Clock-drift assumption.** The lease relies on bounded clock-*rate* drift,
+  on the engine's monotonic clock only. Offset between nodes and NTP steps
+  are irrelevant to it. A host suspend or VM freeze that stops a leader's
+  monotonic clock violates the assumption, so deployments that can suspend
+  should keep ReadIndex. A lease-read node runs a clock-step monitor that
+  logs a `WARN` when wall-clock and monotonic elapsed time diverge by more
+  than 50 ms within a 1 s sample (an NTP step, a suspend, or a freeze).
+* **Hand-rolled lease timing was rejected.** A lease outside the engine
+  (our own ack timestamps and our own expiry check) would have to mirror
+  openraft's follower vote lease exactly. Any drift between the two
+  reintroduces the classic deposed-leader-serves-stale-reads failure. The
+  lease therefore lives entirely in openraft; this crate only chooses the
+  per-read maximum ack age.
+* **Measured** (3 voters, loopback TCP, release build, 2000 back-to-back
+  single-row reads): ReadIndex p50 71 µs / p99 137 µs; LeaseRead p50 18 µs /
+  p99 40 µs. Across a WAN the ReadIndex cost grows with the round-trip time
+  to the nearest quorum, while LeaseRead stays local.
+
 ---
 
 **Status**: ACCEPTED ✅
@@ -342,3 +384,4 @@ consensus crate, as the "API churn" mitigation above intended: no consumer
 1. Phase A2/A3: add `openraft` dependency and implement `ConsensusBackend` over it
 2. Wire log persistence to the WAL (separate issue)
 3. Phase B2: leader leases + bounded-staleness follower reads (#5200)
+4. ✅ openraft 0.10 upgrade + opt-in LeaseRead linearizable reads (#5389)

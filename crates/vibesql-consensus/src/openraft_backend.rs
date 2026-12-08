@@ -87,6 +87,7 @@ use crate::{
     backend::{ConsensusBackend, ConsensusError, LogIndex, Result, Role, Snapshot},
     cluster_config::ClusterConfig,
     durable::DurableLogStore,
+    read_policy::{LinearizableReadPolicy, DEFAULT_LEASE_READ_SAFETY_MARGIN_MS},
     snapshot::{decode_payload, encode_payload, NoopHorizonPin, SnapshotHorizonPin, SnapshotStore},
 };
 
@@ -254,25 +255,72 @@ pub struct RaftTuning {
     /// exceeds the caller's bound (falling back to
     /// linearizable/leader reads) until the next write arrives.
     pub staleness_beacon_ms: u64,
+    /// How [`MvccRaftNode::query_linearizable`](crate::MvccRaftNode::query_linearizable)
+    /// confirms leadership (#5389). Defaults to
+    /// [`LinearizableReadPolicy::ReadIndex`], a quorum round per read with no
+    /// clock assumptions. [`LinearizableReadPolicy::LeaseRead`] is opt-in. It
+    /// serves reads from openraft's leader lease and assumes bounded clock-rate
+    /// drift; see [`crate::LinearizableReadPolicy`].
+    pub read_policy: LinearizableReadPolicy,
+    /// Safety margin, in milliseconds, between the engine's follower-side
+    /// vote lease (`election_timeout_max`, 400 ms) and the read lease
+    /// `LeaseRead` may use: `read lease = election_timeout_max − margin`.
+    /// Validated so that `0 < margin` and the read lease covers at least two
+    /// heartbeat intervals. Ignored under `ReadIndex`. Defaults to
+    /// [`DEFAULT_LEASE_READ_SAFETY_MARGIN_MS`] (a 200 ms read lease).
+    pub lease_read_safety_margin_ms: u64,
 }
 
 impl Default for RaftTuning {
     /// openraft's own defaults: snapshot every 5000 entries, keep a
     /// 1000-entry catch-up tail, 3 MiB transfer chunks. The staleness
-    /// beacon is off.
+    /// beacon is off, and linearizable reads use ReadIndex.
     fn default() -> Self {
         Self {
             snapshot_after_entries: 5000,
             keep_in_log: 1000,
             snapshot_chunk_bytes: 3 << 20,
             staleness_beacon_ms: 0,
+            read_policy: LinearizableReadPolicy::ReadIndex,
+            lease_read_safety_margin_ms: DEFAULT_LEASE_READ_SAFETY_MARGIN_MS,
         }
     }
 }
 
+/// Heartbeat interval (ms) of every node this crate boots.
+const HEARTBEAT_INTERVAL_MS: u64 = 50;
+/// Election-timeout range (ms). openraft derives its follower-side vote lease
+/// from the maximum (`leader_lease = election_timeout_max`).
+const ELECTION_TIMEOUT_MIN_MS: u64 = 200;
+const ELECTION_TIMEOUT_MAX_MS: u64 = 400;
+
 impl RaftTuning {
+    /// The validated read lease `LeaseRead` may use:
+    /// `election_timeout_max − lease_read_safety_margin_ms`. This is strictly
+    /// shorter than the window during which followers that acknowledged the
+    /// leader refuse to vote for anyone else. It must also cover at least two
+    /// heartbeat intervals, so one late heartbeat does not force every read
+    /// onto the fallback round.
+    pub(crate) fn read_lease(&self) -> Result<Duration> {
+        let margin = self.lease_read_safety_margin_ms;
+        let min_lease = 2 * HEARTBEAT_INTERVAL_MS;
+        if margin == 0 || margin > ELECTION_TIMEOUT_MAX_MS - min_lease {
+            return Err(ConsensusError::Config(format!(
+                "lease_read_safety_margin_ms must be between 1 and {} (got {margin}): the read \
+                 lease (election_timeout_max {ELECTION_TIMEOUT_MAX_MS} ms minus the margin) must \
+                 stay strictly below the followers' vote lease and cover at least two \
+                 {HEARTBEAT_INTERVAL_MS} ms heartbeat intervals",
+                ELECTION_TIMEOUT_MAX_MS - min_lease
+            )));
+        }
+        Ok(Duration::from_millis(ELECTION_TIMEOUT_MAX_MS - margin))
+    }
+
     /// Validate and translate into the engine's [`Config`].
     pub(crate) fn raft_config(&self) -> Result<Config> {
+        if self.read_policy == LinearizableReadPolicy::LeaseRead {
+            self.read_lease()?;
+        }
         if self.snapshot_chunk_bytes == 0
             || self.snapshot_chunk_bytes > crate::tcp::MAX_SNAPSHOT_CHUNK_BYTES
         {
@@ -293,9 +341,9 @@ impl RaftTuning {
             // upstream upgrade guide's "Behavior changes"). Kept so a
             // restarted node is re-contacted on the same cadence as before.
             backoff: Some("500ms 500ms 500ms".to_string()),
-            heartbeat_interval: 50,
-            election_timeout_min: 200,
-            election_timeout_max: 400,
+            heartbeat_interval: HEARTBEAT_INTERVAL_MS,
+            election_timeout_min: ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max: ELECTION_TIMEOUT_MAX_MS,
             snapshot_policy: if self.snapshot_after_entries == 0 {
                 SnapshotPolicy::Never
             } else {
@@ -2167,6 +2215,43 @@ mod tests {
                 matches!(err, ConsensusError::Config(ref msg) if msg.contains("snapshot_chunk_bytes")),
                 "chunk={chunk}: unexpected result: {err:?}"
             );
+        }
+    }
+
+    /// The LeaseRead read lease (#5389) is `election_timeout_max − margin`.
+    /// The margin is validated to be non-zero, so the lease is strictly
+    /// shorter than the followers' vote lease. The lease must also cover at
+    /// least two heartbeat intervals. Out-of-range margins are a typed config
+    /// error, but only when LeaseRead is selected.
+    #[test]
+    fn lease_read_margin_is_validated_against_the_election_timeout() {
+        let lease = |margin| {
+            RaftTuning {
+                read_policy: LinearizableReadPolicy::LeaseRead,
+                lease_read_safety_margin_ms: margin,
+                ..RaftTuning::default()
+            }
+            .read_lease()
+        };
+        assert_eq!(lease(DEFAULT_LEASE_READ_SAFETY_MARGIN_MS).unwrap(), Duration::from_millis(200));
+        assert_eq!(lease(1).unwrap(), Duration::from_millis(ELECTION_TIMEOUT_MAX_MS - 1));
+        assert_eq!(lease(300).unwrap(), Duration::from_millis(2 * HEARTBEAT_INTERVAL_MS));
+        for bad in [0, 301, ELECTION_TIMEOUT_MAX_MS, u64::MAX] {
+            let err = lease(bad).unwrap_err();
+            assert!(
+                matches!(err, ConsensusError::Config(ref msg) if msg.contains("lease_read_safety_margin_ms")),
+                "margin={bad}: {err:?}"
+            );
+            // raft_config rejects it under LeaseRead...
+            let tuning = RaftTuning {
+                read_policy: LinearizableReadPolicy::LeaseRead,
+                lease_read_safety_margin_ms: bad,
+                ..RaftTuning::default()
+            };
+            assert!(tuning.raft_config().is_err(), "margin={bad}");
+            // ...and ignores it under ReadIndex, where no lease is used.
+            let tuning = RaftTuning { lease_read_safety_margin_ms: bad, ..RaftTuning::default() };
+            assert!(tuning.raft_config().is_ok(), "margin={bad}");
         }
     }
 

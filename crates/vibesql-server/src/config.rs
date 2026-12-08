@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use vibesql_consensus::LinearizableReadPolicy;
 
 use crate::{observability::ObservabilityConfig, subscription::SubscriptionConfig};
 
@@ -51,6 +52,24 @@ pub struct ReplicationConfig {
     /// bounded-staleness reads until the next write.
     #[serde(default)]
     pub staleness_beacon_ms: u64,
+    /// How linearizable reads confirm leadership (#5389). See
+    /// `vibesql_consensus::LinearizableReadPolicy`.
+    ///
+    /// - `"read_index"` (the default): one quorum heartbeat round per read. Clock-free.
+    /// - `"lease_read"` (opt-in): the leader serves reads from its openraft leader lease while a
+    ///   quorum acknowledgement is fresh, skipping the round. This assumes the nodes' monotonic
+    ///   clocks agree in *rate* (bounded drift). Wall-clock offset and NTP steps do not affect the
+    ///   lease. Do not enable it where hosts may be suspended or VMs frozen. The node logs a
+    ///   `WARN` when it detects a clock step.
+    #[serde(default)]
+    pub linearizable_read_policy: LinearizableReadPolicy,
+    /// LeaseRead only: margin in milliseconds subtracted from the
+    /// 400 ms election-timeout maximum to get the read lease. Absent means
+    /// `vibesql_consensus::DEFAULT_LEASE_READ_SAFETY_MARGIN_MS` (200 ms,
+    /// a 200 ms lease). Must be 1..=300. An out-of-range value fails
+    /// startup.
+    #[serde(default)]
+    pub lease_read_safety_margin_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +322,8 @@ impl Config {
     /// | `VIBESQL_REPLICATION_NODE_ID` | `replication.node_id` |
     /// | `VIBESQL_REPLICATION_DATA_DIR` | `replication.data_dir` |
     /// | `VIBESQL_REPLICATION_STALENESS_BEACON_MS` | `replication.staleness_beacon_ms` |
+    /// | `VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY` | `replication.linearizable_read_policy` |
+    /// | `VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS` | `replication.lease_read_safety_margin_ms` |
     pub fn apply_env_overrides(&mut self) {
         // Server configuration
         if let Ok(val) = env::var("VIBESQL_SERVER_HOST") {
@@ -422,6 +443,18 @@ impl Config {
                 self.replication.staleness_beacon_ms = ms;
             }
         }
+        if let Ok(val) = env::var("VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY") {
+            // An unrecognized value keeps the current (by default the safe
+            // ReadIndex) policy, like the other malformed overrides here.
+            if let Ok(policy) = val.parse() {
+                self.replication.linearizable_read_policy = policy;
+            }
+        }
+        if let Ok(val) = env::var("VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS") {
+            if let Ok(ms) = val.parse() {
+                self.replication.lease_read_safety_margin_ms = Some(ms);
+            }
+        }
     }
 }
 
@@ -508,6 +541,81 @@ level = "info"
         config.apply_env_overrides();
         assert!(config.server.graphql_allow_raw_where);
         env::remove_var("VIBESQL_SERVER_GRAPHQL_ALLOW_RAW_WHERE");
+    }
+
+    #[test]
+    fn test_linearizable_read_policy_defaults_to_read_index() {
+        // LeaseRead must be opt-in (#5389).
+        let config = Config::default();
+        assert_eq!(config.replication.linearizable_read_policy, LinearizableReadPolicy::ReadIndex);
+        assert_eq!(config.replication.lease_read_safety_margin_ms, None);
+
+        let toml_str = r#"
+[server]
+host = "0.0.0.0"
+port = 5432
+max_connections = 100
+ssl_enabled = false
+
+[auth]
+method = "trust"
+
+[logging]
+level = "info"
+
+[replication]
+enabled = true
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.replication.linearizable_read_policy, LinearizableReadPolicy::ReadIndex);
+    }
+
+    #[test]
+    fn test_linearizable_read_policy_from_toml() {
+        let toml_str = r#"
+[server]
+host = "0.0.0.0"
+port = 5432
+max_connections = 100
+ssl_enabled = false
+
+[auth]
+method = "trust"
+
+[logging]
+level = "info"
+
+[replication]
+enabled = true
+linearizable_read_policy = "lease_read"
+lease_read_safety_margin_ms = 150
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.replication.linearizable_read_policy, LinearizableReadPolicy::LeaseRead);
+        assert_eq!(config.replication.lease_read_safety_margin_ms, Some(150));
+
+        let bad = toml_str.replace("\"lease_read\"", "\"sometimes\"");
+        assert!(toml::from_str::<Config>(&bad).is_err(), "unknown policies must not parse");
+    }
+
+    #[test]
+    fn test_env_override_linearizable_read_policy() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap();
+        let mut config = Config::default();
+
+        env::set_var("VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY", "lease_read");
+        env::set_var("VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS", "120");
+        config.apply_env_overrides();
+        assert_eq!(config.replication.linearizable_read_policy, LinearizableReadPolicy::LeaseRead);
+        assert_eq!(config.replication.lease_read_safety_margin_ms, Some(120));
+
+        // Garbage keeps the current value rather than guessing.
+        env::set_var("VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY", "fastest");
+        config.apply_env_overrides();
+        assert_eq!(config.replication.linearizable_read_policy, LinearizableReadPolicy::LeaseRead);
+
+        env::remove_var("VIBESQL_REPLICATION_LINEARIZABLE_READ_POLICY");
+        env::remove_var("VIBESQL_REPLICATION_LEASE_READ_SAFETY_MARGIN_MS");
     }
 
     #[test]

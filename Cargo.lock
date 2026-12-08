@@ -5857,6 +5857,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "tracing",
  "vibesql-ast",
  "vibesql-catalog",
  "vibesql-executor",
