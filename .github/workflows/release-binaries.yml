@@ -9,13 +9,20 @@ name: Release binaries
 # notes once crates.io, PyPI and this workflow have all succeeded (see
 # .repo/release-policy.md and docs/deployment/BINARIES.md).
 #
-# Manual runs default to a dry run: build, smoke test, package and checksum as
-# workflow artifacts only; no GitHub Release is touched.
+# Manual runs default to a dry run, and pull requests that touch this pipeline
+# always are one: build, smoke test, package and checksum as workflow artifacts
+# only; no GitHub Release is touched.
 
 on:
   push:
     tags:
       - 'v*'
+  # Exercise the release pipeline (as a dry run; never publishes) on PRs that
+  # change it, since workflow_dispatch only works once the file is on main.
+  pull_request:
+    paths:
+      - '.github/workflows/release-binaries.yml'
+      - 'scripts/release-binaries-smoke.sh'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -29,10 +36,11 @@ on:
 permissions:
   contents: read
 
-# One run per ref at a time; never cancel a run that may be attaching assets.
+# One run per ref at a time; never cancel a run that may be attaching assets
+# (only superseded pull-request dry runs are cancelled).
 concurrency:
   group: release-binaries-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -99,7 +99,8 @@ publishes to PyPI via trusted publishing (OIDC).
 ### `release-binaries.yml` - Release Linux binaries
 
 **Trigger**: On push of a `v*` tag; manual dispatch with a `dry_run` input
-(default `true`)
+(default `true`); pull requests that change the workflow or
+`scripts/release-binaries-smoke.sh` (always a dry run)
 
 **Purpose**: Builds the `vibesql` CLI and `vibesql-server` with
 `--locked --release` and a pinned compiler (`RELEASE_TOOLCHAIN`) natively on

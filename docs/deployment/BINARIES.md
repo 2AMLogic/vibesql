@@ -107,4 +107,6 @@ the workflow on the tag with the dry run turned off:
 default for manual runs) builds, smoke-tests, packages and checksums both
 targets. Its output is the `release-binaries-v<VERSION>` workflow artifact
 (both archives plus `SHA256SUMS`); no release, tag or registry is touched. A
-non-dry manual run on a branch ref fails in the first job.
+non-dry manual run on a branch ref fails in the first job. Pull requests that
+change `release-binaries.yml` or `scripts/release-binaries-smoke.sh` run the
+same dry run automatically.
