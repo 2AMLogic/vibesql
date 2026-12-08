@@ -19,7 +19,7 @@ use vibesql_l10n::vibe_msg;
 
 #[derive(Parser, Debug)]
 #[command(name = "vibesql")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "VibeSQL - SQL:1999 FULL Compliance Database")]
 #[command(long_about = "VibeSQL command-line interface
 

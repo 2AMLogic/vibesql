@@ -13,6 +13,7 @@ The web demo is deployed to Cloudflare Pages at:
 ## Guides
 
 - [Cloudflare CDN Setup](./CLOUDFLARE_CDN.md) - Enable Brotli compression via Cloudflare CDN
+- [Prebuilt Linux binaries](./BINARIES.md) - Download, verify and install the `vibesql` / `vibesql-server` release binaries
 
 ## Compression Comparison
 

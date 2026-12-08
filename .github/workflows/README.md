@@ -96,6 +96,31 @@ each release waits for the owner's approval; dry runs need no approval.
 aarch64, macOS x86_64 and Apple Silicon, Windows x86_64) plus an sdist, then
 publishes to PyPI via trusted publishing (OIDC).
 
+### `release-binaries.yml` - Release Linux binaries
+
+**Trigger**: On push of a `v*` tag; manual dispatch with a `dry_run` input
+(default `true`)
+
+**Purpose**: Builds the `vibesql` CLI and `vibesql-server` with
+`--locked --release` and a pinned compiler (`RELEASE_TOOLCHAIN`) natively on
+`ubuntu-22.04` (x86_64) and `ubuntu-22.04-arm` (aarch64), packages
+`vibesql-v<VERSION>-<target>.tar.gz` per target, smoke-tests each archive on
+`ubuntu-24.04` / `ubuntu-24.04-arm` (`scripts/release-binaries-smoke.sh`: CLI
+version + queries, server start, HTTP query, shutdown), checks the workspace MSRV
+(`rust-version`), and writes `SHA256SUMS`.
+
+- **Tag push** (or a manual run on a tag with `dry_run=false`): the `publish`
+  job, the only one with `contents: write`, attaches the archives and
+  `SHA256SUMS` to the tag's GitHub Release, creating it as a draft if missing.
+  Existing release notes are never changed; identical existing assets are
+  skipped and differing ones fail the job. A tag that does not match the
+  workspace version fails before anything is built.
+- **Dry run**: produces the `release-binaries-v<VERSION>` workflow artifact and
+  touches no release. Run with
+  `gh workflow run release-binaries.yml --ref <branch> -f dry_run=true`.
+
+See `docs/deployment/BINARIES.md` and `.repo/release-policy.md`.
+
 ### `label-external-contributors.yml` - Issue Labeling
 
 **Trigger**: On issues opened (plus manual dispatch)

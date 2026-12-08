@@ -168,6 +168,18 @@ gh workflow run release-pypi.yml --ref main
 
 ### Step 8: Create GitHub Release
 
+The tag push also runs `release-binaries.yml`, which creates the release as a
+**draft** with the prebuilt Linux binaries and `SHA256SUMS` attached (see
+[deployment/BINARIES.md](deployment/BINARIES.md)). Once it and the registry
+workflows succeed, publish that draft instead of creating a new release:
+
+```bash
+gh release edit v0.1.3 --title "v0.1.3" --notes "<CHANGELOG entry>" --draft=false
+```
+
+`.repo/release-policy.md` (used by `/repo:release`) is the authoritative
+procedure. Without the draft (binaries workflow not run), create it directly:
+
 ```bash
 gh release create v0.1.3 --title "v0.1.3" --notes-from-tag
 ```
