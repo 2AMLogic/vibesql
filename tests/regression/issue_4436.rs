@@ -110,10 +110,11 @@ fn test_order_by_boolean_alias() {
     // Sorted ascending: 0, 0, 1
     let rows = select_rows(&db, "SELECT a=1 AS x FROM t3 ORDER BY x");
     assert_eq!(rows.len(), 3);
-    // FALSE (0) values come first, then TRUE (1)
-    assert_eq!(rows[0].values[0], SqlValue::Integer(0)); // a=2 or a=3
-    assert_eq!(rows[1].values[0], SqlValue::Integer(0)); // a=2 or a=3
-    assert_eq!(rows[2].values[0], SqlValue::Integer(1)); // a=1
+    // FALSE values come first, then TRUE. The executor API returns typed
+    // booleans (SQLite's CLI would print 0/0/1).
+    assert_eq!(rows[0].values[0], SqlValue::Boolean(false)); // a=2 or a=3
+    assert_eq!(rows[1].values[0], SqlValue::Boolean(false)); // a=2 or a=3
+    assert_eq!(rows[2].values[0], SqlValue::Boolean(true)); // a=1
 }
 
 /// select1-10.6: SELECT a AS x, b AS y FROM t4 ORDER BY x, y
@@ -127,10 +128,10 @@ fn test_order_by_multiple_aliases() {
     // Expected order: (1,1), (1,2), (2,2), (2,3)
     let rows = select_rows(&db, "SELECT a AS x, b AS y FROM t4 ORDER BY x, y");
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0].values, vec![SqlValue::Integer(1), SqlValue::Integer(1)]);
-    assert_eq!(rows[1].values, vec![SqlValue::Integer(1), SqlValue::Integer(2)]);
-    assert_eq!(rows[2].values, vec![SqlValue::Integer(2), SqlValue::Integer(2)]);
-    assert_eq!(rows[3].values, vec![SqlValue::Integer(2), SqlValue::Integer(3)]);
+    assert_eq!(rows[0].values[..], [SqlValue::Integer(1), SqlValue::Integer(1)]);
+    assert_eq!(rows[1].values[..], [SqlValue::Integer(1), SqlValue::Integer(2)]);
+    assert_eq!(rows[2].values[..], [SqlValue::Integer(2), SqlValue::Integer(2)]);
+    assert_eq!(rows[3].values[..], [SqlValue::Integer(2), SqlValue::Integer(3)]);
 }
 
 /// select1-10.7: SELECT a AS x FROM t4 ORDER BY 10-x
