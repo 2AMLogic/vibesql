@@ -3,6 +3,10 @@ packages:
 overrides:
   esbuild: '>=0.25.0'
   rollup: '>=4.59.0'
+  # vite is only an auto-installed peer of vitest here, so `pnpm update`
+  # never re-resolves it; floor the vulnerable 7.x line (GHSA-587h-7wmj-h5pm
+  # et al., fixed in 7.3.7) without forcing a major bump.
+  'vite@>=7.0.0 <7.3.7': '^7.3.7'
 onlyBuiltDependencies:
   - esbuild
 allowBuilds:
