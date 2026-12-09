@@ -427,6 +427,64 @@ async fn review_orphaned_begin_then_graceful_restart() {
     assert_eq!(server.rows("SELECT COUNT(*) FROM t").await, vec![json!([3])]);
 }
 
+/// True once the default database's WAL holds a `TxnBegin` entry.
+fn wal_has_txn_begin(data_dir: &Path) -> bool {
+    use vibesql_storage::wal::{ReadResult, WalOp, WalReader};
+
+    let Ok(file) = fs::File::open(data_dir.join("default.wal")) else { return false };
+    let Ok(mut reader) = WalReader::open(std::io::BufReader::new(file)) else { return false };
+    while let Ok(ReadResult::Entry(entry)) = reader.read_entry() {
+        if matches!(entry.op, WalOp::TxnBegin { .. }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Regression for #6921 (the reviewer's scenario): `kill -9` inside a pgwire
+/// transaction leaves a dangling `TxnBegin` in the WAL. After a restart an
+/// HTTP autocommit INSERT is acknowledged (fsynced), then the server is
+/// killed again. Recovery used to attribute that INSERT to the dead
+/// transaction and discard it, leaving only `[1]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn kill9_inside_transaction_then_acknowledged_write_then_kill9() {
+    let deployment = Deployment::new("checkpoint_interval_secs = 0");
+    let data_dir = deployment.data_dir();
+    let server = deployment.start().await;
+    server.query("CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+    server.query("INSERT INTO t VALUES (1)").await;
+
+    let (client, _connection) = pg_connect(&server).await;
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("INSERT INTO t VALUES (100)").await.unwrap();
+    // The WAL writer flushes on a short timer: wait until the open
+    // transaction's `TxnBegin` is in the file before killing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !wal_has_txn_begin(&data_dir) {
+        assert!(Instant::now() < deadline, "TxnBegin never reached the WAL:\n{}", server.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.crash();
+    drop(client);
+
+    let server = deployment.start().await;
+    assert_eq!(server.rows("SELECT id FROM t ORDER BY id").await, vec![json!([1])]);
+    server.query("INSERT INTO t VALUES (2)").await;
+    server.crash();
+    assert!(
+        checkpoint_files(&data_dir, "default").is_empty(),
+        "no checkpoint may exist: row 2 must come from the WAL tail alone"
+    );
+
+    let server = deployment.start().await;
+    assert_eq!(
+        server.rows("SELECT id FROM t ORDER BY id").await,
+        vec![json!([1]), json!([2])],
+        "the acknowledged write of 2 was lost:\n{}",
+        server.log()
+    );
+}
+
 /// A pgwire client that disconnects abnormally (no Terminate) in the middle of
 /// a transaction: its transaction is rolled back when the connection ends,
 /// and an autocommit write that queued behind it is applied outside it and

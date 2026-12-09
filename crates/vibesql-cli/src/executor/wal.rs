@@ -43,7 +43,9 @@
 // `RecoveryManager::apply_op` replays CreateTable/DropTable *and*
 // Insert/Update/Delete, routing each row mutation by the inline `table_name`
 // carried in WAL format v2 DML ops. Uncommitted transactions at crash time are
-// discarded (their ops are buffered but never applied). A truncated WAL tail
+// discarded (their ops are buffered but never applied), and the open closes
+// each of them with an fsynced `TxnRollback` before appending, so a later
+// autocommit write is never attributed to a dead transaction (#6921). A truncated WAL tail
 // (partial final write) recovers up to the last complete, checksum-valid entry.
 
 use std::path::Path;

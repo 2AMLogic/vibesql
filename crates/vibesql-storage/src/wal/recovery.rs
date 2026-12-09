@@ -150,6 +150,17 @@ pub struct RecoveryStats {
     /// checkpoints, so changes committed after the loaded checkpoint may be
     /// missing.
     pub skipped_checkpoints: Vec<SkippedCheckpoint>,
+    /// Transactions with a `TxnBegin` in the replayed WAL but no
+    /// `TxnCommit` / `TxnRollback` after it (open when an earlier process
+    /// crashed or exited), ascending. Their ops were discarded.
+    ///
+    /// Replay scopes a transaction by WAL position, and DML entries carry no
+    /// transaction id, so such a transaction would capture every op appended
+    /// after it. [`crate::wal::WalLifecycle::open`] therefore appends and
+    /// fsyncs a `TxnRollback` for each of these before it accepts writes
+    /// (#6921). Any other caller that appends to a recovered WAL must do the
+    /// same.
+    pub unterminated_txns: Vec<u64>,
 }
 
 /// Transaction state during recovery
@@ -757,7 +768,9 @@ impl RecoveryManager {
         }
 
         // Handle in-flight transactions (uncommitted at crash time)
-        let in_flight = tracker.get_in_flight_transactions();
+        let mut in_flight = tracker.get_in_flight_transactions();
+        in_flight.sort_unstable();
+        stats.unterminated_txns = in_flight.clone();
         if !in_flight.is_empty() {
             log::info!(
                 "Rolling back {} uncommitted transactions: {:?}",
@@ -765,7 +778,16 @@ impl RecoveryManager {
                 in_flight
             );
             // Operations were buffered but never committed - just discard them
-            // (they're already in buffered_ops which we don't apply)
+            // (they're already in buffered_ops which we don't apply).
+            //
+            // Note the limit of position-based scoping: DML entries carry no
+            // transaction id, so every op after a dangling `TxnBegin` was
+            // buffered into it — including autocommit ops a later process
+            // appended, if that process did not first close the transaction
+            // (binaries before #6921). Those cannot be told apart from the
+            // dead transaction's own ops and are discarded with them. The
+            // caller that appends to this WAL must close these ids first
+            // (`WalLifecycle::open` does).
         }
 
         stats.transactions_committed = tracker.committed_count();
