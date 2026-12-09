@@ -21,7 +21,9 @@
 //
 // 1. [`WalLifecycle::open`] recovers the newest checkpoint, replays the WAL written after it, and
 //    attaches a live [`PersistenceEngine`] whose LSNs resume past everything recovery saw (#5766).
-//    The engine repairs a torn WAL tail before appending (#6896).
+//    The engine repairs a torn WAL tail before appending (#6896). Before the engine is handed out,
+//    every transaction the WAL left open (a crash or exit mid-transaction) is closed with an
+//    fsynced `TxnRollback`, so it cannot capture the entries appended after it (#6921).
 // 2. Writes emit WAL entries through the engine; callers choose their own durability barriers
 //    (`Database::sync_persistence` / `flush_persistence`).
 // 3. [`WalLifecycle::checkpoint`] publishes an fsynced checkpoint at the engine's current LSN,
@@ -47,7 +49,7 @@ use std::path::{Path, PathBuf};
 use super::{
     entry::Lsn, list_torn_wal_tails, prune_torn_wal_tails, recovery::RecoveryStats,
     truncate::WalTailRepair, truncate_wal, CheckpointWriter, PersistenceConfig, PersistenceEngine,
-    RecoveryConfig, RecoveryManager, TornTailFile, DEFAULT_KEEP_CHECKPOINTS,
+    RecoveryConfig, RecoveryManager, TornTailFile, WalOp, DEFAULT_KEEP_CHECKPOINTS,
 };
 use crate::{Database, StorageError};
 
@@ -242,6 +244,10 @@ impl WalLifecycle {
             resume_lsn,
         )?;
         let tail_repair = engine.tail_repair().cloned();
+
+        // Step 3: close every transaction the WAL left open (#6921) before
+        // anything else can be appended. See `close_unterminated_txns`.
+        close_unterminated_txns(&engine, &stats.unterminated_txns)?;
         db.enable_persistence(engine);
 
         let checkpoint_writer = CheckpointWriter::new(&paths.checkpoint_dir)?;
@@ -371,6 +377,40 @@ impl WalLifecycle {
     }
 }
 
+/// Append a `TxnRollback` for each transaction recovery found open (a
+/// `TxnBegin` with no `TxnCommit` / `TxnRollback` after it, left by a process
+/// that crashed or exited mid-transaction), then fsync, before the engine is
+/// handed out (#6921).
+///
+/// Recovery scopes a transaction by its position in the WAL, and DML/DDL
+/// entries carry no transaction id, so a dangling `TxnBegin` would otherwise
+/// stay "current" for the rest of the file: every autocommit entry this
+/// process appends would be buffered into the dead transaction and discarded
+/// by the next recovery, losing acknowledged writes after a second crash.
+/// The marker records what recovery already decided (those ops were
+/// discarded), so replaying the WAL later yields the same state, and every
+/// entry after it is attributed correctly. Each id gets its own marker, so
+/// several orphans (one per crashed process) are all closed; savepoint and
+/// statement-savepoint marks die with their transaction.
+///
+/// The markers are fsynced before the engine is handed out. Any later sync
+/// would cover them too (the WAL is one append-only file), but syncing here
+/// means they never depend on the caller's durability mode or on page-cache
+/// write ordering. Any failure fails the open. When nothing was left open
+/// this does nothing, so opening a clean WAL never writes to it.
+fn close_unterminated_txns(
+    engine: &PersistenceEngine,
+    unterminated: &[u64],
+) -> Result<(), StorageError> {
+    if unterminated.is_empty() {
+        return Ok(());
+    }
+    for &txn_id in unterminated {
+        engine.send(WalOp::TxnRollback { txn_id })?;
+    }
+    engine.sync()
+}
+
 /// True when `a` and `b` name the same file (comparing canonical paths when
 /// both exist, the literal paths otherwise).
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -386,7 +426,10 @@ mod tests {
     use vibesql_types::{DataType, SqlValue};
 
     use super::*;
-    use crate::Row;
+    use crate::{
+        wal::{ReadResult, WalReader},
+        Row,
+    };
 
     fn open(path: &Path) -> (Database, WalLifecycle, WalOpenReport) {
         WalLifecycle::open(WalPaths::derive(path), WalOpenOptions::default()).unwrap()
@@ -439,6 +482,158 @@ mod tests {
             .map(|f| (f.lsn, f.seq))
             .collect();
         assert_eq!(left, vec![(1, 1), (5, 0)]);
+    }
+
+    fn create_t(db: &mut Database) {
+        db.create_table(TableSchema::new(
+            "t".to_string(),
+            vec![ColumnSchema::new("id".to_string(), DataType::Integer, true)],
+        ))
+        .unwrap();
+    }
+
+    fn insert(db: &mut Database, id: i64) {
+        db.insert_row("t", Row::from_vec(vec![SqlValue::Integer(id)])).unwrap();
+    }
+
+    /// Every WAL entry still in the file, in order.
+    fn wal_ops(path: &Path) -> Vec<WalOp> {
+        let file = std::fs::File::open(&WalPaths::derive(path).wal_path).unwrap();
+        let mut reader = WalReader::open(std::io::BufReader::new(file)).unwrap();
+        let mut ops = Vec::new();
+        while let ReadResult::Entry(entry) = reader.read_entry().unwrap() {
+            ops.push(entry.op);
+        }
+        ops
+    }
+
+    /// Regression for #6921: a transaction left open by a crash must not
+    /// swallow the autocommit writes a later process appends to the same WAL.
+    /// Before the fix recovery kept the dangling `TxnBegin` "current" to the
+    /// end of the file, so the acknowledged insert of 2 was discarded.
+    #[test]
+    fn orphaned_transaction_does_not_capture_later_autocommit_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("orphan.vbsql");
+
+        // Process 1: committed row 1, then BEGIN; INSERT 100; crash.
+        {
+            let (mut db, _lifecycle, _) = open(&path);
+            create_t(&mut db);
+            insert(&mut db, 1);
+            db.begin_transaction().unwrap();
+            insert(&mut db, 100);
+            db.sync_persistence().unwrap();
+        }
+
+        // Process 2: recovery discards 100; an acknowledged autocommit write
+        // of 2 is synced; crash again before any checkpoint.
+        {
+            let (mut db, _lifecycle, report) = open(&path);
+            assert_eq!(ids(&db), vec![1]);
+            assert_eq!(report.recovery.unterminated_txns.len(), 1);
+            insert(&mut db, 2);
+            db.sync_persistence().unwrap();
+        }
+
+        // Process 3: the acknowledged write survives.
+        let (db, _lifecycle, report) = open(&path);
+        assert_eq!(ids(&db), vec![1, 2], "acknowledged autocommit write lost");
+        assert!(report.recovery.unterminated_txns.is_empty(), "the orphan was closed in the WAL");
+        drop(db);
+
+        // The orphan was closed exactly once, right after the second open.
+        let ops = wal_ops(&path);
+        let rollbacks: Vec<_> =
+            ops.iter().filter(|op| matches!(op, WalOp::TxnRollback { .. })).collect();
+        assert_eq!(rollbacks.len(), 1, "{ops:?}");
+    }
+
+    /// Several orphaned transactions, each opened by a different crashed
+    /// process (one with a named savepoint and a statement savepoint still
+    /// armed), are all closed; writes after each reopen survive.
+    #[test]
+    fn multiple_orphaned_transactions_with_savepoints_are_all_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("orphans.vbsql");
+        {
+            let (mut db, _lifecycle, _) = open(&path);
+            create_t(&mut db);
+            insert(&mut db, 1);
+            db.begin_transaction().unwrap();
+            db.create_savepoint("s1".to_string()).unwrap();
+            assert!(db.arm_statement_savepoint());
+            insert(&mut db, 100);
+            db.sync_persistence().unwrap();
+        }
+        {
+            let (mut db, _lifecycle, _) = open(&path);
+            insert(&mut db, 2);
+            db.begin_transaction().unwrap();
+            insert(&mut db, 200);
+            db.sync_persistence().unwrap();
+        }
+        {
+            let (mut db, _lifecycle, report) = open(&path);
+            assert_eq!(ids(&db), vec![1, 2]);
+            assert_eq!(report.recovery.unterminated_txns.len(), 1);
+            insert(&mut db, 3);
+            // A committed transaction after the orphans still replays.
+            db.begin_transaction().unwrap();
+            insert(&mut db, 4);
+            db.commit_transaction().unwrap();
+            insert(&mut db, 5);
+            db.sync_persistence().unwrap();
+        }
+        let (db, _lifecycle, report) = open(&path);
+        assert_eq!(ids(&db), vec![1, 2, 3, 4, 5]);
+        assert!(report.recovery.unterminated_txns.is_empty());
+    }
+
+    /// A WAL already in the bad state on disk — written by a binary without
+    /// the #6921 fix, which appended autocommit ops after a dangling
+    /// `TxnBegin` — cannot be repaired: those ops carry no transaction id, so
+    /// they are indistinguishable from the dead transaction's own
+    /// uncommitted ops and are discarded with it. Opening it closes the
+    /// orphan, so everything written from then on is safe.
+    #[test]
+    fn legacy_wal_with_ops_after_dangling_begin_is_closed_on_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("legacy.vbsql");
+        let paths = WalPaths::derive(&path);
+        {
+            let (mut db, _lifecycle, _) = open(&path);
+            create_t(&mut db);
+            insert(&mut db, 1);
+            db.begin_transaction().unwrap();
+            insert(&mut db, 100);
+            db.sync_persistence().unwrap();
+        }
+        // The pre-fix open: recover, then append without closing the orphan.
+        {
+            let (mut db, stats) = RecoveryManager::new(&paths.checkpoint_dir)
+                .with_wal(&paths.wal_path)
+                .recover()
+                .unwrap();
+            let engine = PersistenceEngine::open_with_start_lsn(
+                &paths.wal_path,
+                PersistenceConfig::default(),
+                stats.last_lsn + 1,
+            )
+            .unwrap();
+            db.enable_persistence(engine);
+            insert(&mut db, 2);
+            db.sync_persistence().unwrap();
+        }
+        {
+            let (mut db, _lifecycle, report) = open(&path);
+            assert_eq!(ids(&db), vec![1], "documented limitation: 2 is unrecoverable");
+            assert_eq!(report.recovery.unterminated_txns.len(), 1);
+            insert(&mut db, 3);
+            db.sync_persistence().unwrap();
+        }
+        let (db, _lifecycle, _) = open(&path);
+        assert_eq!(ids(&db), vec![1, 3]);
     }
 
     /// Checkpoint, more writes, crash (no final checkpoint), reopen: every

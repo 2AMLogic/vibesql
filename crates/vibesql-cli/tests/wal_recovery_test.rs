@@ -2032,3 +2032,101 @@ fn test_alter_rename_table_moves_indexes_across_crash() {
         }
     }
 }
+
+/// True once the WAL at `wal_path` holds a `TxnBegin` entry.
+#[cfg(unix)]
+fn wal_has_txn_begin(wal_path: &Path) -> bool {
+    use vibesql_storage::wal::{ReadResult, WalOp, WalReader};
+
+    let Ok(file) = fs::File::open(wal_path) else { return false };
+    let Ok(mut reader) = WalReader::open(std::io::BufReader::new(file)) else { return false };
+    while let Ok(ReadResult::Entry(entry)) = reader.read_entry() {
+        if matches!(entry.op, WalOp::TxnBegin { .. }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// End-to-end regression for #6921: a process SIGKILLed inside an explicit
+/// transaction leaves a dangling `TxnBegin` in the WAL. The next process's
+/// acknowledged autocommit INSERT is appended to that same WAL; if that
+/// process also crashes before its post-statement checkpoint (injected here
+/// as a checkpoint failure, which leaves the fsynced WAL behind exactly like
+/// a crash between WAL append and checkpoint), recovery used to attribute the
+/// INSERT to the dead transaction and discard it.
+#[cfg(unix)]
+#[test]
+fn test_autocommit_write_after_crash_inside_transaction_survives_second_crash() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    const READY: &str = "orphan_txn_ready_marker";
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("orphan.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+    let bin = vibesql_binary();
+
+    // Process 1: committed row 1, then BEGIN; INSERT 100; SIGKILL.
+    let mut child: Child = Command::new(bin)
+        .arg(&db_path)
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn vibesql");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        write!(
+            stdin,
+            "CREATE TABLE t(x INTEGER);\nINSERT INTO t VALUES(1);\nBEGIN;\n\
+             INSERT INTO t VALUES(100);\nSELECT '{READY}' AS ready;\n"
+        )
+        .unwrap();
+    }
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains(READY) {
+                let _ = tx.send(());
+                return;
+            }
+        }
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(60)).is_ok();
+    // The writer thread flushes on a short timer: wait until the open
+    // transaction's `TxnBegin` is in the file before killing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ready && !wal_has_txn_begin(&wal_path) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ready, "vibesql never reached the open transaction");
+    assert!(wal_has_txn_begin(&wal_path), "the dangling TxnBegin must be in the WAL");
+
+    // Process 2: recovery discards 100; the autocommit INSERT 2 reaches the
+    // WAL but the process "crashes" before its checkpoint.
+    assert!(checkpoint_dir.is_dir(), "process 1 checkpointed after INSERT 1");
+    let Some(orig_perms) = inject_checkpoint_failure(&checkpoint_dir) else {
+        return;
+    };
+    let output = run_script_output(bin, &db_path, home.path(), "INSERT INTO t VALUES(2);\n");
+    fs::set_permissions(&checkpoint_dir, orig_perms).unwrap();
+    assert!(
+        !output.status.success(),
+        "process 2 must fail its checkpoint so INSERT 2 lives only in the WAL"
+    );
+
+    // Process 3: both acknowledged rows are back; the uncommitted 100 is not.
+    let out = query_raw(bin, &db_path, home.path(), "SELECT x FROM t ORDER BY x");
+    // Raw mode separates records with an ASCII record separator.
+    let rows: Vec<&str> =
+        out.split(['\u{1e}', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(rows, vec!["1", "2"], "acknowledged autocommit write lost; got:\n{out}");
+}
