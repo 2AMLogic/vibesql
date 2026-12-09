@@ -222,17 +222,19 @@ pnpm format:check # Check formatting
 web-demo/
 ├── src/
 │   ├── app/           # Demo app modules (database/editor managers, init, query execution)
+│   ├── __tests__/     # Vitest suites (examples, persistence, glass-box)
+│   ├── app/           # Demo app wiring (database, editor, query executor)
 │   ├── components/    # UI components (Results, HelpModal)
 │   ├── data/          # Example queries, sample databases, compliance data
 │   ├── db/            # WASM database interface
 │   ├── editor/        # SQL validation
 │   ├── examples/      # Interactive example usage
 │   ├── i18n/          # Localization (Fluent resources)
-│   ├── showcase/      # Feature showcase
 │   ├── styles/        # Tailwind CSS
 │   ├── utils/         # Shared utilities (formatting, benchmark stats)
 │   ├── workers/       # Web workers (Monaco editor)
 │   ├── homepage.ts    # Homepage entry point (index.html)
+│   ├── locale.ts      # Locale detection and selection
 │   ├── main.ts        # Demo app entry point (demo.html)
 │   ├── benchmarks.ts  # Benchmarks page entry point (benchmarks.html)
 │   ├── conformance.ts # Conformance page entry point (conformance.html)
