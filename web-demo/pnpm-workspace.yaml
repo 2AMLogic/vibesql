@@ -9,8 +9,10 @@ packages:
 # pnpm 11 no longer reads the `pnpm.overrides` field from package.json
 # ("The 'pnpm' field in package.json is no longer read by pnpm"), so the
 # dompurify version floor lives here — same home as the repo-root workspace.
+# monaco-editor pins dompurify to an exact (vulnerable) version, so only an
+# override can lift it; 3.5.0 fixes GHSA-hrxw-jjj6-2g2j and GHSA-qm7q-q8h9-jg8q.
 overrides:
-  dompurify: '>=3.4.13'
+  dompurify: '>=3.5.0'
   source-map-js: '>=1.2.2'
 onlyBuiltDependencies:
   - esbuild

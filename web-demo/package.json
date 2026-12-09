@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@11.22.0",
   "overrides": {
-    "dompurify": ">=3.4.13",
+    "dompurify": ">=3.5.0",
     "source-map-js": ">=1.2.2"
   },
   "scripts": {
