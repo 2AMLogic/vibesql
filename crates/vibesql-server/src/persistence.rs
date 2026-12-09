@@ -38,7 +38,10 @@
 //! statement can apply (or emit WAL) between reading the checkpoint LSN and
 //! serializing the snapshot, and it is deferred while an explicit
 //! transaction is open (the snapshot would otherwise capture uncommitted
-//! rows). A failed checkpoint leaves the WAL intact (and fsynced).
+//! rows). A failed checkpoint leaves the WAL intact (and fsynced). It does
+//! not take the single-writer lock ([`crate::writer`]): a write transaction
+//! holds that across statements, and the checkpoint only needs to exclude
+//! statement application.
 //!
 //! # Shutdown
 //!
@@ -48,13 +51,16 @@
 //! transaction still open (never committed, so never acknowledged), writes a
 //! final checkpoint, and keeps the lock until the process exits.
 //!
-//! # One transaction per database
+//! # Single writer
 //!
-//! The storage layer has a single transaction context per database (#6910).
-//! In durable mode an autocommit write never joins another session's open
-//! transaction: it waits for it, then is refused
-//! ([`write_outside_foreign_transaction`]). HTTP sessions reject transaction
-//! control, and a session dropped with its transaction open rolls it back.
+//! The storage layer has a single transaction context per database. Sessions
+//! therefore write one at a time under SQLite-style single-writer locking
+//! ([`crate::writer`], #6910): a write transaction holds the database's
+//! writer lock from its first write to `COMMIT`/`ROLLBACK`, other writers
+//! wait under the busy timeout, and a `ROLLBACK` can only undo its own
+//! session's changes. HTTP sessions reject transaction control, and a
+//! session dropped with its transaction open rolls it back before releasing
+//! the writer lock.
 
 use std::{
     collections::HashSet,
@@ -82,14 +88,6 @@ use crate::config::StorageConfig;
 /// SQLSTATE `58030` (`io_error`): a write was applied but its WAL
 /// durability barrier failed.
 pub const SQLSTATE_IO_ERROR: &str = "58030";
-
-/// SQLSTATE `55006` (`object_in_use`): an autocommit write was refused
-/// because another session's explicit transaction stayed open.
-pub const SQLSTATE_OBJECT_IN_USE: &str = "55006";
-
-/// How long an autocommit write waits for another session's open
-/// transaction to end before it is refused (durable mode only).
-pub const FOREIGN_TRANSACTION_WAIT: Duration = Duration::from_secs(5);
 
 /// Maximum length of a durable database name.
 const MAX_NAME_LEN: usize = 63;
@@ -138,43 +136,6 @@ pub async fn durability_barrier(engine: Arc<PersistenceEngine>) -> Result<(), St
     })
     .await
     .unwrap_or_else(|e| Err(StorageError::IoError(format!("WAL barrier task failed: {e}"))))
-}
-
-/// Take `db`'s write lock for an **autocommit** write.
-///
-/// The storage layer keeps one transaction context per database (#6910). In
-/// durable mode, an autocommit write applied while another session's explicit
-/// transaction is open would join that transaction: it would be acknowledged
-/// after its WAL barrier and then discarded by that transaction's ROLLBACK, or
-/// by crash recovery if it never commits. Such a write therefore waits up to
-/// [`FOREIGN_TRANSACTION_WAIT`] for the transaction to end and is otherwise
-/// refused with SQLSTATE `55006`, never silently folded in. The check and the
-/// write happen under one lock acquisition, so no transaction can begin in
-/// between. In-memory databases keep the historical shared-transaction
-/// behavior.
-pub async fn write_outside_foreign_transaction(
-    db: &SharedDatabase,
-) -> Result<tokio::sync::RwLockWriteGuard<'_, Database>, crate::replication::SqlError> {
-    let deadline = tokio::time::Instant::now() + FOREIGN_TRANSACTION_WAIT;
-    loop {
-        let guard = db.write().await;
-        if !guard.in_transaction() || !guard.persistence_enabled() {
-            return Ok(guard);
-        }
-        drop(guard);
-        if tokio::time::Instant::now() >= deadline {
-            return Err(crate::replication::SqlError::new(
-                SQLSTATE_OBJECT_IN_USE,
-                format!(
-                    "another session holds an explicit transaction open on this database; an \
-                     autocommit write cannot run until it commits or rolls back (waited {:?}). \
-                     Retry later",
-                    FOREIGN_TRANSACTION_WAIT
-                ),
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 /// [`durability_barrier`] for a shared database (a no-op for an in-memory
@@ -488,10 +449,9 @@ impl PersistentStore {
     /// and **kept** — the returned guards must live until the process exits,
     /// so no statement can apply after the final checkpoint. A transaction
     /// still open at shutdown is rolled back first (its changes were never
-    /// committed, so never acknowledged as durable; autocommit writes from
-    /// other sessions are never folded into it, see
-    /// [`write_outside_foreign_transaction`]), then the committed state is
-    /// checkpointed.
+    /// committed, so never acknowledged as durable; other sessions' writes
+    /// are never folded into it, see [`crate::writer`]), then the committed
+    /// state is checkpointed.
     pub async fn shutdown(
         &self,
     ) -> (Result<()>, Vec<tokio::sync::OwnedRwLockWriteGuard<Database>>) {

@@ -118,6 +118,7 @@ async fn async_main() -> Result<()> {
     info!("    Port: {}", config.server.port);
     info!("    Max connections: {}", config.server.max_connections);
     info!("    SSL enabled: {}", config.server.ssl_enabled);
+    info!("    Writer busy timeout: {} ms", config.server.busy_timeout_ms);
     info!("  HTTP REST API:");
     info!("    Enabled: {}", config.http.enabled);
     if config.http.enabled {
@@ -193,10 +194,13 @@ async fn async_main() -> Result<()> {
     // Create a shared database registry for wire protocol connections
     // Each database name maps to a shared Database instance. In durable mode
     // every database is file-backed under `[storage] data_dir`.
+    // Writes are serialized per database by a single-writer lock (#6910);
+    // other writers wait up to `[server] busy_timeout_ms` for it.
     let database_registry = match &persistent_store {
         Some(store) => DatabaseRegistry::with_persistence(Arc::clone(store)),
         None => DatabaseRegistry::new(),
-    };
+    }
+    .with_busy_timeout(std::time::Duration::from_millis(config.server.busy_timeout_ms));
 
     // Create the shared database for the standalone HTTP API and
     // subscriptions by registering it in the database registry under

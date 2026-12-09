@@ -101,6 +101,7 @@ async fn start_vibesql_server(
             ssl_cert: None,
             ssl_key: None,
             graphql_allow_raw_where: false,
+            busy_timeout_ms: 5_000,
         },
         auth: AuthConfig { method: "trust".to_string(), password_file: None },
         logging: LoggingConfig { level: "error".to_string(), file: None },

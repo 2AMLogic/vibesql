@@ -194,7 +194,8 @@ pub async fn handle_subscribe(
     }
 
     // Execute the query to get initial data
-    match session.execute(query).await {
+    // Not the client's transaction read (#6910): see `execute_subscription_query`.
+    match session.execute_subscription_query(query).await {
         Ok(ExecutionResult::Select { rows, columns }) => {
             // Build filter if present
             let filter_opt = filter.as_ref().and_then(|f| {

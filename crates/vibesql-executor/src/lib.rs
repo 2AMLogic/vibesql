@@ -65,6 +65,7 @@ mod update;
 mod view_ddl;
 
 pub mod readonly;
+pub mod writer_gate;
 
 // SIMD-accelerated operations for columnar execution
 #[cfg(feature = "simd")]
@@ -127,6 +128,7 @@ pub use truncate_table::TruncateTableExecutor;
 pub use type_ddl::TypeExecutor;
 pub use update::UpdateExecutor;
 pub use view_ddl::ViewExecutor;
+pub use writer_gate::{WriterGate, WriterPermit, DEFAULT_BUSY_TIMEOUT_MS};
 
 #[cfg(test)]
 mod tests;

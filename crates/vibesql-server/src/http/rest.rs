@@ -201,8 +201,8 @@ pub(crate) fn registry_error_response(
 ///   1` — a retryable "can't serve this right now".
 /// - **FatalApply** (`58000`) → **503 Service Unavailable** — this node halted and must be
 ///   restarted to resync.
-/// - **ObjectInUse** (`55006`, durable standalone) → **409 Conflict**: another session's open
-///   transaction blocked an autocommit write; nothing was applied.
+/// - **Busy** (`55006`, standalone, #6910) → **409 Conflict**: another session held the database's
+///   writer lock past the busy timeout; nothing was applied, retryable.
 /// - **Any other structured SqlError** → **500 Internal Server Error**.
 /// - **A plain (non-structured) executor error** — e.g. a deterministic constraint/SQL rejection,
 ///   identical on every replica — → **400 Bad Request** with the SQL error message, the same status
@@ -223,9 +223,9 @@ pub(crate) fn execution_error_response(err: &anyhow::Error) -> axum::response::R
     });
 
     match sql_error.code {
-        // Durable standalone (#6773): another session's open transaction
-        // blocked this autocommit write — retryable, nothing was applied.
-        crate::persistence::SQLSTATE_OBJECT_IN_USE => (StatusCode::CONFLICT, body).into_response(),
+        // Standalone single-writer busy (#6910): another session held the
+        // writer lock past the busy timeout — retryable, nothing was applied.
+        crate::writer::SQLSTATE_BUSY => (StatusCode::CONFLICT, body).into_response(),
         SQLSTATE_NOT_LEADER => {
             // 421 Misdirected Request: wrong node, retarget to the leader.
             let mut resp = (StatusCode::MISDIRECTED_REQUEST, body).into_response();

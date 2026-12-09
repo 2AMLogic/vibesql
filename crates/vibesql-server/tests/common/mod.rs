@@ -109,7 +109,8 @@ pub async fn start_test_server_with_config(mut config: Config) -> TestServer {
     let subscription_manager = Arc::new(SubscriptionManager::new());
 
     // Create shared database registry for tests
-    let database_registry = DatabaseRegistry::new();
+    let database_registry = DatabaseRegistry::new()
+        .with_busy_timeout(std::time::Duration::from_millis(config.server.busy_timeout_ms));
 
     // Create broadcast channel for cross-connection subscription notifications
     let (mutation_broadcast_tx, _mutation_broadcast_rx) =
@@ -215,6 +216,7 @@ pub fn test_config() -> Config {
             ssl_cert: None,
             ssl_key: None,
             graphql_allow_raw_where: false,
+            busy_timeout_ms: 5_000,
         },
         auth: AuthConfig { method: "trust".to_string(), password_file: None },
         logging: LoggingConfig {

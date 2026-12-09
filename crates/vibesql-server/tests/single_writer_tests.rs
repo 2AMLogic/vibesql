@@ -1,0 +1,212 @@
+//! Multi-session single-writer semantics over the PostgreSQL wire protocol
+//! (#6910): per-session transactions, one writer per database, busy timeout,
+//! the read-then-write upgrade rule, and what readers see.
+
+mod common;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use common::{start_test_server_with_config, test_config, TestServer};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+async fn server(busy_timeout_ms: u64) -> TestServer {
+    let mut config = test_config();
+    config.server.busy_timeout_ms = busy_timeout_ms;
+    start_test_server_with_config(config).await
+}
+
+async fn connect(server: &TestServer) -> Client {
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=test dbname=test", server.addr().port()),
+        NoTls,
+    )
+    .await
+    .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+/// First-column values of a query, as text.
+async fn column(client: &Client, sql: &str) -> Vec<String> {
+    client
+        .simple_query(sql)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sqlstate(err: &tokio_postgres::Error) -> Option<&str> {
+    err.as_db_error().map(|e| e.code().code())
+}
+
+/// A `BEGIN` + write; B's autocommit write waits for A's writer lock and
+/// succeeds once A commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn autocommit_write_waits_for_open_write_transaction_then_succeeds() {
+    let server = server(5_000).await;
+    let a = connect(&server).await;
+    let b = Arc::new(connect(&server).await);
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+    let b_write = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.simple_query("INSERT INTO t VALUES (2)").await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!b_write.is_finished(), "B's write must wait for A's transaction");
+    a.simple_query("COMMIT").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), b_write).await.unwrap().unwrap().unwrap();
+    assert_eq!(column(&a, "SELECT id FROM t ORDER BY id").await, ["1", "2"]);
+}
+
+/// The point of #6910: A's ROLLBACK undoes only A's changes. B's
+/// acknowledged autocommit writes — one made before A's transaction, one
+/// that waited for it — survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_does_not_touch_other_sessions_committed_rows() {
+    let server = server(5_000).await;
+    let a = connect(&server).await;
+    let b = Arc::new(connect(&server).await);
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    b.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("DELETE FROM t").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+    let b_write = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.simple_query("INSERT INTO t VALUES (2)").await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!b_write.is_finished(), "B's write must not join A's transaction");
+    a.simple_query("ROLLBACK").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), b_write).await.unwrap().unwrap().unwrap();
+    assert_eq!(column(&b, "SELECT id FROM t ORDER BY id").await, ["1", "2"]);
+}
+
+/// Busy timeout expiry: B's write fails with SQLSTATE 55006 after the
+/// configured timeout, nothing of it is applied, and B's own transaction
+/// stays usable. `PRAGMA busy_timeout = 0` fails at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_timeout_expiry_returns_55006() {
+    let server = server(250).await;
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+
+    let started = Instant::now();
+    let err = b.simple_query("INSERT INTO t VALUES (2)").await.unwrap_err();
+    assert_eq!(sqlstate(&err), Some("55006"), "{err:?}");
+    assert!(started.elapsed() >= Duration::from_millis(250), "must wait out the busy timeout");
+    assert!(err.as_db_error().unwrap().message().contains("busy timeout"), "{err:?}");
+
+    b.simple_query("PRAGMA busy_timeout = 0").await.unwrap();
+    let started = Instant::now();
+    let err = b.simple_query("UPDATE t SET id = 3").await.unwrap_err();
+    assert_eq!(sqlstate(&err), Some("55006"), "{err:?}");
+    assert!(started.elapsed() < Duration::from_millis(200));
+
+    a.simple_query("COMMIT").await.unwrap();
+    b.simple_query("INSERT INTO t VALUES (2)").await.unwrap();
+    assert_eq!(column(&a, "SELECT id FROM t ORDER BY id").await, ["1", "2"]);
+}
+
+/// Two sessions both read, then both write, inside deferred transactions.
+/// No deadlock: the second upgrade is refused at once with 55006 (SQLite's
+/// SQLITE_BUSY_SNAPSHOT rule), the first commits, and the loser's retry
+/// after ROLLBACK succeeds — no lost update.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_then_write_in_two_sessions_does_not_deadlock() {
+    let server = server(5_000).await;
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    a.simple_query("CREATE TABLE counter (n INT)").await.unwrap();
+    a.simple_query("INSERT INTO counter VALUES (0)").await.unwrap();
+
+    let run = async {
+        a.simple_query("BEGIN").await.unwrap();
+        b.simple_query("BEGIN").await.unwrap();
+        assert_eq!(column(&a, "SELECT n FROM counter").await, ["0"]);
+        assert_eq!(column(&b, "SELECT n FROM counter").await, ["0"]);
+        a.simple_query("UPDATE counter SET n = n + 1").await.unwrap();
+        let err = b.simple_query("UPDATE counter SET n = n + 1").await.unwrap_err();
+        assert_eq!(sqlstate(&err), Some("55006"), "{err:?}");
+        a.simple_query("COMMIT").await.unwrap();
+        b.simple_query("ROLLBACK").await.unwrap();
+
+        // Retry: reads the committed value, upgrades, commits.
+        b.simple_query("BEGIN").await.unwrap();
+        assert_eq!(column(&b, "SELECT n FROM counter").await, ["1"]);
+        b.simple_query("UPDATE counter SET n = n + 1").await.unwrap();
+        b.simple_query("COMMIT").await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), run).await.expect("no deadlock");
+    assert_eq!(column(&a, "SELECT n FROM counter").await, ["2"]);
+}
+
+/// Reads are not blocked by an open write transaction. Documented isolation
+/// gap (no MVCC in default builds): rows are mutated in place, so another
+/// session's read sees the writer's uncommitted row (READ UNCOMMITTED for
+/// other sessions), and stops seeing it after the ROLLBACK.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_are_not_blocked_and_see_uncommitted_rows() {
+    let server = server(5_000).await;
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (2)").await.unwrap();
+
+    let read =
+        tokio::time::timeout(Duration::from_secs(1), column(&b, "SELECT id FROM t ORDER BY id"))
+            .await
+            .expect("a read must not wait for the writer's transaction");
+    assert_eq!(read, ["1", "2"], "READ UNCOMMITTED: the in-flight row is visible");
+    // A read-only transaction is not blocked either.
+    b.simple_query("BEGIN").await.unwrap();
+    assert_eq!(column(&b, "SELECT COUNT(*) FROM t").await, ["2"]);
+    b.simple_query("COMMIT").await.unwrap();
+
+    a.simple_query("ROLLBACK").await.unwrap();
+    assert_eq!(column(&b, "SELECT id FROM t").await, ["1"]);
+}
+
+/// A connection that disconnects while it holds the writer lock has its
+/// transaction rolled back and the lock released; a waiting writer proceeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_releases_writer_lock() {
+    let server = server(5_000).await;
+    let b = Arc::new(connect(&server).await);
+    b.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    {
+        let a = connect(&server).await;
+        a.simple_query("BEGIN").await.unwrap();
+        a.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+        let b_write = {
+            let b = Arc::clone(&b);
+            tokio::spawn(
+                async move { b.simple_query("INSERT INTO t VALUES (1)").await.map(|_| ()) },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!b_write.is_finished());
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(4), b_write).await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(column(&b, "SELECT id FROM t").await, ["1"]);
+}

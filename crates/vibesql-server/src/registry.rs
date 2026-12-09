@@ -49,6 +49,9 @@ pub struct DatabaseRegistry {
     opening: Arc<std::sync::Mutex<HashMap<String, Arc<OnceCell<SharedDatabase>>>>>,
     /// `Some` in durable standalone mode: databases are file-backed.
     persistence: Option<Arc<PersistentStore>>,
+    /// Busy timeout given to the single-writer gate of every database this
+    /// registry creates or registers (`[server] busy_timeout_ms`, #6910).
+    busy_timeout_ms: u64,
 }
 
 impl DatabaseRegistry {
@@ -68,7 +71,15 @@ impl DatabaseRegistry {
             databases: Arc::new(RwLock::new(HashMap::new())),
             opening: Arc::default(),
             persistence,
+            busy_timeout_ms: vibesql_executor::DEFAULT_BUSY_TIMEOUT_MS,
         }
+    }
+
+    /// Set the single-writer busy timeout (#6910) of the databases this
+    /// registry creates or registers from now on.
+    pub fn with_busy_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.busy_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self
     }
 
     /// The durable store, when this registry is file-backed.
@@ -151,7 +162,7 @@ impl DatabaseRegistry {
         let Some(store) = &self.persistence else {
             let mut database = Database::new();
             prepare(&mut database);
-            return Ok(SharedDatabase::new(database));
+            return Ok(self.share(database));
         };
         let open_store = Arc::clone(store);
         let open_name = name.to_string();
@@ -162,9 +173,16 @@ impl DatabaseRegistry {
                 .map_err(|e| open_error(e.to_string()))?
                 .map_err(|e| open_error(format!("{e:#}")))?;
         prepare(&mut database);
-        let db = SharedDatabase::new(database);
+        let db = self.share(database);
         store.track(name, db.clone(), files).await;
         Ok(db)
+    }
+
+    /// Wrap a database for sharing, with this registry's busy timeout.
+    fn share(&self, database: Database) -> SharedDatabase {
+        let db = SharedDatabase::new(database);
+        db.writer_gate().set_busy_timeout_ms(self.busy_timeout_ms);
+        db
     }
 
     /// Get or create a shared database instance and return the raw Arc type.
@@ -209,8 +227,9 @@ impl DatabaseRegistry {
             self.persistence.is_none(),
             "register_database would add a volatile database to a durable registry"
         );
+        let shared = self.share(db);
         let mut databases = self.databases.write().await;
-        databases.insert(name.to_string(), SharedDatabase::new(db));
+        databases.insert(name.to_string(), shared);
     }
 }
 
