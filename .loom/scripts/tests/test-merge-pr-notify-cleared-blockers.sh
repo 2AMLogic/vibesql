@@ -42,34 +42,6 @@ loom_test_require_daemon_bin "$HELPERS_DIR" "notify-cleared-blockers"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 
-assert_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if grep -qF -- "$needle" <<<"$haystack"; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected substring: '$needle'"
-        echo "    In: '$haystack'"
-    fi
-}
-
-assert_not_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if ! grep -qF -- "$needle" <<<"$haystack"; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Unexpected substring: '$needle'"
-        echo "    In: '$haystack'"
-    fi
-}
-
 
 # --- Minimal logging shims the extracted function calls ---
 info()    { echo "INFO: $*"; }
@@ -107,6 +79,12 @@ set -uo pipefail
 D="${LOOM_TEST_STUB_DIR:?stub gh: LOOM_TEST_STUB_DIR not set}"
 LOG="$D/gh-calls.log"
 printf '%s\n' "$*" >>"$D/all-calls.log"
+
+# Answer the write-scope probe for this managed fixture only.
+if [[ "$*" == "api repos/owner/repo --jq .permissions // {}" ]]; then
+  echo '{"push":true}'
+  exit 0
+fi
 
 case "${1:-}:${2:-}" in
   pr:view)
@@ -291,6 +269,10 @@ read_comment_body() { cat "$STUB_DIR/comment-body-issue-$1.txt" 2>/dev/null || t
 # `std::env::current_dir()` default (no --repo-root is passed by the shell
 # wrapper) resolves to a plain, harmless directory rather than this checkout.
 cd "$STUB_DIR"
+git init -q
+git remote add origin https://github.com/owner/repo.git
+mkdir -p .loom
+export LOOM_WRITE_SCOPE_CACHE_DIR="$STUB_DIR/write-scope"
 
 echo "Testing _notify_cleared_blockers behavior..."
 

@@ -54,16 +54,7 @@ else
 fi
 STATE_MACHINE="$DOCS_DIR/label-state-machine.md"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-pass() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: $1"; }
-fail() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); echo -e "  ${RED}FAIL${NC}: $1"; }
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 # The retired names, built from split literals so a repo-wide `git grep` for
 # a retired label does not count this suite as a live use.
@@ -148,7 +139,8 @@ else
         fail "the \"Routing to a human\" section is missing"
     fi
     for needle in 'loom-daemon operator-decision apply' 'loom:capability=' 'loom:blocked' \
-        'park record' 'Blocked by #N' 'Depends on #N' 'candidate' 'objectives' 'falsifiability'; do
+        'park record' 'Blocked by #N' 'Depends on #N' 'candidate' 'objectives' 'falsifiability' \
+        'gives direction is input, not a hold'; do
         if [[ "$RULE" == *"$needle"* ]]; then
             pass "the rule names \"$needle\""
         else
@@ -165,6 +157,16 @@ else
     else
         fail "the rule does not reject a decision as the safe unsure-default (#5826)"
     fi
+    # #17032: operator direction is work, and only a question, a conflict or a
+    # pause routes; widened scope is a follow-up, never a parked item.
+    for needle in 'asks a question or offers alternatives' 'two operator directions' \
+        'pause, hold or wait' 'not settled by parking the item' 'follow-up issue'; do
+        if [[ "$RULE" == *"$needle"* ]]; then
+            pass "the direction rule names \"$needle\""
+        else
+            fail "the direction rule does not name \"$needle\""
+        fi
+    done
     if grep -qE '^## The three holds' "$STATE_MACHINE" && grep -qE '^### How the old labels map' "$STATE_MACHINE"; then
         pass "the doc has the three-holds table and the old-label mapping"
     else
@@ -200,6 +202,23 @@ for role in curator builder doctor judge builder-complexity; do
         pass "$role.md names no retired hold label"
     fi
 done
+
+# --- Test 6: Doctor reads operator direction as input (#17032)
+echo ""
+echo "Test 6: doctor.md routes operator direction into the fix cycle, not to a hold"
+DOCTOR_RULE="$(awk '/^### Routing to a human/ { on = 1; print; next } on && /^###? / { exit } on { print }' "$ROLE_DIR/doctor.md")"
+for needle in 'gives direction rather than asking' 'not a routing trigger' 'hand back to review'; do
+    if [[ "$DOCTOR_RULE" == *"$needle"* ]]; then
+        pass "doctor.md's routing section names \"$needle\""
+    else
+        fail "doctor.md's routing section does not name \"$needle\""
+    fi
+done
+if grep -qiE 'says to pause still routes' <<<"$(tr '\n' ' ' <<<"$DOCTOR_RULE" | tr -s ' ')"; then
+    pass "doctor.md keeps a pause instruction on the operator-hold rules"
+else
+    fail "doctor.md does not keep a pause instruction on the operator-hold rules"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""
