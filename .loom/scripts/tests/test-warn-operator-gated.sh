@@ -32,20 +32,6 @@ SRC="$SCRIPTS_DIR/warn-operator-gated.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 
-assert_not_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if ! [[ "$haystack" == *"$needle"* ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Unexpected substring: '$needle'"
-        echo "    In: '$haystack'"
-    fi
-}
-
 # --- Source the functions under test (main block is gated on BASH_SOURCE==$0) ---
 if [[ ! -f "$SRC" ]]; then
     echo -e "${RED}FATAL${NC}: warn-operator-gated.sh not found at $SRC" >&2
@@ -181,6 +167,21 @@ assert_eq "4" "$out" "parses Depends on #A"
 
 out="$(parse_operator_gate_deps 'Blocked by #200')"
 assert_eq "" "$out" "Blocked by is NOT parsed (belongs to loom:blocked machinery)"
+
+out="$(parse_operator_gate_deps 'Part of Epic #2. Depends on #4')"
+assert_eq "4" "$out" "a Part-of-Epic parent on a mixed line is not a declared dependency (#14732/#14750)"
+
+out="$(parse_operator_gate_deps 'Part of #2. Depends on #4')"
+assert_eq "4" "$out" "a Part-of parent on a mixed line is not a declared dependency (#14732/#14750)"
+
+out="$(parse_operator_gate_deps 'Part of #2. Depends on #2')"
+assert_eq "2" "$out" "a parent declared again as a dependency IS a dependency (#14732/#14750)"
+
+out="$(parse_operator_gate_deps 'Part of Epic example-org/tool-repo#2. Depends on #4')"
+assert_eq "4" "$out" "a repo-qualified Epic parent is masked too (#14732/#14750)"
+
+out="$(parse_operator_gate_deps 'part of #2. Depends on #4')"
+assert_eq "4" "$out" "lowercase 'part of' phrase is masked (case agreement, #14732/#14750)"
 
 # =====================================================================
 echo
