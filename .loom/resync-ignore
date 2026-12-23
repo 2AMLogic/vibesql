@@ -1,0 +1,10 @@
+# Files Loom's resync leaves alone in this repository. One path per line, relative to .loom/.
+
+# The fallback command guard, unmodified from Loom cc5826302 (the release of the
+# committed dispatcher). The 2026-12-09 reinstall removed it because a Repo Skills
+# guard was present, but that guard is now a link to whatever version each machine
+# has, and the dispatcher allows every command when neither guard is usable (#6936).
+# Temporary: drop this line once 2AMLogic/loom#17668 keeps the file on install, so
+# resync can refresh it again. A full Loom reinstall does not honor this pin: check
+# that the file is still committed after one.
+hooks/guard-destructive-generic.sh
