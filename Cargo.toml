@@ -25,12 +25,12 @@ memory-tracking = ["memory-stats"]
 mvcc_enabled = ["vibesql-storage/mvcc_enabled"]
 
 [dependencies]
-vibesql-types = { version = "0.2.0", path = "crates/vibesql-types" }
-vibesql-ast = { version = "0.2.0", path = "crates/vibesql-ast" }
-vibesql-catalog = { version = "0.2.0", path = "crates/vibesql-catalog" }
-vibesql-storage = { version = "0.2.0", path = "crates/vibesql-storage" }
-vibesql-executor = { version = "0.2.0", path = "crates/vibesql-executor" }
-vibesql-parser = { version = "0.2.0", path = "crates/vibesql-parser" }
+vibesql-types = { version = "0.3.0", path = "crates/vibesql-types" }
+vibesql-ast = { version = "0.3.0", path = "crates/vibesql-ast" }
+vibesql-catalog = { version = "0.3.0", path = "crates/vibesql-catalog" }
+vibesql-storage = { version = "0.3.0", path = "crates/vibesql-storage" }
+vibesql-executor = { version = "0.3.0", path = "crates/vibesql-executor" }
+vibesql-parser = { version = "0.3.0", path = "crates/vibesql-parser" }
 memory-stats = { version = "1.0", optional = true }
 
 [dev-dependencies]
@@ -45,7 +45,7 @@ serde_yaml = "0.9"
 glob = "0.3"
 md-5 = "0.11"
 rusqlite = { workspace = true }
-vibesql-cli = { version = "0.2.0", path = "crates/vibesql-cli" }
+vibesql-cli = { version = "0.3.0", path = "crates/vibesql-cli" }
 chrono = "0.4"
 
 [workspace]
@@ -85,7 +85,7 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 # Minimum supported Rust version (MSRV), verified with
 # `cargo +1.95.0 check --workspace --all-targets --locked`: 1.94 fails because

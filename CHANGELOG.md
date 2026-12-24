@@ -5,6 +5,170 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+This release makes **WAL persistence and crash recovery on by default** for file-backed CLI databases (advancing on-disk formats to **WAL v8** and **binary catalog v20** while preserving backward compatibility) and brings the same shared WAL lifecycle to `vibesql-server` via a new **durable standalone mode** (`[storage] data_dir`) with SQLite-style single-writer session transactions. Across **763 commits since v0.2.0**, `vibesql-consensus` upgrades to `openraft` 0.10 with opt-in **`LeaseRead` linearizable reads**, the SQL engine lands full **SQLite JSON1/JSON5/JSONB + lateral `json_each`/`json_tree` table-valued functions**, file-backed **`ATTACH` / `DETACH DATABASE`**, **`STRICT`** and **`WITHOUT ROWID`** semantics, and cost-based **MULTI-INDEX OR** plans, and releases now ship **prebuilt `x86_64` and `aarch64` Linux binaries** (`vibesql` and `vibesql-server`). A major SQLite 3.51 conformance push across `ALTER TABLE`, foreign keys, triggers, CTEs, window functions, collations, and PRAGMAs pairs with a parallel native-TCL runner and a canonical **SQLite-compatibility % metric** enforced by a two-bucket skip-honesty audit.
+
+### Storage, WAL Durability & Crash Recovery
+
+WAL durability is now the default for file-backed CLI databases, backed by rowid-keyed replay, table-image `ALTER TABLE` logging, full spatial/vector index persistence, and file-backed attached schemas.
+
+#### WAL Durability & Crash Recovery (Format v8)
+
+- **WAL persistence on by default for file-backed CLI databases** — opt-in WAL lifecycle, committed-DML crash recovery replay, and cross-restart LSN resumption (#5698, #5706, #5760, #5770)
+- **Key row operations on rowid and log `ALTER TABLE` as a `ReplaceTable` image (WAL v8)** — decouple `Update`/`Delete` replay from post-compaction physical row offsets, preserve `UPDATE ... SET rowid = N`, log child FK schema images on parent renames, and guard frame-size limits (#6906)
+- **WAL-log every in-place row mutation via a `Table`-level chokepoint** (#6899)
+- **Fsync WAL durability barriers and redirect the writer handle after checkpoint truncation** (#6894)
+- **Truncate torn WAL tails before appending on reopen and cap corrupt/torn WAL scans** (#6897, #6904)
+- **Close orphaned WAL transactions on open so uncommitted crash tails cannot swallow later writes** (#6922)
+- **Flush buffered WAL headers on empty sync so checkpoint truncation never short-reads** (#5799)
+- **Replay B-tree, spatial, IVFFlat, and HNSW `CREATE INDEX` / `DROP INDEX` and rebuild index bodies during crash recovery** (#6757, #6788, #6891)
+- **Record explicit `SAVEPOINT` / `ROLLBACK TO` markers and implicit statement-savepoint rollbacks in the WAL** (#6437, #6727)
+- **Carry PK and `sql_source` metadata in WAL `CreateTable` entries and persist SQLite rowids across `REPLACE INTO` reloads** (#5891, #5895)
+- **Cover checkpoint headers with CRC (v2) and guard against stale or unreadable checkpoints/snapshots** (#5850, #5890)
+- **Serialize concurrent CLI sessions via an exclusive `<stem>.lock` file and make save/checkpoint failures loud and WAL-preserving** (#5858, #5888)
+- **Prune archived WAL checkpoints on save (`keep_checkpoints`) and surface failed removals** (#6024, #6124)
+
+#### Binary Catalog Persistence (Format v20) & Indexing
+
+- **Persist spatial, IVFFlat, and HNSW vector indexes across checkpoint and reopen (binary format v20)** — trailing typed index catalog section with deferred body rebuild after snapshot load or WAL replay (#6888)
+- **Report real spatial/vector index kinds in CLI metadata and preserve spatial/vector DDL on reload** (#6904)
+- **Serialize views (format v10) and generated-column expressions (format v11) in the binary catalog** (#5778, #5824)
+- **Rehydrate `CHECK`, `FOREIGN KEY`, and `UNIQUE` constraints from `sql_source` and re-parse persisted view/index expressions with the full grammar** (#5863, #5878, #6355)
+- **Tolerate unresolvable persisted expression indexes on load without aborting open** (#6593)
+- **Persist verbatim `CREATE TRIGGER` and subquery-bearing trigger expressions across checkpoints while excluding `TEMP` views/triggers** (#5956, #6183, #6293)
+- **Snapshot catalog, tables, and index operations at `SAVEPOINT` so `ROLLBACK TO` undoes `DELETE` and `UPDATE`** (#6418)
+- **Full-text postings primitive with corpus statistics and Lucene-variant BM25 scoring** — standalone inverted index and shared `MATCH ... AGAINST` tokenizer in `vibesql-storage` (#6796, #6903)
+- **Restore `vibesql_storage` blob metadata persistence and narrow `STORAGE_SIZE` blob lookup** (#6446, #6913)
+- **Maintain user-defined indexes across `ON CONFLICT DO UPDATE` upserts and attached-schema DML** (#6492, #6496)
+- **Resolve B-tree, spatial, and vector `CREATE INDEX` physical builds against schema-qualified tables** (#6426, #6501, #6509)
+- **Correct index range-scan, skip-scan, covering-index, and equality/`IN`-list probe precision for integers beyond `f64` mantissa precision, and stop coercing numeric-looking `TEXT` to `INTEGER` in index probes** (#6569, #6587, #6615, #6617)
+- **Enumerate schema tables and `sqlite_master` entries in object-creation order with stable `creation_seq`-backed `rowid`/`oid`** (#5900, #6325, #6606)
+
+#### Attached Databases (`ATTACH` / `DETACH`)
+
+- **Session-scoped `ATTACH DATABASE` / `DETACH DATABASE` (Phase 1) and file-backed attached schema load/persist through WAL/checkpoint recovery (Phase 2)** (#6310, #6367, #6427, #6538)
+- **Persist, re-home, and dump attached views, triggers, and indexes in creation order without mis-homing into `main`, and scope unqualified `CREATE VIEW` table references to `main`** (#6476, #6499, #6506, #6514)
+- **Preserve typeless columns and attached `CREATE TABLE` text across checkpoints and reloads** (#6507, #6745)
+- **Recognize `<alias>.sqlite_master` in queries and DDL/DML guards, and route `sqlite_sequence` bookkeeping to each table's owning schema** (#6348, #6353, #6454, #6505)
+
+### Server, Replication & Consensus
+
+`vibesql-server` now supports durable single-node deployments alongside Raft-replicated clusters, while `vibesql-consensus` adds low-latency lease-based linearizable leader reads on `openraft` 0.10.
+
+- **Durable single-node standalone server mode via `[storage] data_dir`** — shared `WalLifecycle` recovery before listener bind, `durable` (fsync) and `lazy` WAL barrier modes, periodic background checkpoints, and clean `SIGTERM`/`SIGINT` drain + final checkpoint (#6773, #6907)
+- **SQLite-style single-writer transactions per standalone server session** — writer serialization, honest `SQLSTATE 58030` durability failure reporting, subscription read exemption, and poisoned-gate safety on failed rollback (#6910, #6919)
+- **`openraft` 0.10 upgrade + opt-in `LeaseRead` linearizable read policy** — serve linearizable leader reads without a quorum heartbeat round while the monotonic quorum-ack lease holds (with automatic `ReadIndex` fallback and a 1 s wall-vs-monotonic clock-step monitor), preserving 0.9 on-disk log/snapshot compatibility (#5389, #6902)
+- **Implement `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE SAVEPOINT` for server sessions** (#6655)
+- **Implement `SubscriptionPause` / `SubscriptionResume` real-time flow control** (#6528)
+- **Set `TCP_NODELAY` on client-facing server sockets** — eliminates flat ~40 ms Nagle/delayed-ACK latency (#6432)
+- **Share a single lock-guarded `Database` across `HttpState`, `StorageState`, and subscriptions** (#6488)
+
+### SQL Compatibility
+
+#### JSON1, JSON5, JSONB & Table-Valued Functions
+
+- **JSON1 scalar & operator suite** — `json_valid`, `json_extract`, `json_type`, `json_quote`, `json_array`, `json_object`, `json_insert`, `json_replace`, `json_set`, `json_remove`, `json_patch`, `json_array_length`, `json_error_position`, and `->` / `->>` operators, plus JSON5 leniency and numeric argument support (#5903, #5984, #5985, #6126)
+- **SQLite-compatible JSONB binary encoding** — `jsonb()` and `jsonb_*()` blob producers with subtype `0`, and JSONB blob acceptance across `json_each`, `json_tree`, `json_valid` flags, and `json_quote` (#6035, #6036, #6037)
+- **`json_each` and `json_tree` table-valued functions in `FROM` position** — non-correlated execution, lateral dependent-join correlation with left-only `WHERE` pushdown, hidden `json`/`root` and `rowid` columns, and JSONB parse-tree offset `id` parity (#5983, #5991, #5992, #5996, #5998, #6004, #6029, #6060, #6063)
+- **JSON aggregates & runtime subtype fidelity** — `json_group_array` and `json_group_object` REAL/BLOB formatting, runtime JSON subtype propagation across `subtype()`, `->`/`->>`, `json_quote`, `CAST`, and scalar subqueries, `9.0e+999` infinity sentinel, exact-length array slot auto-vivification, and 1,000-level nesting depth without recursion overflow (#6020, #6026, #6056, #6057, #6059, #6062, #6128)
+
+#### `ALTER TABLE` & Schema Revalidation
+
+- **Full-schema dependent-object revalidation on `ALTER TABLE RENAME TO` and `RENAME COLUMN`** — re-parse and validate views (including circular-view detection, `WINDOW` clauses, and frame CTEs) and triggers (`SELECT`, `UPDATE`/`DELETE`/upsert targets, `WHEN` clauses, `JOIN USING`, compound `ORDER BY`, and derived tables) in creation order with SQLite `"after rename"` diagnostics (#6174, #6280, #6431, #6643, #6660, #6663, #6713, #6728, #6749, #6760, #6762, #6763, #6764, #6766, #6768, #6777, #6778, #6781, #6785)
+- **Comprehensive identifier rewriting across `RENAME TABLE` and `RENAME COLUMN`** — rewrite `CHECK`/`PRIMARY KEY`/`FOREIGN KEY` clauses, generated columns, `NEW`/`OLD` and `excluded.<col>` trigger/upsert references, parenthesized `FROM` groups, index metadata, `TEMP`-schema dependents, and SQLite `bQuote`/keyword/string-literal quoting without corrupting type, function, or collation names (#5896, #5938, #5961, #6263, #6424, #6435, #6553, #6564, #6567, #6631, #6706, #6736, #6739, #6780)
+- **Preserve triggers, index definitions, canonical `CREATE` headers, exact identifier case, `creation_seq`, `sqlite_sequence`, and regenerated autoindex names across `RENAME`** (#6423, #6603, #6608, #6610, #6744, #6748)
+- **Honor `PRAGMA legacy_alter_table` and `PRAGMA writable_schema` gating during `ALTER TABLE`** (#6628, #6640, #6653)
+- **`ALTER TABLE ADD COLUMN` parity** — enforce SQLite `ADD COLUMN` restrictions and column ordering, backfill stored/virtual generated columns before schema mutation, persist `ADD COLUMN CHECK` constraints, validate `CHECK`/generated `NOT NULL`/`STRICT` defaults against existing rows, and support typeless `ADD COLUMN` (#5908, #5920, #6223, #6240, #6422, #6573, #6731, #6743)
+- **`ALTER TABLE DROP COLUMN` parity** — accept `ALTER TABLE DROP <col>` shorthand, re-validate views/triggers/`CHECK`/FK/generated-column dependencies, enforce multi-column `UNIQUE` errors, and support `PRAGMA writable_schema` edits (#5784, #5797, #5828, #5879, #6208, #6351, #6557)
+- **Accept schema-qualified table names in `ALTER TABLE` and `ANALYZE`, and match SQLite system-table/view `ALTER` error wording** (#6332, #6340, #6529)
+
+#### Foreign Keys
+
+- **Self-referential, composite, and `UNIQUE`-index-backed foreign key enforcement** — enforce self-FK `UPDATE`/`DELETE`, assemble composite child keys in declared FK order, check `UNIQUE`-index parent keys on the `UPDATE` fast path, and skip enforcement when a parent-key `UPDATE` leaves the key value unchanged (#6170, #6178, #6197, #6331, #6334, #6352)
+- **Cascade, `REPLACE`, `OR IGNORE`, and `DROP TABLE` semantics** — cap FK `CASCADE` recursion at `trigger_depth_limit`, invalidate the columnar cache on cascade mutations, rebind child FKs on `ALTER TABLE RENAME TO`, run SQLite's implicit FK-enforcing `DELETE` on `DROP TABLE`, enforce `NO ACTION` / `RESTRICT` timing on `REPLACE` conflict deletes, and never let `OR IGNORE` suppress FK violations (#5929, #5930, #6205, #6220, #6279, #6283, #6285, #6409, #6580, #6684)
+- **Deferral, trigger self-healing, and prepare-time validation** — enforce `NOT DEFERRABLE INITIALLY DEFERRED` immediately, defer `NO ACTION` checks until statement end when triggers can self-heal, validate FK schemas at prepare time (even on zero-row DML) with order-independent BFS closure discovery, gate numeric coercion on parent affinity, ignore bitmap-deleted child rows, and accept string-literal `REFERENCES` targets and `MATCH` clauses (#5899, #6341, #6556, #6568, #6581, #6589, #6592, #6632, #6637, #6645, #6650, #6657)
+
+#### Triggers & Conflict Resolution
+
+- **Schema scoping and firing order** — key trigger catalogs per schema, place triggers on temp tables in `temp`, scope unqualified trigger-body table references to the owning schema, fire `TEMP` triggers before `MAIN` triggers on the same event, accept quoted schema qualifiers, and reject qualified DML targets or index hints inside trigger bodies (#6176, #6184, #6210, #6275, #6299, #6301, #6491, #6652, #6718)
+- **Prepare-time binding, `REPLACE` conflict deletes, and rowid semantics** — resolve trigger-body and `WHEN` columns at prepare time, expose `-1` in `BEFORE INSERT` before allocating auto-rowid afterward, interleave `INSERT`/`UPDATE OR REPLACE` conflict-delete triggers while preserving `BEFORE UPDATE` same-row writes and `OLD` collation on `AFTER DELETE` self-heal, keep `recursive_triggers` off by default, and honor `UPDATE OR FAIL` partial-apply persistence (#5740, #5741, #5909, #5967, #6222, #6238, #6262, #6266, #6297, #6308, #6333, #6661)
+
+#### `STRICT` Tables, `WITHOUT ROWID`, Constraints & Rowids
+
+- **Enforce `STRICT` table typing** — runtime column and generated-column type enforcement, `ANY`-column `NUMERIC` affinity preservation, and `ADD COLUMN` / `INSERT` default checks (#5905, #6218, #6272, #6573)
+- **`WITHOUT ROWID` primary-key-ordered scans and autoindex ordinal parity** (#5931, #6171, #6204)
+- **Constraint and `AUTOINCREMENT` fidelity** — real `sqlite_sequence`-backed `AUTOINCREMENT` and table-level `PRIMARY KEY(col AUTOINCREMENT)`, deduplicated repeated PK columns, per-key-part `COLLATE` in `PK`/`UNIQUE` checks, `NUMERIC`-cast `CHECK` evaluation with verbatim violation text and `DQS_DML` fallback, `NOT NULL` enforcement on explicit `NULL` into `DEFAULT` columns, and `i64::MAX` / negative-IPK `rowid` parity (#5676, #5879, #5928, #5936, #5937, #6146, #6187, #6207, #6235, #6276, #6287, #6288, #6582, #6598)
+
+#### DML, `UPSERT` & `RETURNING`
+
+- **Ordered/limited `UPDATE` and enhanced `DELETE`** — support `UPDATE ... [ORDER BY] LIMIT [OFFSET]`, `DELETE` table aliases, `INDEXED BY` / `NOT INDEXED` hints on `UPDATE`/`DELETE`, `DELETE LIMIT` without `ORDER BY`, integral-`REAL` and negative `LIMIT`/`OFFSET`, rowid-ordered mutations, and trigger-body `LIMIT`/`ORDER BY` rejection (#5739, #5742, #5754, #5755, #6231, #6246)
+- **Generalized multi-clause `UPSERT`** — multiple `ON CONFLICT` clauses with leftmost-match selection, tuple `SET (a, b) = (SELECT ...)` expansion evaluated once per row with outer collation preserved, `COLLATE`-aware conflict-target matching, and `UNIQUE`/`PK`/`NOT NULL` enforcement on the `DO UPDATE` arm (#5865, #5872, #5922, #5964, #6085, #6099, #6114)
+- **`RETURNING` and `last_insert_rowid()` accuracy** — resolve `RETURNING` against the real table name rather than its alias, recompute `RETURNING` subqueries per mutated/inserted row, and update `last_insert_rowid()` for multi-row `INSERT ... SELECT`, implicit-rowid tables, and out-of-order batch rowids (#5935, #5954, #5968, #5973, #5976, #5978)
+
+#### CTEs, Window Functions, Aggregates & Row Values
+
+- **Recursive & nested CTE parity** — queue-model recursive CTE evaluation with lazy `LIMIT` stop and `COLLATE`-aware `ORDER BY` priority-queue traversal, compound non-recursive seeds, nested `WITH` scopes and forward sibling references, DML `WITH` visibility inside `UPDATE SET` and trigger subqueries, circular-CTE detection, and strict seed/recursive-term validation (#5838, #5907, #5957, #5970, #6189, #6212, #6226, #6243, #6260, #6294, #6300, #6430)
+- **Window functions & statistical/ordered-set aggregates** — `STDDEV` / `VARIANCE` (row + columnar), `MEDIAN` / `PERCENTILE` / `PERCENTILE_CONT` / `PERCENTILE_DISC`, `WITHIN GROUP (ORDER BY ...)`, `WINDOW` clauses on `WITH`-prefixed queries, window functions in `INSERT VALUES`, window chaining and frame-bound expressions, aggregate `FILTER` correlation, and multi-window output sort precedence (#5854, #5918, #6017, #6191, #6215, #6227, #6242, #6244, #6267, #6270, #6273, #6274, #6769)
+- **Row-value (tuple) comparisons & subqueries** — row-value `IN`-lists, subquery comparisons, `CASE`/`BETWEEN` tuple handling, tuple element `COLLATE` and affinity coercion, correlated outer-`rowid` resolution across nested scopes, prepare-time arity validation, and SQLite misuse error parity (#5791, #5810, #6046, #6064, #6078, #6088, #6089, #6095, #6104, #6106, #6108, #6112, #6113)
+- **Joins, compound `SELECT`s, `VALUES` & `ORDER BY`** — left-driven `RIGHT JOIN` nested loops, comma-join `VALUES` materialization and `USING` support, `column1..N` auto-naming, `CTAS` expression/view column naming, duplicate unaliased `FROM` table preservation, total-order mixed-type `ORDER BY` with `NULL` group-key ordering, leftmost-arm compound `ORDER BY` collation, B-tree-sorted `INTERSECT`/`EXCEPT`, single compound `LIMIT`/`OFFSET` application, `INSERT ... VALUES ... UNION ... ORDER BY` and nested-`BEGIN` SQLite error parity, and volatile `ORDER BY`/`GROUP BY` single-evaluation (#5664, #5666, #5673, #5677, #5682, #5708, #5711, #5718, #5722, #5724, #5726, #5800, #5814, #5860, #5914, #5926, #5933, #5966, #6028, #6092, #6211, #6213, #6217, #6228, #6229, #6259, #6419, #6425, #6517, #6636, #6752)
+
+#### Collation, Type Affinity & Built-in Functions
+
+- **SQLite `datatype3` collation & affinity rules** — §7.1 comparison collation precedence across `IN`-lists, `IS`/`BETWEEN`, `MIN`/`MAX`, view wildcards, correlated subqueries, and collation-gated index probes; `TEXT`/`NUMERIC`/`NONE` comparison and `BOOLEAN`/`CLOB` insert affinity; string/blob truthiness in `WHERE`/`CASE`/bitwise ops; SQLite `%!.15g` `REAL`→`TEXT` formatting; and coerced-operand division types (#5679, #5750, #5769, #5803, #5805, #5823, #5825, #5829, #5856, #5884, #5901, #5902, #5912, #5924, #5952, #5959, #6100, #6116, #6127, #6172, #6206, #6281, #6286, #6328, #6329, #6347, #6565, #6638)
+- **Built-in scalar functions & date safety** — variadic `IF()`/`IIF()`, two-argument `UNHEX(X, Y)`, PRAGMA-gated `REGEXP()`/`REGEXPI()` and `MATCH`/`REGEXP ... ESCAPE`, bounded `PRINTF()` width/precision and `%e`, C-string NUL-termination in `LENGTH()`/`SUBSTR()`/`QUOTE()`, UTF-8 character stepping in `LIKE '%'`, non-literal `GLOB` in aggregation, `ERROR([msg])` test builtin, and calendar-invalid date rejection at `Date::new()` (#5958, #6025, #6027, #6091, #6093, #6102, #6186, #6277, #6457, #6585, #6613, #6646)
+
+#### PRAGMAs & Schema Introspection
+
+- **Database, schema, and storage PRAGMAs** — implement `database_list`, `schema_version` (with DDL/`VACUUM` auto-increment and explicit override semantics), `user_version`, `application_id`, `data_version`, `page_size`, `page_count`, `synchronous`, `cache_size`, `default_cache_size`, `cache_spill`, `auto_vacuum`, `temp_store`, `temp_store_directory`, `encoding`, `lock_status`, `filename`, `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync`, `empty_result_callbacks`, `query_only`, `read_uncommitted`, `ignore_check_constraints`, `full_column_names` / `short_column_names`, and `REINDEX` unknown-object error parity (#5969, #5971, #5975, #6175, #6185, #6239, #6289, #6298, #6302, #6309, #6338, #6342, #6343, #6413, #6456, #6771, #6772, #6245)
+- **Catalog & integrity introspection** — add `pragma_compile_options` table (shadowable by user tables/views), `collation_list`, `index_list`, `index_info`, and `index_xinfo` (with collation/expression `cid` and order-preserving catalog reads inside transactions), verbatim type/`DEFAULT`/PK metadata and schema qualification on `table_info`, cross-schema `foreign_key_check`, and `integrity_check` / `quick_check` table-argument validation (#6029, #6058, #6069, #6185, #6209, #6221, #6284, #6295, #6302, #6311, #6324, #6349, #6541)
+
+#### Parser & Lexer
+
+- **SQLite operator precedence & composable expressions** — bind `||` tighter than `*`/`/`/`%`, bind `&`/`|`/`<<`/`>>` tighter than comparisons, parse `BETWEEN`/`LIKE`/`GLOB` bounds at the shift/relational tier, make `IN`/`NOT IN` and `ISNULL`/`NOTNULL`/`NOT NULL` composable operands, reject tight postfixes after `IS NULL`/`IS TRUE`, and fold empty `IN ()` to a constant (#5811, #5849, #5892, #5906, #5917, #5919, #5934, #6747)
+- **SQLite lexical, parameter & DDL/DML leniency** — SQLite fallback keywords as identifiers (`keyword1.test` 116/116) including `WINDOW`/`OVER`/`FILTER`/`TRUE`/`FALSE`/`UNKNOWN` while rejecting unquoted `ON` as a table/attach name; `/* ... */` block comments and threaded query-comment hints; `@name` and `?NNN` (`SQLITE_MAX_VARIABLE_NUMBER`-bounded) parameters (rejected in `CREATE VIEW`); multi-char operators in `CREATE INDEX` expressions (rejecting dot-qualified columns); quoted-string identifiers with `DQS_DDL` hints; body-less `CONSTRAINT <name>` clauses; interleaved generated-column clauses; `NUMBER(p, s)` and quoted/multi-arg type names; and SQLite hex/numeric token diagnostics (#5674, #5675, #5678, #5859, #5908, #5923, #5950, #5953, #5965, #5979, #6188, #6219, #6230, #6236, #6261, #6336, #6337, #6410, #6460, #6548, #6551, #6554, #6559, #6572, #6579, #6753, #6761, #6770)
+
+### Planner, Optimizer & EXPLAIN QUERY PLAN
+
+- **Cost-based `MULTI-INDEX OR` execution and EQP rendering** — 5-part optimizer/executor track executing `OR` predicates as rowid-deduplicated per-branch index unions chosen by cost model, with SQLite-compatible `MULTI-INDEX OR` `EXPLAIN QUERY PLAN` output for single-table and correlated-join plans (#5668, #5688, #5689, #5690, #5691, #5693)
+- **Cost expression indexes in single-table index selection and make `SEARCH`-over-`SCAN` tie-breaking deterministic** (#5694, #5701)
+- **Push outer `WHERE` predicates into `UNION ALL` compound-view branches for index utilization** (#5751)
+- **Enforce `INDEXED BY` hints to require the named index scan** (#6475)
+- **Hoist uncorrelated `WHERE` scalar subqueries to literals before per-row filtering** (#5875)
+- **Gate `NOT IN` → anti-join rewrites on provable non-NULLness** (#6111)
+- **Render real scan/search `EXPLAIN QUERY PLAN` trees for `DELETE`/`UPDATE`, `SUBQUERY` nodes for un-flattenable subqueries, and refined `DISTINCT`/compound plans** (#5725, #6642, #6651)
+
+### Columnar Engine & Performance
+
+- **Adaptive columnar representation cache** — per-table access-pattern signal plumbing, hotness-aware eviction, incremental columnar-cache maintenance across `INSERT`s, `~/.vibesqlrc` `[database] columnar_cache_budget` configuration, and true cache disablement at `budget = 0` (#6199, #6201, #6203, #6216, #6264, #6265)
+- **Expanded vectorized & SIMD execution** — null-bitmap vectorized `IS NULL` / `IS NOT NULL` filters, SIMD filter routing for computed-column `WHERE` predicates, single-table and joined-batch columnar `GROUP BY` on derived expression keys, terminal `ORDER BY` and join `HAVING` on columnar `GROUP BY`, allocation-free columnar `LIKE` matching, and columnar `MIN`/`MAX` over expressions (#5681, #5997, #5999, #6001, #6003, #6013, #6015)
+- **Columnar join & output correctness** — preserve left-row order in columnar `LEFT OUTER JOIN` probes, bail out to the row path on residual `ON` conjuncts, honor table qualifiers on 3+-table duplicate-named join keys, detect ambiguous unqualified `WHERE` columns on columnar joins, and keep expression-index rebuild warnings off merged stdout (#5704, #5710, #5867, #5960, #6626)
+- **Catalog & index-lookup scaling** — O(1) amortized `IndexManager::resolve_index_key` lookup, early-exit lazy DFS circular-FK detection to eliminate O(N²) `CREATE TABLE` scaling, and zero-rescan FK cascade traversal (#6354, #6666, #6668)
+- **Benchmarks & OLTP profiling** — `?`-template parsed-statement caching and `TPCC_WRITE_FAITHFUL` mode in TPC-C, dedicated HNSW recall@k phase and strict multi-engine failure gating in `make benchmark-all` (fixing TPC-DS isolated `set -e` early exit and `bench-tpch.sh` counters), comparative TPC-C CPU profile and v0.2.0 contention analysis, and refreshed 4-engine cloud benchmark data on AWS `c7i.8xlarge` (#5648, #5649, #5650, #5759, #5761, #5762, #5763, #6248, #6249, #6251, #6400)
+
+### SQLite TCL Conformance & Harness
+
+- **Canonical SQLite-compatibility % metric & skip-honesty audit** — define the in-scope compatibility metric in `make test-tcl-status`, enforce Bucket-A (out-of-scope by design) vs. Bucket-B skip classification with `verify_skips.py`, audit and reclassify 164 C-API/VFS/extension files, un-skip masked passing suites (`types.test`, `alter4`, `altertab`), and add root-cause failure triage tooling (#5779, #6074, #6138, #6163, #6164, #6165, #6167, #6169, #6182, #6233, #6468, #6602, #6630, #6681, #6709, #6779)
+- **Parallel native-TCL runner & forensic isolation** — `--jobs N` worker parallelism with isolated per-file temp directories, single-transaction batch result persistence under one `run_id`, dedicated single-file forensics DB (`tcl_single_file_results.vbsql`) so ad-hoc runs cannot perturb canonical `MAX(run_id)`, explicit marker rows for timeouts/aborts, loop circuit-breakers, Cargo target-dir binary discovery, Tcl 8.x `tclsh` resolution, and `remote-run.sh` EC2 benchmark/conformance lifecycle wrapper (#5705, #5717, #5733, #5768, #5822, #5846, #5913, #5916, #5962, #5963, #6129, #6133, #6134, #6139, #6142, #6143, #6150, #6152, #6157, #6159, #6161, #6181, #6365, #6511, #6917)
+- **High-fidelity `sqlite3` TCL shim** — cross-batch `ATTACH`/`DETACH` and `TEMP` view/trigger replay, `sqlite3_prepare`/`bind`/`step` and `sqlite3_get_autocommit` C-API emulation, named `-db` multi-connection routing without live-DB force-delete clobbering, per-connection `changes()`/`total_changes()` and `last_insert_rowid()` tracking, raw-protocol `NULL` vs. `""` framing, quote-aware variable binding, and WAL-inclusive trial-check backups (#5667, #5743, #5748, #5793, #5885, #5949, #5951, #6098, #6103, #6214, #6237, #6268, #6269, #6282, #6316, #6318, #6319, #6320, #6339, #6345, #6364, #6429, #6433, #6434, #6453, #6472, #6483, #6486, #6503, #6533, #6535, #6540, #6571, #6577, #6611, #6614, #6622, #6629, #6633, #6648, #6659, #6662, #6783)
+
+### Bindings & Web Demo
+
+- **Nocturnal Glass-Box SQL:1999 origin-proof console (`web-demo` & WASM)** — redesigned browser SQL console backed by new `vibesql-wasm-bindings` `Database.run()` multi-statement execution and `Database.explain()` native EQP, physical operator tree, and VDBE bytecode inspection (#6918)
+- **Python bindings (`vibesql-python-bindings`)** — bind parameters per `execute()` call instead of caching substituted SQL, remove dead `__init__.py`, and expose `vibesql.__version__` directly from `CARGO_PKG_VERSION` (#6361, #6411, #6417)
+- **Localization (`vibesql-l10n`)** — embed `.ftl` translation resources at compile time in debug builds as well as release builds (#6619)
+- **Web demo & TypeScript workspace maintenance** — update Monaco Editor 0.56 export specifiers, pin TypeScript 6.x for ESLint compatibility, adopt ESLint flat config in `@vibesql/drizzle`, and remove orphaned `packages/vibesql-client` (#6390, #6396, #6397, #6527, #6691, #6692, #6722, #6723)
+
+### Infrastructure & Release Engineering
+
+- **Prebuilt Linux release binaries & pinned workspace MSRV (`1.95`)** — `release-binaries.yml` builds, smoke-tests, and checksums `vibesql` and `vibesql-server` natively for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (`GLIBC_2.35` floor), verifies `rust-version = "1.95"`, attaches archives and `SHA256SUMS` to a draft GitHub Release gated on operator publish, and wires CLI `--version` / REPL banner to `CARGO_PKG_VERSION` (#6776, #6898, #6911)
+- **crates.io OIDC Trusted Publishing & release pipeline hardening** — migrate `release-crates.yml` from static tokens to short-lived OIDC tokens via `rust-lang/crates-io-auth-action` in the protected `crates` environment with idempotent per-crate existence checks, resurrect `vibesql-cli` crates.io publishing, enable `skip-existing: true` and `macos-15` wheel runners on `release-pypi.yml`, update repository metadata to `2AMLogic/vibesql`, and bind `.repo/release-policy.md` seams (#5640, #5641, #5642, #5654, #6358, #6857, #6858, #6859, #6867, #6886)
+- **CI throughput, coverage & formatting gates** — split unit and integration test jobs, add a dedicated root-package integration job, run WASM builds + `web-demo` lint/build/test and pnpm `packages` checks on PRs, enforce nightly `rustfmt` via `fmt-check`, allowlist `loom-fleet-dispatch[bot]` in contributor labeling, and restrict Rust cache saves to `main` (#6148, #6393, #6403, #6428, #6449, #6494, #6498, #6730, #6740, #6751, #6887)
+- **Codebase & architecture hygiene** — prune dead/unwired scaffolding across `vibesql-executor`, `vibesql-storage`, `vibesql-catalog`, and `vibesql-server` (dead CoW transaction change buffer, unwired scheduler/UDF/aggregate-pushdown/late-materialization/`parallel_sink`/`CacheManager` stubs), extract `executor/pragma.rs`, and add crate READMEs (#6357, #6442, #6471, #6473, #6500, #6513, #6519, #6523, #6525, #6539, #6545, #6549, #6552, #6605, #6620, #6625, #6671, #6674, #6683, #6687, #6705, #6712, #6784)
+- **Security advisories & dependency upgrades** — drop `rsa` via `aws-lc-rs` `reqsign` patch and resolve RustSec and Dependabot npm advisories across workspace crates and `web-demo` (#6816, #6818, #6827, #6828, #6830, #6833, #6926); upgrade `openraft` 0.9 → 0.10 (#6902), `pyo3` 0.29 → 0.30 (#6866), `rusqlite` 0.40 → 0.43 (#6844, #6860, #6876), `rustyline` 18 → 19 (#6865), `opendal` 0.57 → 0.59 (#6068, #6082, #6198, #6335, #6702), `rstar` 0.13 → 0.14 (#6863), `sysinfo` 0.39 → 0.40 (#6864, #6885), and `lru` 0.18 → 0.19 (#6862); update Loom 0.20, worktree/hook guards, Repo Skills, and Squad tooling (#5777, #6130, #6466, #6810, #6895, #6925, #6927, #6937)
+
+---
+
 ## [0.2.0] - 2026-06-15
 
 This release introduces a **Raft-based replication track** (new `vibesql-consensus` crate) and turns on the **MVCC visibility + on-demand GC** subsystem end-to-end. 369 commits since v0.1.4 also push SQLite compatibility forward — full SQLITE_MAX_TRIGGER_DEPTH (1000) trigger semantics, window-function correctness, ALTER TABLE RENAME COLUMN with trigger-body rewrite — and bring EXPLAIN QUERY PLAN output much closer to sqlite3 parity.
