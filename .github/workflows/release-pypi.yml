@@ -112,14 +112,13 @@ jobs:
         run: pip install maturin
 
       - name: Build sdist
-        working-directory: crates/vibesql-python-bindings
         run: maturin sdist --out dist
 
       - name: Upload sdist
         uses: actions/upload-artifact@v7
         with:
           name: sdist
-          path: crates/vibesql-python-bindings/dist/*.tar.gz
+          path: dist/*.tar.gz
 
   # Publish to PyPI using trusted publishing
   publish:
