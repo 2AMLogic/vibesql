@@ -87,6 +87,7 @@ Precedence is **env > config > default**, the same rule every other
 | `queueCapacity` | `LOOM_OBSERVABILITY_QUEUE_CAPACITY` | 2000 |
 | `exporter` | `LOOM_OBSERVABILITY_EXPORTER` | unset ⇒ no exporter; `"otlp"` (§3). The retired `"https"` is skipped with a warning (#12813) |
 | `exporters` | — (config only) | unset ⇒ `exporter` (§3); an `otlp` entry may carry `headers_file` (§3) |
+| `seatVolumeSampleIntervalSecs` | `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS` | 900 — seconds between private workspace volume walks; whole seconds 180–86,400 accepted (§3c, #17497) |
 | `claudeCodeTelemetry` | `LOOM_CLAUDE_CODE_TELEMETRY_*` | off — a nested, separately-resolved block (#9215) |
 
 `batchSize` limits the number of queued envelopes considered per flush.
@@ -686,6 +687,89 @@ values) is applied at emit, before the durable queue, and again at export;
 labels are listed in
 [`telemetry-schema.md` → `metric.points`](telemetry-schema.md#metricpoints).
 
+**Private workspace volume walks (#14678, #17497).** `loom.host.codex_workspace_volume.used_bytes{account}`
+and `.total_used_bytes` report the allocated bytes of the host's managed seat
+volumes. One **pass** measures **one** seat: it lists the inventory, re-checks
+the identity of every volume that still backs a retained reading, verifies the
+chosen volume's ownership and Docker-managed backing path, and runs `du -skx`
+on that one directory inside a short-lived, read-only, network-less container
+that never pulls an image. The cost is a metadata and directory-tree traversal
+— many small reads and no file data — so a cold walk of a 3 TB network volume
+has been recorded at 33–147 s while a warm one takes seconds. One read is
+capped at 175 s and the whole pass ends within 180 s whatever happens. Passes
+run off the host-health loop and never overlap: a tick that finds the previous
+pass still running is skipped, not queued, and ticks missed while the collector
+was busy are not replayed. The sampler therefore reads for at most 175 s of
+each interval — 19% at the default cadence, where the former fixed
+three-minute cadence allowed up to 97% and let slow walks keep the host's
+disk-busy gauge high for most of each interval.
+
+The cadence is `observability.seatVolumeSampleIntervalSecs`: a whole number of
+seconds from 180 (one pass budget — a faster timer would only tick while a
+pass is still running, and would scan tightly whenever a pass fails at once)
+to 86,400 (one pass a day leaves a many-seat total incomplete for days),
+default 900 (15 min). It resolves **env > config > default** like every other
+`observability.*` key. A whole number of seconds outside that range is named
+in a warning and gives way to the next tier, and a config value that is not a
+whole number at all is dropped when the block is read, so a typo can neither
+stop the walks nor run them back to back. The collector builds its
+timer from the resolved value once at startup, so a change takes effect at the
+next daemon start; the setting is independent of `flushIntervalSecs`, of the
+fixed 5 s host-status sample and of the 5 min `host.health` cadence. Two
+periods follow from it: one **pass** per interval, and one re-measurement of a
+**given seat** per `interval × seats`, because each pass advances one seat. A
+15-seat host therefore needs 15 × 900 s = 3 h 45 min to produce its first
+complete `total_used_bytes` at the default (45 min at the old cadence), and
+that rotation is also the freshness window: the total is emitted only when
+every volume in the latest inventory has a successful reading no older than one
+rotation, and a failed, replaced or unverified volume withholds it until that seat is
+measured again (a removed volume leaves the roster at once, and the remaining
+seats can produce a total on that pass). A per-seat gauge is a point at measurement
+time, not a series renewed every interval; alert on its absence over
+`interval × seats` plus one interval, not over a few minutes.
+
+**Reading `disk_io_busy` during a walk.** `loom.host.disk_io_busy` is derived
+from the cumulative I/O-milliseconds counter in `/proc/diskstats`. Each sample
+takes the **maximum of that counter across whole disks** and the gauge is the
+difference between consecutive maxima over elapsed time. It is therefore not
+"the busiest disk during the window": if disk A stays at 10,000 ms while disk
+B advances from 0 to 5,000 ms in five seconds, the maximum does not move and
+the gauge reads zero although B was busy throughout. Check the device that
+holds the seat volumes individually (`/proc/diskstats` or `iostat -x`) when
+it is not the disk with the largest counter, as part of the 24-hour
+observation. `loom.host.disk_io_busy_ewma_30s` smooths the gauge over 30 s. The sampler's own
+reads count toward it like any other workload's. A metadata walk issues
+thousands of small reads back to back, which keeps a request in flight nearly
+continuously even when each completes in well under a millisecond and
+throughput is a few MB/s, so the gauge reads 0.6–0.8 at low latency. A high
+busy fraction means "I/O in flight most of the time", not "saturated": read it
+alongside `loom.host.disk_read_bytes_per_sec`, the device's own latency and
+the host's I/O pressure-stall `full` line. At the default cadence the EWMA
+rises during a cold walk and decays within roughly two minutes of its end,
+about every 15 minutes.
+
+**The other routine walk: seat reclaim.** The sampler is not the host's only
+periodic walk of the seat volumes. The private-workspace seat-reclaim walk
+(`private-workspace seat-reclaim`, see
+[`private-session-dispatch.md`](private-session-dispatch.md)) runs Git's
+status over every linked checkout of every clone in every seat volume, seat
+after seat, and reads the same metadata the sampler does. On a 14-seat crew
+host a walk took 351–1,178 s and held the device at about 0.9 busy with
+8–12 MB/s of reads; at its former 30-minute cooldown that was 38% of the
+day, and once the sampler had slowed it alone held the daily median on
+crew-1 to crew-4 at 0.48–0.58. Since #17497 the scheduled reaper's routine
+tick waits for `scratchReclaim.seatWalkIntervalSecs` (6 h by default), which
+makes the walk 3–5% of the day on that host, while the eager pass below the
+free-space floor still starts one per 30 minutes. The sampler's bound and the
+walk's measured share are what the #17497 target rests on: the daily
+**median** on an otherwise idle host is expected to stay below 0.10, to be
+confirmed by a day of samples on a deployed host. The daemon log names each
+walk's cost — `private_workspace seat_reclaim: off-tick walk from … finished
+in <seconds>s — <n> seat(s): …` — so a host's seat-walk duty cycle is those
+durations summed over a day and divided by 86,400. A daily median near 0.8
+means something else is reading, or a walk is running far more often than
+configured: read that line first.
+
 **Queue dwell and starvation (#8856).** Each multi-workspace tick also emits
 `loom.queue.*` from the same per-issue ready-queue rows that `loom-daemon queue`
 shows (#8852). A row is *waiting* in one of two states. `ready` means only
@@ -735,16 +819,30 @@ sweep finishing to the next issue-sweep dispatch
 (`loom.dispatch.slot_turnaround` / `.samples`). The tick adds idle slots
 (`loom.dispatch.idle_slots`) and the slot-seconds left idle while ready work
 waited (`loom.dispatch.idle_slot_seconds`). Busy slots by role (#11847,
-`loom.dispatch.busy_slots{role}`) split the load: `role="sweep"` is the issue
-sweeps (so `busy_slots{role="sweep"} + idle_slots = max_concurrent`), and each
-role-runner role has its own series, with the role pool's ceiling and spare
-in `loom.dispatch.role_max_concurrent` and `loom.dispatch.role_idle_slots`.
+`loom.dispatch.busy_slots{role}`) split the load under one host budget
+(#17548): `role="sweep"` is the steps, and each role-runner role has its own
+series, so `Σ busy_slots + idle_slots = max_concurrent`. The budget itself is
+`loom.dispatch.role_max_concurrent`, and `loom.dispatch.role_idle_slots` is
+what a role run could take now, the steps' slots deducted.
 Forge label-stage dwell is not exported by the daemon (the sampler and
 `loom.forge.stage_dwell` / `loom.forge.stage_items` were deleted in #12316):
 dwell is a consumer's computation over the mirror's per-item label times.
 The fleet-captain gauge producer (`fleet.captainGauges`, `loom.captain.*`) was
 removed in #11406: every host reads the snapshot's `loom:blocked` listing itself.
 Details are in [`telemetry-schema.md`](telemetry-schema.md#metricpoints).
+
+**Capacity waits, eligible work and holds (#17721).** The waits that stop a
+runnable candidate are five `loom.dispatch.decisions` reasons, not one:
+`capacity` (a full slot), `rate_limited`, `spawn_wait`, `write_held` and
+`draw_stopped`. Beside the listed backlog (`loom.dispatch.candidates`),
+`loom.dispatch.eligible` is the part that passed every per-item skip reason,
+and `loom.dispatch.held{reason}` is `1` while a rate limit or a workspace
+hold (an exhausted account pool's `token_pool` among them) keeps work out of
+the tick's reasons entirely — on a breaker-skipped tick too, which exports
+nothing else. The pool-limited share of a host's time is the time-average of
+`held{reason="token_pool"}`; the definitions, the partial-hold case and what
+a reader of the old single `capacity` reason must sum are in
+[`telemetry-schema.md`](telemetry-schema.md#metricpoints).
 
 **Merge-chain re-date pressure (#10163).** The `loom.merge.redate_prs{state}`,
 `loom.merge.redates_max{state}` and `loom.merge.time_to_land_max` gauges that
@@ -811,7 +909,7 @@ vocabulary (`loom.queue.disposition`'s wire values):
 A `workspace_halted` row names its cause on `loom.queue.halt_cause` (#9673):
 the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`,
 `gate_pending`, `token_pool`, `preflight_advisory`, `drain`,
-`write_scope` (#9548), `ci_billing`, `install_incompatible`, `daemon_too_old`,
+`write_scope` (#9548), `install_incompatible`, `daemon_too_old`,
 `maintain_only`, `weight_zero`, `link_root_missing` (#16408: the checkout is
 a linked install whose link root is missing on this host) (`breaker` and
 `disk_reservation` were removed
@@ -909,7 +1007,26 @@ every span also names the endpoint: `github.route` (a template such as
 `/repos/{owner}/{repo}/pulls/{n}`, from the same finite table as gh-shim's
 `github.api.route`), `http.request.method`, and `github.command` (`pr view`
 for an agent front read), so `api.rest` and `agent_gh_front` spend can be
-ranked by route. Role steps emit a
+ranked by route. Since #17574 every span also carries `github.write_class`
+(`content_creating` for a comment, an issue, a PR or a review, a closing or
+reopening comment included; `other_write` for any other write; `read`), so
+content creation can be counted on its own. One creation is one
+`content_creating` span: when a facade invocation runs `gh` through the agent
+front, the front's nested span of that call is `other_write`, and a creation
+is never sampled out. A GraphQL mutation an agent sends itself is not counted.
+Count those spans and nothing else, front or no front
+(full rule in [`telemetry-schema.md`](telemetry-schema.md)):
+
+```sql
+SELECT toStartOfMinute(timestamp) AS minute, count() AS content_creations
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'invoke github'
+  AND attributes_string['github.write_class'] = 'content_creating'
+  AND timestamp >= now() - INTERVAL 1 HOUR
+GROUP BY minute ORDER BY minute
+```
+
+Role steps emit a
 `pass.verdict` per artifact; Champion
 steps add `pass.verdict` rows with `mechanism=step:champion` (Judge steps and
 verdict-writing Judge ticks add `mechanism=step:judge`, #12362) and a
@@ -1035,9 +1152,9 @@ above), not a CI check.
 **Long-running task liveness and self-update decisions (#10414).** Each
 long-running daemon loop beats a process-global liveness registry
 (`crate::task_liveness`) once per finished iteration. The loops are the
-self-update loop (`auto_update`), the CI telemetry poller (`ci_telemetry`, #12793;
-its per-cycle outcome metrics are in `telemetry-schema.md`) and each role-runner
-loop (`role_runner.<role>`). Every 60 s, on its own ticker independent of the
+self-update loop (`auto_update`), the GitHub App writer-token refresh loop
+(`github_app_refresh`, #15327) and each role-runner loop
+(`role_runner.<role>`). Every 60 s, on its own ticker independent of the
 collector pass, the daemon exports `loom.daemon.task_alive{task}`. The value
 is `1` while the loop has beaten within its staleness window. That window is
 two intervals plus 60 s, and the self-update loop adds its 35-minute tick
@@ -1115,7 +1232,16 @@ ride the `loom.queue.*` span attributes:
   `loom.queue.listing_failed_repos` and `loom.queue.listing_incomplete_repos`
   (#11139, a partial listing). These use the labels already on the
   allowlist, so no gateway change is needed. They never carry an issue number
-  or a repo.
+  or a repo. A slow draw can also publish the pre-spawn pool, with
+  `reason=undrawn` for rows awaiting their first draw. The publisher waits
+  for the listing's UTC minute to close. A completion in that minute takes
+  precedence, so Fleet reads a single set of dispositions for the tick in
+  its 60-second bucket. Both queue batches carry `loom.queue.seen` and
+  `loom.dispatch.candidates`, the latter being Fleet's listed count.
+  The completion line records `listed_at` when the early batch went out
+  (#14560). Update the imported stale-finder alert to the
+  [completion-only rule](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/alerts/work-finder-stale.json)
+  before deploying paired queue emissions.
 
 ### Which host and runtime ran a role tick? (#12342)
 
@@ -1316,14 +1442,17 @@ sender resources are merged, so a request normally carries one bound
 
 **Redaction.** Every string the sender controls passes through the same
 scrubber as live session output ([`session-output.md`](session-output.md),
-policy `producer/v1`): log bodies, attribute values at any depth, span and
-event names, status messages, metric descriptions. An attribute value is
-scrubbed together with its key, so `password = …` is caught even though the
-value alone has no shape to match — numbers included (`password = 123456789`
-becomes the marker). An attribute whose *key* is secret-shaped is dropped
-whole. A `schema_url` the scrubber would change is cleared. A `bytes` value is
-replaced by its length. This scrubs secret *shapes*; it is not a content
-filter — which is why the content gates above stay off.
+policy `producer/v3`, which since #17521 also replaces the password of a
+`scheme://user:password@host` URL, up to its last `@` since #17544): log
+bodies, attribute values at any depth, span and event names, status
+messages, metric descriptions. An
+attribute value is scrubbed together with its key, so `password = …` is
+caught even though the value alone has no shape to match — numbers included
+(`password = 123456789` becomes the marker). An attribute whose *key* is
+secret-shaped is dropped whole. A `schema_url` the scrubber would change is
+cleared. A `bytes` value is replaced by its length. This scrubs secret
+*shapes*; it is not a content filter — which is why the content gates above
+stay off.
 
 **Back-pressure.** The receiver acknowledges a request as soon as it is
 scrubbed and queued; it never waits on your endpoint. Each `otlp` sink has its
@@ -1478,11 +1607,11 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `session.summary` | observability/session_summary.rs | daemon | logs |  |
 | `session.analysis` | observability/session_analysis.rs | daemon | logs |  |
 | `daemon.event` | observability/daemon_event.rs, observability/daemon_lifecycle.rs | daemon | logs |  |
-| `trace.span` | ci_telemetry/records.rs, ci_telemetry/nextest.rs | daemon | spans |  |
-| `ci.run` | ci_telemetry/records.rs | daemon | logs |  |
-| `ci.job` | ci_telemetry/records.rs | daemon | logs |  |
-| `ci.duration` | ci_telemetry/records.rs | daemon | metrics (histogram) |  |
-| `ci.job.log` | ci_telemetry/logs.rs | daemon | logs | Gated off by default: `autonomous.ciTelemetry.logCaptureEnabled` (see [ci-observability](ci-observability.md)). Zero rows on a host without it is expected. |
+| `trace.span` | observability/ops.rs, observability/lifecycle.rs | daemon | spans |  |
+| `ci.run` | *(none: no longer emitted since #17199)* | daemon | logs | The CI telemetry poller was the only producer; CI telemetry reaches the store through the github-events path. The kind stays registered so pre-removal journals still decode and export. |
+| `ci.job` | *(none: no longer emitted since #17199)* | daemon | logs | Same as `ci.run`. |
+| `ci.duration` | *(none: no longer emitted since #17199)* | daemon | metrics (histogram) | Same as `ci.run`. |
+| `ci.job.log` | *(none: no longer emitted since #17199)* | daemon | logs | Same as `ci.run`; the gateway's scrub stage for this kind stays (see [ci-observability](ci-observability.md)). |
 | `metric.points` | observability/ops.rs | daemon | metrics (grouped points) |  |
 | `session.output` | observability/session_output.rs | daemon | logs | Gated off by default: `observability.liveOutput.enabled` / `LOOM_OBSERVABILITY_LIVE_OUTPUT=1`, and needs an OTLP exporter (see [session-output](session-output.md)). Zero rows on a host without it is expected. |
 | `auto_update.tick` | auto_update/tick_telemetry.rs | daemon | logs |  |
@@ -1510,11 +1639,14 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `champion.run` | observability/step_verdict.rs | daemon | logs |  |
 | `merge.queue.observed` | forge_merge_queue/group_github.rs | daemon | logs |  |
 | `merge.queue.regime` | forge_merge_queue/group_run.rs | daemon | logs |  |
+| `main_ci_watch.event` | main_ci_watch/telemetry.rs | daemon | logs | One record per protected-merge landing, revert or unresolved watch (#16710); emitted once per event per workspace. |
 | `eta.dispatch_eligibility` | observability/dispatch_eligibility.rs | daemon | logs |  |
 | `eta.dispatch_state` | observability/dispatch_state.rs | daemon | logs |  |
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
+| `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
+| `loom.fleet.sync` | fleet_sync/telemetry.rs | daemon | logs | One per fleet-sync pass (#17854) on a host that reads a fleet store: `ok` / `error`, a closed-set reason, whether the store came from the cache, and the store commit read. A host with no `fleet.repo` runs no pass and emits none. |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker
@@ -1690,7 +1822,7 @@ capture, and why) so you can produce the equivalent for your own instance.
 |---|---|
 | [`.loom/docs/telemetry-schema.md`](telemetry-schema.md) | Wire envelope, record kinds, visibility contract, local journal |
 | [`.loom/docs/telemetry-fixtures.md`](telemetry-fixtures.md) | Offline synthetic graphs, expected query manifest, and live-comparison limits |
-| [`.loom/docs/ci-observability.md`](ci-observability.md) | Standing policy: every `2amlogic` GitHub Actions run/job/duration/outcome/log captured in SigNoz — poller (#8824; phase-1 reference: config, exactly-once ledger contract, local journal schema, `loom.ci.*` allowlist), completed-job log capture (#8825; phase-2 reference: `ci.job.log` chunking contract, per-job cap + truncation marker, independent `logs_done` idempotency, and why the **gateway** is the redaction boundary), retro surfaces + retention (#8826) |
+| [`.loom/docs/ci-observability.md`](ci-observability.md) | Standing policy: every `2amlogic` GitHub Actions run/job/duration/outcome/log captured in SigNoz — now through the `github-events` path (the daemon poller, #8824/#8825, was retired by #17199); the record vocabulary it defined (`loom.ci.*` allowlist, `ci.job.log` chunking contract, and why the **gateway** is the redaction boundary), retro surfaces + retention (#8826) |
 | [`.loom/docs/telemetry-overhead.md`](telemetry-overhead.md) | What lifecycle instrumentation costs on a representative run, realised attribute/event bounds, and what the measurement excludes |
 | [`.loom/docs/session-output.md`](session-output.md) | Live agent output (`session.output`, #9764): the opt-in live producer contract — schema, content boundary (why a prompt cannot leak and why this cannot enable a managed-cloud export), ordering/de-duplication, gap + truncation signalling, the p95 ≤ 10 s latency budget and why a historical timestamp is not a latency, consumer queries, supported runtimes, rollout |
 | `loom-ui:docs/deploy-runbook.md` | Deploy your own Cloudflare backend end to end |

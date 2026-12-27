@@ -42,6 +42,7 @@ test-build-slot.sh
 test-builder-tracker-marker-skip.sh
 test-cargo-test-daemon-guard.sh
 test-champion-capped-hold-routing.sh
+test-champion-capped-hold-setup.sh
 test-champion-ci-checks-no-checks-signal.sh
 test-champion-ci-workflow-blast.sh
 test-champion-critical-file-check.sh
@@ -50,6 +51,7 @@ test-champion-epic-child-discovery.sh
 test-champion-epic-escalation-evaluations.sh
 test-champion-epic-escalation-respects-human-hold.sh
 test-champion-epic-phase-marker-normalization.sh
+test-champion-epic-umbrella-hash-normalization.sh
 test-champion-epic-verdict-marker-scope.sh
 test-champion-followon-out-of-scope.sh
 test-champion-held-pr-health-pass.sh
@@ -68,6 +70,7 @@ test-champion-park-marker-dedupe.sh
 test-champion-post-claim-recheck.sh
 test-champion-premise-false-close.sh
 test-champion-promotion-throughput.sh
+test-champion-protected-merge.sh
 test-champion-ratification-hold.sh
 test-doctor-champion-hold-conflict.sh
 test-champion-resync-waiver.sh
@@ -93,6 +96,7 @@ test-check-promotion-landed.sh
 test-check-quarantine-stashes.sh
 test-check-runtime-capabilities.sh
 test-check-shell-syntax.sh
+test-check-shutdown.sh
 test-check-verified-corrections-preserved.sh
 test-claim-staleness.sh
 test-classify-ac-verification.sh
@@ -256,8 +260,12 @@ test-script-helper-version-floor.sh
 test-session-mode.sh
 test-spawn-codex-sandbox-noop.sh
 test-spawn-codex-session-down.sh
+# #17322: spawn-claude/spawn-codex missing-lib sandbox fallback stub refuses when the sandbox is enabled by env or config. Hermetic: temp tree, stubbed binaries, no network.
+test-spawn-sandbox-fallback.sh
+test-spawn-sandbox.sh
 test-stale-claim-standdown-suppression.sh
 test-stop-hook-subcommand-skew.sh
+test-strict-mode-entry-points.sh
 test-sweep-auto-stack.sh
 test-sweep-lease-convergence.sh
 test-sweep-experiment.sh
@@ -356,6 +364,7 @@ defaults/hooks/tests/test-hook-wiring.sh
 defaults/hooks/tests/test-methodology-inject.sh
 defaults/hooks/tests/test-skill-router.sh
 defaults/hooks/tests/test-guard-cdpath-root-resolution.sh
+defaults/hooks/tests/test-guard-agy-bridge.sh
 
 # tests/install/ — installer/uninstaller unit suites, wired since #5275 (were
 # previously orphaned entirely — appeared in ci.yml only as a paths-filter
@@ -371,6 +380,7 @@ tests/install/test-hooks-preserve.sh
 tests/install/test-initial-commit-credential-exclusion.sh
 tests/install/test-linked-install.sh
 tests/install/test-lint-ignore-configs.sh
+tests/install/test-main-worktree-resolution.sh
 tests/install/test-manifest-freshness-after-hook-wiring.sh
 tests/install/test-no-old-owner-slug.sh
 tests/install/test-pnpm-runnable-check.sh
@@ -448,3 +458,13 @@ test-ci-result-gate.sh
 # tests plus LOOM_PROMPT_PROFILE=minimal prompt expansion. Hermetic: the
 # `gh pr merge` string is a guard-input fixture, never executed; temp dirs only.
 test-spawn-freehand.sh
+# #17482: verify-install.sh check-links on a 603-file synthetic install under
+# ulimit -n 64, plus UTF-8 Create boundaries and 200-file batches with long
+# paths under a constrained argument limit. Hermetic: temp git repos.
+test-verify-install-check-links-fds.sh
+# #17482: scripts/install/manifest.sh _verify_installed_tree -- exit 6 keeps the
+# dangling-links message; every other checker exit (including 128 and 255)
+# is reported as "Link checker failed (exit N)". Hermetic: a
+# stub checker and stub reporters in temp dirs. Source-tree-only subject, so it
+# SKIPs in an installed copy.
+test-install-verify-tree-links.sh

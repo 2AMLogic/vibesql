@@ -1,3 +1,6 @@
+---
+description: "Orchestrate the issue or PR lifecycle (Modes A/B issues, Mode C PRs, --dry-run, --no-daemon)"
+---
 # Sweep
 
 Run the lifecycle for the requested issues or open PRs. Accept issue numbers or a natural-language selection, and use Mode C for PR sets. Only Builders in issue-set modes can run in parallel. `--dry-run` previews the plan. An operator-directed session can use `--no-daemon`; `/loom:loom` operates an existing daemon.
