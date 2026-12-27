@@ -561,7 +561,7 @@ GUIDE_DOCS_PR_EXCLUDE='((.headRefName // "") | startswith("docs/guide-update")) 
 # a patch there is exactly what every future resync overwrites (rjwalters/repo
 # #280, restored after being stripped in #391 and #398).
 #
-# Mirrors curator.md's "Multi-phase sweep dependency check" (`git show
+# Mirrors curator-finding-work.md's "Multi-phase sweep dependency check" (`git show
 # origin/main:path` instead of trusting the local checkout) and
 # check-main-freshness.sh's bounded-fetch convention (`timeout 5`, degrade to
 # the local value on any failure — offline, no `timeout` binary, detached
@@ -629,6 +629,11 @@ last_work_log_write_epoch() {
   date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
 }
 
+```
+
+Load the pagination and work-log functions in the same shell.
+
+```bash
 # #6097 BUG, DO NOT REINTRODUCE: bumping `--limit` on the closed-issue query
 # (#6086 raised it 200 -> 1000, believing 1000 was "well above realistic
 # per-window volume") is not a durable fix — this repo's actual 30-day
@@ -1112,24 +1117,23 @@ update_work_log() {
   # shape, plus an entry-count escape hatch WORK_PLAN has no equivalent of,
   # since a "diff" is binary for WORK_PLAN but WORK_LOG has a natural
   # "how much is pending" signal):
-  #   - `workLogMinEntries` (default 5): once the pending delta
-  #     reaches this size, write IMMEDIATELY, debounce window or not — this
-  #     is the "no starvation" guarantee for a large accumulated delta from
-  #     the acceptance criteria: a burst of activity must never sit
-  #     unrecorded for a full debounce window just because it arrived early
-  #     in the window.
-  #   - `LOOM_WORK_LOG_DEBOUNCE_SECS` (default 1800 = 30 min, roughly one
-  #     Guide tick at the documented 15-30 minute cadence): below the
+  #   - `workLogMinEntries` (default 1000): once the pending delta
+  #     reaches this size, write IMMEDIATELY, debounce window or not. The
+  #     default is a backstop for an extraordinary burst, not a routine
+  #     trigger: at the earlier default of 5 a busy repo reached it within
+  #     a tick or two, so the window below rarely applied (69 docs PRs in
+  #     7 days on Loom's own repo, 30% of its merges). No entry is lost by
+  #     waiting: the lookback is WORK_LOG_LOOKBACK_DAYS (30 days).
+  #   - `LOOM_WORK_LOG_DEBOUNCE_SECS` (default 86400 = 24h, so about one
+  #     docs PR per repo per day): below the
   #     min-entries threshold, a pending delta waits until at least this
   #     long has elapsed since WORK_LOG.md was last actually WRITTEN by a
   #     merged docs-maintenance PR, via `last_work_log_write_epoch()`
   #     (defined above) — the same forge-history anchor strategy as
   #     `last_work_plan_write_epoch()`, so nothing gitignored resets on a
-  #     fresh checkout. Deliberately shorter than
-  #     `LOOM_WORK_PLAN_DEBOUNCE_SECS`'s 3600s default: WORK_LOG entries are
-  #     individually small and cheap to batch, but a merge/close event
-  #     going unrecorded for a full hour is a worse staleness trade than for
-  #     WORK_PLAN's backlog snapshot, which is stale-tolerant by nature.
+  #     fresh checkout. The same length as
+  #     `LOOM_WORK_PLAN_DEBOUNCE_SECS`'s default, so both files normally
+  #     publish in one PR. The forge holds the live state meanwhile.
   # `LOOM_WORK_LOG_DEBOUNCE_NOW` is a test seam only (mirrors
   # `LOOM_WORK_PLAN_DEBOUNCE_NOW`) — never set it in normal operation.
   #
@@ -1139,12 +1143,12 @@ update_work_log() {
   # `poolPressureMaxDeferSecs` config-read pattern (#6141) below in Step 4b.
   # Precedence env var > config > default: `LOOM_WORK_LOG_DEBOUNCE_SECS`, if
   # set, always wins (preserves the existing test seam); otherwise the config
-  # value is used if present; otherwise the 1800s default. A fleet operator
+  # value is used if present; otherwise the 86400s default. A fleet operator
   # scaling dispatcher count up can widen this per-repo without hand-exporting
   # env vars into every host's role-runner environment.
   local debounce_secs min_entries
-  debounce_secs="${LOOM_WORK_LOG_DEBOUNCE_SECS:-$(jq -r '.guide.docsMaintenance.workLogDebounceSecs // 1800' .loom/config.json 2>/dev/null)}"
-  [ -n "$debounce_secs" ] || debounce_secs=1800
+  debounce_secs="${LOOM_WORK_LOG_DEBOUNCE_SECS:-$(jq -r '.guide.docsMaintenance.workLogDebounceSecs // 86400' .loom/config.json 2>/dev/null)}"
+  [ -n "$debounce_secs" ] || debounce_secs=86400
   min_entries="${LOOM_WORK_LOG_MIN_ENTRIES:-}"
   if [ -z "$min_entries" ]; then
     min_entries="$(jq -Rrs '
@@ -1174,7 +1178,7 @@ update_work_log() {
         end
     ' .loom/config.json 2>/dev/null)" || min_entries=""
     if ! [ "$min_entries" -gt 0 ] 2>/dev/null; then
-      min_entries=5
+      min_entries=1000
     fi
   fi
 
@@ -1240,13 +1244,14 @@ update_work_log() {
 
 Set `guide.docsMaintenance.workLogMinEntries` in `.loom/config.json` to a
 positive JSON integer that the shell can compare. An absent or invalid setting
-falls back to 5. A nonempty `LOOM_WORK_LOG_MIN_ENTRIES` still takes precedence.
+falls back to 1000. A nonempty `LOOM_WORK_LOG_MIN_ENTRIES` still takes precedence.
 
 For example, loom-ui could set `workLogMinEntries` to 12 and
 `workLogDebounceSecs` to 7200. Thirty minutes after a known Guide merge that
 touched WORK_LOG, six pending records would wait, and 12 would be eligible.
 A smaller delta becomes eligible two hours after that merge, on the next
-eligible Guide pass. WORK_PLAN keeps its independent publication window.
+eligible Guide pass. WORK_PLAN keeps its own window, except that a changed plan
+also publishes with any WORK_LOG write (see "WORK_PLAN debounce" in Step 3).
 
 **Entry format** (grouped by date, newest first):
 
@@ -1403,21 +1408,12 @@ bootstrap seed uses the same distinction).
 
 **#13909 stamp-on-write — the region carries its own generated-at line.** The
 spliced region's first line is a fixed-shape stamp,
-`_Generated: <UTC instant> (snapshot; compare against live labels)_` (the
-`plan_stamp_line()` helper below). It is written ONLY by the splice step at the
-bottom of `update_work_plan()`, never emitted by `render_plan_body()`. That
-split is load-bearing: `old_body` is normalized through `strip_plan_stamp()`
-before the `new_body = old_body` comparison, so wall-clock text participates in
-NEITHER side of the equality test and cannot make an unchanged tick look
-changed. Emitting the stamp from `render_plan_body()` instead would put a fresh
-timestamp into `new_body` on every tick, making that comparison permanently
-false — the #5413 dead-skip failure replayed as one content-free docs PR per
-debounce window (the #5930/#5890 churn class, throttled by the debounce but
-still pure noise). Because the stamp is written only when the body otherwise
-changed, it dates the last genuine label-state rewrite — never the last time
-Guide looked — so the committed snapshot is self-describing at zero churn
-cost. That is the line the `WORK_PLAN.md` header caveat (#13894) points readers
-at.
+`_Generated: <UTC instant> (snapshot; compare against live labels)_`.
+`update_work_plan()` builds the candidate with `plan_stamp_line()`. The
+splice compares the candidate after Git conversion with the committed region,
+ignoring the stamp. Only a substantive update that passes debounce and
+provenance publishes a fresh stamp. The committed stamp dates the last
+label-state rewrite referenced by the `WORK_PLAN.md` header (#13894).
 
 The generated region is never archived (`defaults/docs/work-docs-archive.md`, "WORK_PLAN").
 
@@ -1462,10 +1458,11 @@ defined in Step 2 above — reused verbatim here, via
 `last_work_plan_write_epoch()` below, so the two "is this a docs-maintenance
 PR" checks can never diverge) **AND** whose changed-files list includes
 `WORK_PLAN.md`. `update_work_plan()` only writes a rewritten body once at
-least `LOOM_WORK_PLAN_DEBOUNCE_SECS` (default 3600 = 1h, spanning 2-4 Guide
-ticks at the documented 15-30 minute cadence) have elapsed since that write;
-otherwise it skips this tick's rewrite exactly as if `new_body` had matched
-`old_body`.
+least `LOOM_WORK_PLAN_DEBOUNCE_SECS` (default 86400 = 24h) have elapsed since
+that write, or when this tick has already written `WORK_LOG.md` in the docs
+worktree. In that second case a docs PR is being filed anyway, so including the
+plan costs no extra PR and keeps the two clocks aligned. Otherwise it
+skips this tick's rewrite exactly as if `new_body` had matched `old_body`.
 
 **#5929 BUG, DO NOT REINTRODUCE:** an earlier version of this anchor
 (`last_docs_pr_merged_epoch()`) looked at the merge time of ANY
@@ -1538,6 +1535,7 @@ last_work_plan_write_epoch() {
 #
 # `stage` summarizes the PR's own state for the listing section, in this
 # precedence: held (`loom:operator`/`loom:blocked`) > approved (`loom:pr`)
+# > fix in progress (`loom:treating`) > changes requested (`loom:changes-requested`)
 # > in review (`loom:review-requested`) > draft (`isDraft`) > unlabeled.
 open_pr_linkage_rows() {
   jq -c '
@@ -1557,6 +1555,8 @@ open_pr_linkage_rows() {
       | {issue: ., pr: $pr.number,
          stage: (if any($pr.labels[]?.name; . == "loom:operator" or . == "loom:blocked") then "held"
                  elif any($pr.labels[]?.name; . == "loom:pr") then "approved"
+                 elif any($pr.labels[]?.name; . == "loom:treating") then "fix in progress"
+                 elif any($pr.labels[]?.name; . == "loom:changes-requested") then "changes requested"
                  elif any($pr.labels[]?.name; . == "loom:review-requested") then "in review"
                  elif ($pr.isDraft // false) then "draft"
                  else "unlabeled" end)} ]
@@ -1899,26 +1899,14 @@ render_plan_body() {
     "| Active epics | $(count "$epics") |")"
 }
 
-# #13909 stamp-on-write, part 1: the generated region's FIRST line is a
-# generated-at stamp in this exact fixed shape (see the "#13909 stamp-on-write"
-# note above Step 3's code). Called ONLY by the splice step at the bottom of
-# update_work_plan() — part 2 below is why it must never be called from
-# render_plan_body().
+```
+
+Load the plan update and provenance functions in the same shell.
+
+```bash
+# #13909: the first line of a candidate region uses this fixed stamp shape.
 plan_stamp_line() {
   printf '_Generated: %s (snapshot; compare against live labels)_' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-
-# #13909 stamp-on-write, part 2: strip that stamp line from a committed plan
-# body so update_work_plan()'s equality test compares ONLY label-derived
-# content. Applied to old_body alone — new_body comes straight from
-# render_plan_body() and never carries a stamp. The line-1 match is
-# conditional, never an unconditional `1d`: a region with no stamp (written
-# before #13909, or the empty first-ever region) passes through byte-identical
-# and still compares equal. The splice writes the stamp directly on line 1
-# with no blank line after it — exactly `stamp\n` + body — so one conditional
-# delete is the whole normalization.
-strip_plan_stamp() {
-  sed -e '1{/^_Generated: .* (snapshot; compare against live labels)_$/d;}'
 }
 
 # #14259 FILE-BACKED RECEIPT: the two WORK_PLAN_* globals below are process-local
@@ -1938,7 +1926,8 @@ strip_plan_stamp() {
 
 # Record outcome $1 (the classification) in the global AND, through the verb,
 # the receipt file. The render hash is read from the global update_work_plan()
-# set earlier in the same call.
+# set earlier in the same call. Never called with `written`: the splice verb
+# records that outcome itself, and `record` refuses it (#17358).
 record_work_plan_receipt() {
   WORK_PLAN_RECEIPT="$1"
   loom-daemon guide work-plan-receipt record --docs-worktree "$DOCS_WT" \
@@ -1969,25 +1958,17 @@ update_work_plan() {
   # variable-built `$DOCS_WT` path is denied by the default guard.)
   loom-daemon guide work-plan-receipt reset --docs-worktree "$DOCS_WT" 2>/dev/null || true
 
-  # Change detection: compare the freshly-rendered body against the body already
-  # committed between the markers. No gitignored side-car (which resets to "" on
-  # every fresh checkout) — the committed file IS the state.
-  #
-  # #5413 BUG, DO NOT REINTRODUCE: this used to hash the bare concatenation
-  # `${urgent}${ready}${proposed}${epics}` and compare it to a hash of
-  # `sed -n '/start/,/end/p' WORK_PLAN.md` — bullet lines with no headings vs. a
-  # file region *with* marker lines, headings and blurbs. Those two strings are
-  # different by construction, so the hashes could never be equal, the "skip"
-  # branch was dead code, and every tick unconditionally rewrote the file.
-  # Comparing the SAME rendered text on both sides is what makes the skip real;
-  # a hash buys nothing here, so compare the strings directly.
-  local new_body old_body stamp
+  local new_body stamp spliced_region splice_result
   new_body="$(render_plan_body)"
-  # #14204 RECEIPT: fingerprint the rendered body once, up front, so EVERY
-  # outcome below carries the same content hash into Step 5's `WORK_PLAN
-  # check:` PR-body line — including the ones that refuse to write. Same
+  # #14204 RECEIPT: fingerprint the rendered body once, up front, so every
+  # outcome below that does NOT write — current, debounced,
+  # provenance-refused, inventory-unreadable, write-failed — carries the same
+  # content hash into Step 5's `WORK_PLAN check:` PR-body line. Same
   # portability fallback the park-record hash uses (sha256sum on Linux,
   # shasum on macOS). Deliberately NOT local: it must survive into Step 5.
+  # #17358: this is NOT the hash of a written plan. That one belongs to the
+  # splice verb, which derives it from the body it wrote; on a successful
+  # write the verb's value replaces this one below.
   WORK_PLAN_RENDER_HASH="$(printf '%s\n' "$new_body" | { sha256sum 2>/dev/null || shasum -a 256; } 2>/dev/null | cut -c1-12)"
   # #14785: an unreadable open-PR inventory means the Ready filter above is
   # unsubstantiated — refuse to rewrite the plan over it. The last good plan
@@ -2000,19 +1981,19 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: open-PR inventory unreadable — preserving the last good plan (#14785)." >&2
     return 1
   fi
-  # `sed '1d;$d'` drops the two marker lines, leaving only the generated region;
-  # `strip_plan_stamp` (#13909) then drops the region's generated-at stamp line
-  # so the comparison below sees ONLY label-derived content on both sides.
-  # new_body needs no such filter — render_plan_body() never emits a stamp, and
-  # if it ever did, the equality test below would go permanently false and
-  # every tick would rewrite the file (the #5413 dead-skip bug, replayed as one
-  # stamp-only docs PR per debounce window).
-  old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-    "$DOCS_WT/WORK_PLAN.md" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
-  if [ "$new_body" = "$old_body" ]; then
+  # Compare the candidate after Git conversion with the committed region
+  # before debounce. The preview stages it privately and leaves the live
+  # plan in place. A current result restores the committed region if a
+  # previous attempt left a superseded render in this worktree.
+  stamp="$(plan_stamp_line)"
+  spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
+  if ! splice_result="$(splice_plan_body "$spliced_region" --check)"; then
+    record_work_plan_receipt "write-failed"
+    return 1
+  fi
+  if [ "$splice_result" = current ]; then
     record_work_plan_receipt "current"
-    echo "WORK_PLAN.md is current (no label changes detected)."
+    echo "WORK_PLAN.md is current after Git conversion."
     return 1
   fi
 
@@ -2034,13 +2015,21 @@ update_work_plan() {
   # same config-read pattern and env > config > default precedence as
   # `update_work_log()`'s `workLogDebounceSecs` above (see its #6327 note).
   local debounce_secs last_merged_epoch now_epoch elapsed
-  debounce_secs="${LOOM_WORK_PLAN_DEBOUNCE_SECS:-$(jq -r '.guide.docsMaintenance.workPlanDebounceSecs // 3600' .loom/config.json 2>/dev/null)}"
-  [ -n "$debounce_secs" ] || debounce_secs=3600
+  debounce_secs="${LOOM_WORK_PLAN_DEBOUNCE_SECS:-$(jq -r '.guide.docsMaintenance.workPlanDebounceSecs // 86400' .loom/config.json 2>/dev/null)}"
+  [ -n "$debounce_secs" ] || debounce_secs=86400
   last_merged_epoch="$(last_work_plan_write_epoch)"
   now_epoch="${LOOM_WORK_PLAN_DEBOUNCE_NOW:-$(date -u +%s)}"
   elapsed=$(( now_epoch - last_merged_epoch ))
 
-  if [ "$last_merged_epoch" -gt 0 ] && [ "$elapsed" -lt "$debounce_secs" ]; then
+  # A tick that already wrote WORK_LOG.md (Step 2) files a docs PR regardless,
+  # so the plan rides along instead of needing its own PR later. Read from the
+  # worktree, not a shell variable: Steps 2 and 3 may be separate shells.
+  # Exit 1 means "differs"; any other failure is a git error, not a pending write.
+  local work_log_pending=0
+  git -C "$DOCS_WT" diff --quiet HEAD -- WORK_LOG.md 2>/dev/null
+  [ "$?" -eq 1 ] && work_log_pending=1
+
+  if [ "$work_log_pending" -eq 0 ] && [ "$last_merged_epoch" -gt 0 ] && [ "$elapsed" -lt "$debounce_secs" ]; then
     record_work_plan_receipt "debounced (elapsed ${elapsed}s < window ${debounce_secs}s)"
     echo "WORK_PLAN.md differs, but only ${elapsed}s since WORK_PLAN.md was last written by a merged docs-maintenance PR (< ${debounce_secs}s debounce) — suppressing this tick's rewrite."
     return 1
@@ -2057,38 +2046,20 @@ update_work_plan() {
     return 1
   fi
 
-  # Replace ONLY the text between the markers in "$DOCS_WT/WORK_PLAN.md" with
-  # $new_body (keep both marker lines, and everything outside them, untouched).
-  # Both sides above are `$(...)`-captured, so trailing newlines are stripped on
-  # both — only the internal structure has to match.
-  #
-  # #13909 stamp-on-write: the spliced region's FIRST line is a fresh
-  # "$(plan_stamp_line)", directly above $new_body's first line with NO blank
-  # line between (strip_plan_stamp's shape contract). This is the ONLY place a
-  # stamp is ever written, and it runs only after BOTH gates above passed:
-  #   stamp="$(plan_stamp_line)"
-  #   spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
-  # A no-change tick never reaches here, so the committed stamp is never
-  # refreshed in place and no PR's only diff can be a timestamp; a
-  # debounce-suppressed tick reaches it even less. Never hand-write the stamp
-  # either — a hand-written timestamp freezes at typing time and then asserts
-  # a specific wrong time; it appears only on the next genuine generation.
-  #
-  # #13923 SCRATCH DISCIPLINE: splice via `splice_plan_body`, which hands the
-  # body to `loom-daemon guide work-plan-splice` — the verb stages its scratch
-  # inside the docs worktree and replaces the region atomically. NEVER stage
-  # the body or the spliced file at a literal repo-independent path
-  # (`/tmp/body.md`, `/tmp/plan.new`): sibling repos' ticks share /tmp, and a
-  # tick whose own write was denied then consumes another repo's stale file.
-  # Never read a scratch file this tick did not write. (#15219: the splice
-  # lives in the verb precisely because the inline mktemp/rm/redirect shapes
-  # were denied by the default guard before they could execute.)
-  # A failed splice must not leave a stale receipt implying a write happened;
-  # classify it too (#14204).
-  stamp="$(plan_stamp_line)"
-  splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")" || { record_work_plan_receipt "write-failed"; return 1; }
-
-  record_work_plan_receipt "written"
+  # Publish the stamped region only after both gates pass. The native
+  # splice stages through a private index and records its own `written`
+  # receipt from the staged blob's stamp-free hash (#17358).
+  if ! splice_result="$(splice_plan_body "$spliced_region")"; then
+    record_work_plan_receipt "write-failed"
+    return 1
+  fi
+  if [ "$splice_result" = current ]; then
+    record_work_plan_receipt "current"
+    echo "WORK_PLAN.md is current after Git conversion."
+    return 1
+  fi
+  WORK_PLAN_RENDER_HASH="$splice_result"
+  WORK_PLAN_RECEIPT="written"
 
   return 0
 }
@@ -2195,9 +2166,14 @@ verify_plan_provenance() {
 # the awk splice semantics it replaces live in the verb
 # (loom-daemon/src/cli/guide_work_plan.rs) — #15219 moved it out of the pasted
 # block because its inline mktemp/rm/redirect shapes were denied by the
-# default guard before execution.
+# default guard before execution. #17358: the verb also records the `written`
+# receipt, with a render hash it derives from the body it wrote, and prints
+# that hash on stdout. With --if-changed it prints `current` for a
+# stamp-free match with HEAD. Pass --check to preview a prospective change.
 splice_plan_body() {
-  printf '%s\n' "$1" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT"
+  local region="$1"
+  shift
+  printf '%s\n' "$region" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT" --if-changed "$@"
 }
 ```
 
@@ -2208,23 +2184,25 @@ comparison mismatches until the file catches up). Adding a section means editing
 `render_plan_body` **and** the committed file in the same change.
 
 **Receipt (#14204, file-backed by #14259).** `update_work_plan()` records its
-outcome and render hash in `$DOCS_WT/.loom-work-plan-receipt` through
-`record_work_plan_receipt`. Step 5 reads the file’s `receipt=` and
-`render_hash=` lines, including when both steps run in the same shell.
+outcome and render hash in `$DOCS_WT/.loom-work-plan-receipt`. Step 5 reads
+the file’s `receipt=` and `render_hash=` lines, including when both steps run
+in the same shell.
 The file itself is owned by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
-the verb's `record` / `read` / `reset` subcommands with the literal
+the verb's `record` (every outcome but `written`) / `read` / `reset`
+subcommands with the literal
 `--docs-worktree` path, because the inline `rm` and `>` shapes on the
 variable-built `$DOCS_WT` path are denied by the default guard before they
 execute. `WORK_PLAN_RECEIPT` is the
 outcome classification: `written`, `current`, `debounced (elapsed <X>s <
 window <Y>s)`, `provenance-refused`, `inventory-unreadable` (#14785: the
 open-PR inventory read failed, so the render's Ready filter is
-unsubstantiated and the last good plan is preserved), or `write-failed` (a
-splice that failed —
+unsubstantiated and the last good plan is preserved), or `write-failed` (the
+plan region could not be read for comparison or the splice failed —
 leaving a stale value there would read as a write that never happened).
 `WORK_PLAN_RENDER_HASH` is the first 12 hex of the rendered body's sha256, so
-the PR body can identify *which* render an outcome refers to. The function
-resets the file on entry, before any early return (the `skipDocs` one
+the PR body can identify *which* render an outcome refers to. For every
+outcome but `written` the prompt computes it, in `update_work_plan()`. The
+function resets the file on entry, before any early return (the `skipDocs` one
 included), so a previous tick's file can never be read as this tick's outcome;
 the file is never staged (staging is by exact path, and the docs worktree reset
 removes it). Initialize `WORK_PLAN_RECEIPT="NOT RUN"` before calling the
@@ -2232,6 +2210,35 @@ function. If Step 5 cannot read an outcome from the file, it renders
 `NOT RUN` with render hash `none`. A recorded outcome with a missing hash
 also uses `none`. The PR body reports WORK_PLAN’s status only on its
 `WORK_PLAN check:` line (see Step 5).
+
+**The `written` receipt comes from the write, never from the prompt
+(#17358).** `update_work_plan()` used to hash the rendered body in inline
+shell and hand the result to `work-plan-receipt record`, which persisted
+whatever it was given. A tick that hashed the text between the markers
+instead — its `_Generated:` stamp included — still published a syntactically
+valid receipt, and Judge's #15220 gate, which strips the stamp, did not
+reproduce the hash: a correct docs PR paid a full review. So the write is now
+the only producer of that outcome. `loom-daemon guide work-plan-splice`
+derives the hash from the plan body it wrote — the leading stamp removed if
+line 1 carries one, interior blank lines kept, trailing newlines normalized
+to one, first 12 lowercase hex of the sha256 — records `receipt=written`
+itself and prints the hash, which `update_work_plan()` captures into
+`WORK_PLAN_RENDER_HASH`. Two renders of one body with different stamps
+therefore hash alike, exactly as the gate computes it.
+`work-plan-receipt record` refuses `written`, so a caller-supplied hash of
+the stamped region can no longer be published as the hash of a successful
+write. The verb clears any earlier receipt before it writes, writes the
+plan, derives the hash from the staged result and records the receipt only
+if that succeeds. With `--if-changed` it compares the staged region with HEAD
+using Step 5's stamp-free comparison. A match keeps the committed generated
+region and its stamp, restoring that region when an earlier render is still
+in the worktree. The caller records `current` with its original render hash.
+The `--check` pass also reports prospective changes before the caller runs
+debounce and provenance. A failure restores the previous plan. A refused
+splice, a region whose hash cannot be derived (markers missing, duplicated,
+unordered or not alone on their lines) or a failed write leaves no `written`
+receipt — fresh or stale — and is classified `write-failed`. Every other
+outcome is still classified and hashed by `update_work_plan()` as before.
 
 ### Step 4: Check README.md Staleness
 
@@ -2379,11 +2386,10 @@ spell out inline; none was dropped):
    discarded, lock released, no PR).
 4. Nothing staged: prints `No document changes to commit.` and stops.
 5. Step 3 bypass check (#16079): if the staged diff changes `WORK_PLAN.md`'s
-   `guide:plan-body` region with no `.loom-work-plan-receipt` (or makes a
-   stamp-only edit to the region, matching the #15220 gate), the verb fails
-   closed — exits non-zero, discards the staged diff, releases the lock, and
-   opens no PR — telling you to run Step 3's `update_work_plan()` instead of
-   hand-editing the region.
+   `guide:plan-body` region without a matching `written` receipt, or makes a
+   stamp-only edit to the region (#15220), the verb discards the staged diff,
+   releases the lock, and exits before opening a PR. Regenerate the region
+   through Step 3's `update_work_plan()`.
 6. Pool pressure (#6135, Step 4b): at or above the threshold inside the
    max-defer ceiling, discards the diff, releases the lock and defers.
 7. Verifies write access to the docs worktree's repository, commits
@@ -2408,9 +2414,10 @@ sitting on the default branch.
 
 **The `WORK_PLAN check:` line (#14204) is the PR body's only plan-status
 claim.** `update_work_plan()` (Step 3) machine-records its outcome into
-`WORK_PLAN_RECEIPT` and fingerprints the rendered body into
-`WORK_PLAN_RENDER_HASH` (mirrored into `$DOCS_WT/.loom-work-plan-receipt`,
-#14259, which is where the verb reads it); the verb renders them verbatim as
+`WORK_PLAN_RECEIPT` and its render hash into `WORK_PLAN_RENDER_HASH` — for a
+written plan both come from the splice verb, which derives the hash from the
+body it wrote (#17358) — mirrored into `$DOCS_WT/.loom-work-plan-receipt`,
+#14259, which is where the verb reads it; the verb renders them verbatim as
 `- **WORK_PLAN check**: <receipt> (render-hash <hash>, <UTC time>)`. A tick
 that never ran Step 3's check renders `NOT RUN` — visible, not silent — and
 a debounced or provenance-refused tick says so by classification, with the
@@ -2528,8 +2535,9 @@ green by the tick that opened it. The repo that installs the integrity check
   requires `render_plan_body`'s output and the committed marker region to be
   comparable byte-for-byte (see the #5413 bug note in Step 3)
 - **A WORK_PLAN diff must also survive `LOOM_WORK_PLAN_DEBOUNCE_SECS` (default
-  1h) since WORK_PLAN.md was last actually WRITTEN by a merged docs-maintenance
-  PR before it is written again** (#5890, refined by #5929 to anchor on a PR
+  24h) since WORK_PLAN.md was last actually WRITTEN by a merged docs-maintenance
+  PR before it is written again, unless this tick is already publishing
+  WORK_LOG.md** (#5890, refined by #5929 to anchor on a PR
   that touched WORK_PLAN.md specifically, not any docs-maintenance PR
   regardless of content) — otherwise a rapidly bouncing
   `loom:building`/`loom:issue` transition on any issue (Builder-claim ->
@@ -2543,8 +2551,11 @@ green by the tick that opened it. The repo that installs the integrity check
   machine-recorded `WORK_PLAN check:` receipt line** (#14204) —
   `update_work_plan()` (Step 3) classifies its own outcome into
   `WORK_PLAN_RECEIPT` (written / current / debounced / provenance-refused /
-  write-failed) and hashes the rendered body into `WORK_PLAN_RENDER_HASH`;
-  mirrors both into `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
+  write-failed); for a written plan the splice verb records `written` with
+  the hash it derives from the body it wrote (#17358), and for every other
+  outcome the prompt hashes the rendered body into
+  `WORK_PLAN_RENDER_HASH` and records it through the verb;
+  both land in `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
   Step 5 split across shell invocations still renders them; Step 5 renders
   those verbatim. Never free-text a claim like "WORK_PLAN.md is
   unchanged/current" anywhere else in the body, and never reintroduce a fixed
@@ -2563,12 +2574,11 @@ green by the tick that opened it. The repo that installs the integrity check
   finds one** (#6133) — WORK_LOG is append-only/event-driven (unlike
   WORK_PLAN's periodic full-regenerate), so the gate combines two knobs
   instead of pure elapsed time: a delta writes IMMEDIATELY once it reaches
-  `LOOM_WORK_LOG_MIN_ENTRIES` (default 5 combined new-PR-plus-closed-issue
-  entries — the "no starvation" guarantee for a large accumulated delta),
-  and otherwise waits for `LOOM_WORK_LOG_DEBOUNCE_SECS` (default 1800 = 30
-  min — shorter than WORK_PLAN's 3600s default because an unrecorded
-  merge/close event is a worse staleness trade than WORK_PLAN's
-  stale-tolerant backlog snapshot) since WORK_LOG.md was last actually
+  `LOOM_WORK_LOG_MIN_ENTRIES` (default 1000 combined new-PR-plus-closed-issue
+  entries — a backstop for an extraordinary burst, not a routine trigger),
+  and otherwise waits for `LOOM_WORK_LOG_DEBOUNCE_SECS` (default 86400 = 24h,
+  the same as WORK_PLAN's, for about one docs PR per repo per day) since
+  WORK_LOG.md was last actually
   WRITTEN by a merged docs-maintenance PR, anchored via
   `last_work_log_write_epoch()` the same way `last_work_plan_write_epoch()`
   anchors WORK_PLAN's clock (filtered to merges whose changed files include

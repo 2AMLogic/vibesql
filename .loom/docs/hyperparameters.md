@@ -48,7 +48,7 @@ below. Types/ranges are strict **on this surface** (see Validation).
 | Group | Key | Default | Range | Governs | Legacy home | Single-knob env |
 |---|---|---|---|---|---|---|
 | `dispatch` | `tickIntervalSecs` | 60 | 5–3600 | Work-finder tick cadence | `autonomous.workFinder.intervalSecs` | `LOOM_WORK_FINDER_INTERVAL_SECS` |
-| `dispatch` | `maxConcurrent` | 3 | 1–256 | Sweep concurrency cap: the only admission cap, nothing lowers it (#12406). Hot-applies | `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` |
+| `dispatch` | `maxConcurrent` | 3 | 1–256 | The host's **one agent budget** (#17548): step dispatch and the role runner share every slot of it, and no slot is reserved for either. The only admission cap, nothing lowers it (#12406). Hot-applies to both dispatchers. See [One host budget](#one-host-budget-17548) | `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` |
 | `dispatch` | `itemWeightRedMain` | 50 | 1–1000000 (integer) | Step engine item draw (#11896): priority factor of a red-main fix in `weight = actionable × priority × age`. Read per tick by the draw (`step_dispatch/item_draw.rs`) | — | — |
 | `dispatch` | `itemWeightVeryImportant` | 8 | 1–1000000 (integer) | Item-draw priority factor of `loom:very-important`, after the very-important cap (#11896) | — | — |
 | `dispatch` | `itemWeightImportant` | 3 | 1–1000000 (integer) | Item-draw priority factor of `loom:important` (#11896) | — | — |
@@ -62,7 +62,7 @@ below. Types/ranges are strict **on this surface** (see Validation).
 | `rework` | `buildBackoffLow` | 25 | 0–100000, `< high` | Per-repo PR-debt level that releases it | `autonomous.workFinder.buildBackoff.low` | — |
 | `rework` | `noChangePassesPerHead` | 3 | 1–100 (integer) | The per-head bound on review re-dispatch (#15967): the most no-change review passes (a Judge pass without a verdict, a Doctor pass without a change) one PR head gets before the PR is held for the operator with `loom:operator`. Read at every release and reap; the windowed Judge backstop (#11855) is unchanged beside it. See [The per-head bound](#the-per-head-bound-15967). Hot-applies | — | — |
 | `rework` | `reviewLaneParkHolds` | 5 | 2–100 (integer) | The repo-level breaker over those holds (#15971): the most open PRs held for one repo-level cause (an equal `ci=` token on their hold records) a red `main`'s review lane tolerates before the repo's Judge and Doctor steps are parked and one operator item names the cause. Read at every step gather (`step_dispatch/review_lane_park.rs`). See [The repo-level breaker](#the-repo-level-breaker-15971). Hot-applies | — | — |
-| `rework` | `reviewThrashHeads` | 5 | 2–100 (integer) | The multi-reviewer thrash bound (#17167): the most consecutive reviewed heads of a Champion-held PR that may each draw a blocking verdict (the Judge, the independent second review or a ratification key) before Doctor is stopped on it and the PR is parked for the operator through the Doctor-cycle-cap record, with a per-reviewer, per-head table. Read at every step gather and every Doctor queue (`champion_hold/review_thrash.rs`). See [The multi-reviewer thrash bound](#the-multi-reviewer-thrash-bound-17167). Hot-applies | — | — |
+| `rework` | `reviewThrashHeads` | 5 | 2–100 (integer) | The multi-reviewer thrash bound (#17167): the most consecutive reviewed heads of a Champion-held PR that may each draw a blocking verdict (the Judge, the independent second review or a ratification key) before Doctor is stopped on it and the PR is parked for the operator through the Doctor-cycle-cap record, with a per-reviewer, per-head table. Read at every step gather and every Doctor queue (`champion_hold/review_thrash.rs`). One more Doctor pass past it needs an operator's cycle grant ([One more cycle by grant](#one-more-cycle-by-grant-17447)). See [The multi-reviewer thrash bound](#the-multi-reviewer-thrash-bound-17167). Hot-applies | — | — |
 | `champion` | `prSlice` | 10 | 1–1000 | PR rows Champion handles before the promotion pass (#10753) | — | `LOOM_CHAMPION_PR_SLICE` |
 | `champion` | `promotionSlice` | 3 | 1–100 | Fresh promotion verdicts per pause while PR rows remain | — | `LOOM_CHAMPION_PROMOTION_SLICE` |
 | `champion` | `tier2Cap` | 2 | 0–100 (0 disables) | No-level promotions per repo per pass (old Tier 2 cap, mapped by population #11512) | — | `LOOM_CHAMPION_TIER2_CAP` |
@@ -232,6 +232,41 @@ survives the fresh hold notice a new head gets, and a blocking verdict on that
 new head parks the PR again. The rule and its record are specified in the
 sweep's execution model, `sweep-execution-model.md`, under "Doctor-cycle cap".
 
+#### One more cycle by grant (#17447)
+
+The bound (and the Doctor-cycle cap beside it) is lifted for exactly one
+Doctor pass by an **operator's cycle grant** — never by a knob. The
+authority, syntax and lifecycle are in `label-state-machine.md` → "The
+operator's one-cycle Doctor grant": a PR comment by a human operator whose
+first line is `<!-- loom:doctor-cycle-grant head=<sha> -->` and whose rest is
+the scope. What matters for this surface:
+
+- **Scope.** The grant narrows one pass: its scope travels to the Doctor
+  session in its prompt and is the only thing the grant carries. It lifts
+  no hold, no review requirement and no merge gate, and it never widens a
+  gate: a frozen PR or an independently held one is ineligible with a
+  current grant.
+- **Consumption.** The step engine admits the pass only at the granted head
+  and only while the grant stands; the spawn that holds the PR's Doctor
+  lease reserves it before launch. A confirmed pre-launch failure cancels
+  the receipt and restores the prior routing. Once Doctor starts, the
+  receipt spends the grant across ticks, hosts and restarts. It does not touch the
+  bound's count: the produced head is a reviewed head like any other.
+- **Expiration.** Unconsumed, the grant expires when the head moves off the
+  granted one or a newer grant stands; nothing is written and the bound
+  holds as before. `reviewThrashHeads` itself is not changed, reset or
+  consulted by a grant.
+- **Interaction with both caps.** A grant admits one pass past whichever
+  cap stopped Doctor. After the pass, a blocking verdict on the produced
+  head re-parks the PR under the ordinary rules: the bound fires again when
+  the streak is still `reviewThrashHeads` long (the oldest blocked head
+  having scrolled out, a single blocked produced head is enough) and posts
+  its record, and for a Doctor-cycle cap with no streak the step gather
+  posts the cap record instead. The sweep's distinct-defect grace cycle
+  (`sweep-execution-model.md`) and Champion's forward-progress grants are
+  separate authorities: neither consumes, extends nor is counted by a
+  grant, and a granted pass is not a sweep cycle.
+
 ### Role-runner knobs (`autonomous.roleRunner.*`)
 
 These are not hyperparameter-surface fields: they live under `autonomous.roleRunner`
@@ -243,18 +278,48 @@ semantics, is in [`daemon-reference.md`](daemon-reference.md) (search for
 | Key | Default | Governs |
 |---|---|---|
 | `enabled` | `false` | Periodic standalone support-role runner on/off (#4015) |
-| `maxConcurrent` | the 7 interval-default roles | Host-wide ceiling on concurrently-running role agents (#6102) |
-| `roleMaxConcurrent` | `max(1, maxConcurrent / 2)` per role | Per-role budget under the ceiling (#9391) |
-| `eventTriggers.enabled` | `false` | Event-driven curator/auditor/guide launches instead of every interval (#10816) |
+| `maxConcurrent` | — | **Retired (#17548), accepted and ignored.** Role runs take their slots from the host's one budget, `dispatch.maxConcurrent`; the daemon warns once per process per knob while the key or `LOOM_ROLE_RUNNER_MAX_CONCURRENT` is set |
+| `roleMaxConcurrent` | `max(1, maxConcurrent / 2)` per role — **1** at the fallback ceiling of 3 | Per-role budget under the host budget (#9391): it bounds runs of one role, on top of the budget every agent shares |
+| `eventTriggers.enabled` | `false` | Event-driven auditor/guide launches instead of every interval (#10816). Curator is not gated: it runs as a step (#11911) |
 | `eventTriggers.maxQuietSecs` | 86400 | A gated role that has not launched in this long launches anyway |
-| `demandWidth.enabled` | `true` | Demand-weighted role admission (#9392); `false` restores Phase 1 admission |
-| `demandWidth.perRun` | 3 | Queued PRs per role run in the PR-role width |
-| `demandWidth.max` | 4 | Upper clamp on judge, doctor and champion width (still capped by the role budget) |
-| `demandWidth.reserve` / `nonPrFloor` | `true` / 1 | Champion-first ceiling reservation, and the slots it always leaves for non-PR roles |
-| `demandWidth.laneK` / `perRepoCap` / `doctorMaxPerRepo` | 10 / 3 / `perRepoCap` | Per-repository judge and doctor lanes (#10630, #10632) |
-| `demandWidth.staleSecs` | 1800 | Demand-ledger entries older than this are stale (unobserved axis) |
 
-`eventTriggers` and `demandWidth` change how many role records are written; see
+`demandWidth` (demand-weighted width, the Champion-first reservation and the
+per-repository judge / doctor lanes) is retired (#17748): a config that still
+sets it is warned about once per key and otherwise ignored.
+
+### One host budget (#17548)
+
+Step dispatch and the role runner admit from **one ceiling**: this surface's
+`dispatch.maxConcurrent`, by the precedence below, with the compiled fallback
+of **3**. There is no role-runner ceiling and no new key.
+
+- **What counts against it.** Every agent the daemon runs: a step counts live
+  from its registry (a run adopted from the journal at startup included, before
+  the first step tick), a step spawn holds its slot from its admission until
+  its claim lands or fails, and a role run holds its slot for the run's
+  lifetime (a roll-resumed run rejoins unbounded and still counts).
+- **No reservation.** No slot is held back from steps for roles. Under a
+  sustained step backlog the steps may fill every slot, at a ceiling of one
+  included; a role is refused while the budget is full and is admitted once a
+  slot frees. If telemetry later shows roles starved, a role reservation is a
+  separate follow-up.
+- **One lock.** A step and a role racing for the last slot admit at most one
+  of them, in either order, across the daemon's managed workspaces and
+  whatever a tick's earlier count said.
+- **Live for both.** The step tick and every role loop re-read the ceiling
+  from the daemon's **primary workspace**, so a committed edit reaches both
+  without a restart. A lower cap leaves running agents alone and refuses new
+  admissions until occupancy falls below it. While `LOOM_WORK_FINDER_MAX_CONCURRENT`
+  is set it wins and a config edit changes nothing (restart-only, as always).
+- **The log line.** `host_budget: one host budget = N` once at startup and
+  once per change of `N`; a tick that reads the same value prints nothing.
+- **Retired knobs.** `autonomous.roleRunner.maxConcurrent` and
+  `LOOM_ROLE_RUNNER_MAX_CONCURRENT` are accepted and ignored, whatever their
+  value: the daemon starts, warns once per knob per process, and neither knob
+  affects admission. `autonomous.roleRunner.roleMaxConcurrent` still limits its
+  own role.
+
+`eventTriggers` changes how many role records are written; see
 [`telemetry-kind-pick-decision.md`](telemetry-kind-pick-decision.md).
 
 ## Precedence
@@ -273,7 +338,8 @@ single-knob env var                      (one-off operator override, one run)
 
 Notes:
 
-- Tranche-1 fields **hot-apply** (#9768): `maxConcurrent`, the item-draw
+- Tranche-1 fields **hot-apply** (#9768): `maxConcurrent` (to step dispatch
+  and the role runner alike, #17548), the item-draw
   knobs (#12185), idle exit, and the backoff pair re-read config every tick,
   the lease TTL re-resolves
   from the layer on every lease check, `noChangePassesPerHead` (#15967)

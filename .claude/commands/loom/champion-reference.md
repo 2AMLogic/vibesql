@@ -264,7 +264,7 @@ gh pr view "$PR_NUMBER" --comments
 | Same defect **re-litigated**, comparison **ambiguous**, only one rejection exists, or the chain is no longer converging | **Keep parked** | Comment the *specific* human judgment needed, guarded by a `<!-- champion:capped-pr-parked:<latest-rejection-comment-id> -->` marker (id copied verbatim, never a head SHA; informational — suppression never matches its spelling); suppression is a single key-spelling-tolerant episode check — skip when any park marker is at or after the latest rejection's edit time, so an edited rejection starts a fresh episode and gets a fresh verdict, and skip on any park marker at all when the thread holds no Judge rejection (`none` key, #13880) — keeping the 10-minute cron from re-posting per tick; change no labels |
 | The **approach** (not the implementation) is the problem — repeated design rejections, superseded premise | **Recommend closing, route to the operator** | Comment with `<!-- champion:capped-pr-close-recommended -->` and add `loom:operator` (keeping `loom:blocked`); **do not close the PR** — Champion routes, the human decides |
 
-**Rationale**: This is the *same* forward-progress mechanism as the sweep's in-sweep distinct-defect grace cycle (`sweep.md` → "Doctor-cycle cap"), applied at a different decision point — periodically, post-mortem, with the complete history rather than the dying sweep's local context. There is **no hard grant cap**: repeat grants are allowed as long as each new rejection shows fresh progress, because the anti-thrash guarantee comes from re-applying the test every round, not from a counter. Nor is there a double-grant path: a PR only reaches `loom:blocked` after the sweep-side single-use exception was consumed or was not applicable.
+**Rationale**: This is the *same* forward-progress mechanism as the sweep's in-sweep distinct-defect grace cycle ([Doctor-cycle cap](sweep-execution-model.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668)), applied at a different decision point — periodically, post-mortem, with the complete history rather than the dying sweep's local context. There is **no hard grant cap**: repeat grants are allowed as long as each new rejection shows fresh progress, because the anti-thrash guarantee comes from re-applying the test every round, not from a counter. Nor is there a double-grant path: a PR only reaches `loom:blocked` after the sweep-side single-use exception was consumed or was not applicable.
 
 **Entry guards**: the label pair alone is not proof of a cap block. Skip PRs also carrying `loom:operator`, keep parked any PR whose history shows no cap block (fewer than two Judge rejections, no `doctor cycle exhausted` line), and never grant over an explicit human hold (`hold until` / `wait until` / `defer` / `not before` / `do not start` phrasing — the sweep's explicit-hold convention).
 
@@ -605,8 +605,10 @@ tag `vX` (the title and `.loom/install-metadata.json` must both name `X`;
 `.loom/roles/<f>` maps to `defaults/roles/<f>` and `.agents/skills/<f>` to
 `defaults/.agents/skills/<f>`, #13665). A differing byte, a removed or renamed
 file, a kept-set file with no upstream counterpart, a missing tag or a failed
-read holds as before. So does any changed file outside `.loom/`, `.claude/` and
-`.agents/skills/`. A merge-gate file (the daemon's `GATE` list: `champion*`,
+read holds as before (the reason says `tag ... not found upstream` for a tag
+the release source lacks and `tag ... lookup unresolved upstream` for a lookup
+that did not complete, #17470, with a sanitized failure summary). So does any changed file outside `.loom/`,
+`.claude/` and `.agents/skills/`. A merge-gate file (the daemon's `GATE` list: `champion*`,
 `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`, comment trust, `config.json`,
 #12945) is byte-checked like any kept-set file: a byte-identical one waives
 only when the tag is additionally a published, non-draft release upstream —
@@ -615,8 +617,10 @@ fail closed if the release cannot be read (operator ruling 2026-11-17,
 counterpart still holds, because the gate never waives a change to itself
 (#12945). Files under `.loom/scripts/tests/` are compared byte-for-byte rather
 than treated as gate paths (#13486). The same rule covers a Repo Skills bump PR (`Bump Repo Skills <from> -> <X.Y.Z>`, #13435)
-against the `rjwalters/repo` tag `vX.Y.Z`, mapped through that installer's copy lines; a bump that
-changes `.claude/settings.json` holds, and its gate paths still hold outright (the ruling
+against the tag `vX.Y.Z` of `2AMLogic/repo`, the canonical Repo Skills release
+source (#17470: fixed by the PR's kind, never taken from the PR's own text),
+mapped through that installer's copy lines; a bump that changes
+`.claude/settings.json` holds, and its gate paths still hold outright (the ruling
 concerns Loom's own gate). After a resync PR merges, Step 3b closes open
 resync PRs for lower versions as superseded. The pre-merge
 comment lists the tag and each file's SHA. See `champion-pr-merge.md`

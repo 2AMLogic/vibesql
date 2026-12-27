@@ -299,6 +299,10 @@ echo "Testing the merge-pr floor covers every fail-closed sub-subcommand (#8967)
 # tree-checks (#10026) is `open` BY CONSTRUCTION: _check_tree_checks only calls it when .loom/config.json
 # declares merge.treeChecks (opt-in), so no repo that has not opted in is gated on a daemon carrying it; an
 # opted-in repo on an older binary is refused (fail closed) and told to roll the host.
+# pre-merge-guards (#8191 orchestrator slice) is `open`: a binary without the verb, or one that
+# is dispatched and gives no result, hands the merge-ordering, version-policy and workflow-scope
+# guards back to their retained shell functions -- each of which already failed open on a fault
+# of its own -- so no merge is refused for a daemon one release behind.
 MERGE_PR_VERB_TABLE="verdict-contradiction closed 0.19.172
 required-checks open -
 tree-checks open -
@@ -320,7 +324,21 @@ merge-exec open -
 merge-route open -
 workflow-scope open -
 post-merge-cleanup open -
-release-hold open -"
+release-hold open -
+pre-merge-guards open -
+review-signal-guards open -
+merge-precondition open -"
+# review-signal-guards (#8191 slice) is `open` although the guards it runs
+# (loom-pr-guard, verdict-contradiction) are `closed`: a binary lacking the
+# verb is never dispatched — merge-pr.sh probes `merge-pr --help` and runs the
+# same three retained functions instead, each through its own verb and its own
+# floor — so the verb itself refuses nothing a host with an older daemon did
+# not already refuse, and it raises no floor.
+# merge-precondition (#8191 slice) is `open` for the same reason: a binary lacking
+# the verb is never dispatched (merge-pr.sh probes `merge-pr --help`), and the
+# retained shell steps it runs instead carry the required-context gate through
+# its own fail-open verb, so the verb raises no floor. Its forge-read failures
+# DO refuse, but only a binary that has the verb can report one.
 # post-merge-bookkeeping (#15714) is `open`: it runs only on a host with no
 # live daemon, after the merge, and a binary without the verb changes no
 # issue and names the manual remedy.

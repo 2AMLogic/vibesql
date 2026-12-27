@@ -96,6 +96,19 @@ A *lost executable bit alone never denies*: `hook-wiring.sh` runs that hook via
 deny means the script is genuinely absent from both `.loom/hooks/` and the
 machine-level checkout.
 
+A deny that says **"No generic command guard can run in this checkout"** comes
+from `guard-destructive.sh` itself: the hook is installed, but the Repo Skills
+guard is missing or incompatible and Loom's vendored copy is not there either
+(#17668). Run `.loom/scripts/resync-installed.sh` from a terminal to restore the
+vendored copy, and commit it if the repo tracks `.loom/hooks/`. If the file is
+there but unreadable, `chmod +r` it. If `.loom/hooks` is a link into a
+machine-level Loom install, resync changes nothing: that install is damaged.
+From the Loom source, run `install.sh --host --root DIR --channel NAME`, with the
+`link_root` and `channel` recorded in `.loom/install-metadata.json`. That installs
+the source's version and points the channel at it, or, when that same version is
+the damaged one, names the damaged files and what to do. Without `--channel` the
+checkout stays on the damaged version.
+
 **If you need the session back before you can repair it**, set the escape hatch
 in the environment and relaunch:
 
@@ -1065,7 +1078,36 @@ when the target PID matches (`NA` on daemons predating `--enable-stats` or
 non-daemon PIDs), and exits `4` if the PID changes mid-window. Compare
 `allocated_bytes` (live Rust heap) against `resident_bytes` and `anon_kb`;
 `retained_bytes` is decommitted virtual address space (`MADV_DONTNEED`), not
-resident RAM. The measurements and remaining live verification are in
+resident RAM.
+
+**The rest is glibc's arenas, and they are pinned at startup.** `#[global_allocator]`
+only moves Rust allocations to jemalloc; the C libraries the binary bundles
+(`libsqlite3-sys`, `zstd-sys`, `aws-lc-sys`, `ring`) still allocate through glibc
+malloc, which opens a 64 MiB arena per concurrently allocating thread and never
+shrinks one once its dynamic thresholds have ratcheted up. The `allocator:` line
+counts them as `heap_regions` / `heap_rss_kb` (resident bytes inside 64 MiB-aligned
+anonymous reservations) beside the `glibc_arena_max` / `glibc_trim_threshold_bytes`
+/ `glibc_mmap_threshold_bytes` policy the daemon applied before starting its
+runtime (`NA` on a daemon that predates the pin). So a daemon whose
+`allocated_bytes` is flat while `anon_kb` climbs is growing in the C libraries'
+arenas; check `heap_rss_kb` against that gap first.
+
+**Turn a capture into the issue's verdict.** `loom-daemon allocator-report` reads a
+probe TSV back, drops the daemon's first hour (`--warmup-secs`) from every median,
+and reports per-bucket medians and peaks of RSS, PSS and anonymous memory beside
+the paired jemalloc counters, the last-minus-first post-warm-up RSS median against
+a tolerance, and the RSS slope:
+
+```bash
+loom-daemon allocator-report /tmp/alloc-probe.tsv   # six hours, hourly buckets, 300 MiB
+```
+
+It exits `0` within tolerance and `6` over it. The samples in the first through
+last counting buckets must cover `--min-duration-secs`, with at least 50% coverage
+in each intervening bucket. A short or interrupted window, a PID change, or
+insufficient bucket coverage gives exit `3`. For a short paired capture
+of a young daemon, say `--warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800`.
+The measurements and remaining live verification are in
 [`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).
 
 ### A worktree vanished mid-session — who removed it? (#5950)
@@ -2842,7 +2884,9 @@ scope parented to the user manager, not to `loom-daemon` — so it keeps running
 and drawing on the token pool with no forge-visible owner even after the
 daemon reports a clean stop (the 2026-08-13 `loom-worker-2` incident: role
 agents kept running after `systemctl --user stop loom-daemon` reported
-success).
+success). Since #16272 the Codex, tier-3 and native-harness (OpenCode / Pi /
+Kimi) launchers also request per-worker scopes, so their scoped workers can
+likewise outlive the dispatcher.
 
 If you are draining a host — for maintenance, cost, or an exhausted token
 pool — and actually need every Loom-spawned process gone, run:
@@ -2852,12 +2896,11 @@ pool — and actually need every Loom-spawned process gone, run:
 ./.loom/scripts/cli/loom-daemon-quiesce.sh --dry-run     # preview every target first
 ```
 
-This works the same way on launchd and systemd, and is the only mechanism
-that reaches a `systemd-run --user --scope`-wrapped agent (enumerated by its
-predictable `loom-agent-*.scope` name, grouped under `loom-agents.slice`) or a
-launchd-reparented one (matched by `claude`/`claude-wrapper.sh -p /loom:*` on
-the process table, the same shape as this section's own `pstree`/`ps` recipe
-above). See [`daemon-reference.md` → "Fleet quiesce"](daemon-reference.md#fleet-quiesce--stopping-the-daemon-is-not-a-fleet-stop-6129)
+On systemd, quiesce selects active scopes by their `loom-agent-*.scope` name or
+their exact `Loom agent` description. The description identifies workers whose
+unit name was assigned by systemd. On launchd, quiesce finds reparented workers
+by matching `claude` or `claude-wrapper.sh` with `-p /loom:*` in the process
+table. See [`daemon-reference.md` → "Fleet quiesce"](daemon-reference.md#fleet-quiesce--stopping-the-daemon-is-not-a-fleet-stop-6129)
 for the full mechanism and the `SuccessExitStatus=`/`failed`-vs-`inactive` fix
 that shipped alongside it.
 
@@ -3188,10 +3231,12 @@ This is a **detect → fix** pair:
   no longer conflict on `git merge`/`git pull`; the file is fully re-derived by the
   next resync regardless of which side "wins" (#4528). One guard exception
   (#4041): the vendored generic guard `hooks/guard-destructive-generic.sh` is
-  **not** resynced (and any stale copy is removed) in a repo where the canonical
-  Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`, carrying the
-  rjwalters/repo#29 fix) is installed — the `guard-destructive.sh` dispatcher
-  defers to the canonical guard there.
+  kept through an upgrade whenever the installed and incoming dispatchers
+  differ (#17473). Once they match and the canonical Repo Skills guard
+  (`.claude/skills/repo/hooks/guard-destructive.sh`) passes the running
+  release’s compatibility probes, resync can remove an untracked vendored
+  copy. Git-tracked copies remain in place. If `.claude/skills/repo` is a
+  symlink, resync always installs or keeps the vendored copy (#17668).
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`
@@ -3263,8 +3308,9 @@ worktree on.
 ```bash
 ./.loom/scripts/resync-installed.sh --output /tmp/loom-resync-staging
 cd /tmp/loom-resync-staging
-git checkout -b chore/resync-installed-$(date +%Y%m%d)
-# Stage an ALLOWLIST of what the run actually wrote — the exact `git add -- …`
+# If the staging worktree already has indexed changes, resync withholds the
+# commit recipe. Inspect them with git diff --cached before proceeding.
+# Stage an ALLOWLIST of what the run actually wrote — the exact `git --literal-pathspecs add -- …`
 # command is printed in the run's own next-steps block, so copy it from there
 # rather than retyping a path list. Never `git add -A` / `git add .` here, and
 # never `-A` with a `':!<credential path>'` exclusion list either (#9141): an
@@ -3273,8 +3319,9 @@ git checkout -b chore/resync-installed-$(date +%Y%m%d)
 # (21 live `.token` files) into a resync commit — the exclusion named
 # `.loom/tokens` and the copy was its sibling. An allowlist has no "everything
 # else" to leak, so no future credential location has to be predicted.
-git add -- <the paths the run's next-steps block listed>
+git --literal-pathspecs add -- <the paths the run's next-steps block listed>
 git commit -m 'chore: resync installed Loom surfaces'
+git checkout -b chore/resync-installed-$(date +%Y%m%d)
 git push -u origin HEAD   # open a PR from here
 cd - && git worktree remove /tmp/loom-resync-staging   # from the primary checkout when done
 ```
