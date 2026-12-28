@@ -152,6 +152,18 @@
 #   worker cannot `git push` or call `gh`. `LOOM_CODEX_NETWORK=1` adds
 #   `-c sandbox_workspace_write.network_access=true` (workspace-write only).
 #
+# Containment scope (issue #16272):
+#   A bare-metal `codex` runs inside a transient `systemd-run --user --scope`
+#   under loom-agents.slice (`loom-agent-<pid>-<rand>.scope`, MemoryMax +
+#   OOMPolicy=continue) — the scope spawn-claude.sh has always run `claude`
+#   in, built by the one shared helper `lib/agent-scope.sh` — so a run that
+#   outgrows its memory dies inside its own cgroup instead of inside the
+#   daemon's (#16270). Headless capture and its metadata readers share that
+#   scope with the CLI. `LOOM_AGENT_SCOPE=0` turns it off. With no reachable
+#   systemd --user manager (macOS, a bare SSH login) the launch falls back to
+#   today's plain exec, with a warning. A session-container dispatch is not
+#   wrapped: the hardened container is the boundary (#9979).
+#
 # Session-exec mode (issue #6926, Epic #6896 Phase 2):
 #   A Codex profile ADOPTED by `loom-daemon accounts session start <name>`
 #   (issue #6925) is owned exclusively by that account's long-lived
@@ -755,7 +767,7 @@ if [[ "$HAS_PROMPT" == "true" && -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${LOOM_CO
     fi
     _daemon_bin="$(loom_locate_daemon_bin "$WORKSPACE")"
     if [[ -z "$_daemon_bin" ]] \
-        || ! "$_daemon_bin" tokens select --help 2>&1 | grep -q -- '--provider'; then
+        || ! { _select_help="$("$_daemon_bin" tokens select --help 2>&1)" && grep -q -- '--provider' <<< "$_select_help"; }; then
         log_error "No loom-daemon binary supporting provider-aware account selection was found."
         exit 78
     fi
@@ -1008,64 +1020,102 @@ CODEX_DROPPED_MODEL=""
 # profile is exactly the host-side CODEX_HOME access the ownership rule
 # forbids, and it would read the host's default login state, not the
 # account's. Same read-only, bounded probe account_lifecycle.rs uses.
-_codex_bin=(codex); [[ "$CODEX_SESSION_EXEC" == "true" ]] && _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
-# Read this account's model catalog (bounded, cached): sets
-# _codex_catalog_ok=true and _codex_catalog_slugs (one slug per line) on
-# success; leaves _codex_catalog_ok=false on any failure (unreadable,
-# timeout, no jq, unparseable) so the caller drops the pin — exactly the
-# pre-#14121 behaviour — and never caches the failure as "empty".
-_codex_catalog_cache="${CODEX_HOME:-$HOME/.codex}/.loom-model-catalog.txt"
-_codex_catalog_cache_ttl=3600
-_codex_read_catalog() {
-    _codex_catalog_slugs=""
-    _codex_catalog_ok=false
-    # Cache hit? First line is the epoch seconds of the read, then the slugs.
-    local _cache_ts=""
-    if [[ "$CODEX_SESSION_EXEC" != "true" ]] \
-        && _cache_ts="$(head -n 1 "$_codex_catalog_cache" 2>/dev/null)" \
-        && [[ "$_cache_ts" =~ ^[0-9]+$ ]] \
-        && (( $(date +%s) - _cache_ts < _codex_catalog_cache_ttl )); then
-        _codex_catalog_slugs="$(tail -n +2 "$_codex_catalog_cache" 2>/dev/null)" || return 0
-        [[ -n "$_codex_catalog_slugs" ]] && _codex_catalog_ok=true
-        return 0
-    fi
-    command -v jq >/dev/null 2>&1 || return 0   # no jq: unreadable, drop
-    local _catalog_out="" _slugs=""
-    _catalog_out="$(bounded_run 10 "${_codex_bin[@]}" debug models </dev/null 2>/dev/null)" || return 0
-    _slugs="$(printf '%s' "$_catalog_out" | jq -r '(.models // [])[].slug' 2>/dev/null \
-        | grep -E '^[A-Za-z0-9._-]+$')" || _slugs=""
-    [[ -n "$_slugs" ]] || return 0
-    _codex_catalog_slugs="$_slugs"
-    _codex_catalog_ok=true
-    # Populate the cache (best-effort; only a SUCCESSFUL read is cached).
+_codex_program=codex
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    # The verifier checks this executable in the same protected bundle as
+    # this adapter. A host Codex on PATH must never receive the replay.
+    _codex_program="${_SCRIPT_DIR%/*}/bin/codex"
+fi
+# Build the per-launch containment scope once (issue #16272). Called before the
+# first Codex invocation of any kind (model-selection probes included), so the
+# probes and the final command share one memory policy.
+LOOM_AGENT_SCOPE_WRAP=()
+_agent_scope_ready=false
+_codex_scope_init() {
+    [[ "$_agent_scope_ready" == "true" ]] && return 0
+    _agent_scope_ready=true
     if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
-        local _tmp=""
-        _tmp="$(mktemp "${_codex_catalog_cache}.XXXXXX" 2>/dev/null)" || return 0
-        { printf '%s\n' "$(date +%s)"; printf '%s\n' "$_slugs"; } > "$_tmp" 2>/dev/null \
-            && mv -f "$_tmp" "$_codex_catalog_cache" 2>/dev/null \
-            || { rm -f "$_tmp" 2>/dev/null || true; }
+        _agent_scope_lib="${_SCRIPT_DIR}/lib/agent-scope.sh"
+        if [[ -f "$_agent_scope_lib" ]]; then
+            # shellcheck source=./lib/agent-scope.sh
+            source "$_agent_scope_lib"
+            loom_agent_scope_wrap "spawn-codex" "$_codex_program" "$WORKSPACE"
+            loom_agent_scope_report "spawn-codex"
+            # The unit name is baked into the wrap; left in the environment it
+            # would make a nested spawn reuse, and collide with, this launch's.
+            unset LOOM_AGENT_SCOPE_UNIT
+        else
+            log_warn "spawn-codex: lib/agent-scope.sh not found; running with NO scope, so codex is not memory-contained (issue #16272)"
+        fi
     fi
-    return 0
 }
-if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
+# Run the probe AND its output consumer under the same memory and time limits.
+# The program on stdin emits only a model-selection result. A separate unit
+# avoids colliding with the launcher's final exec.
+_codex_probe() {
+    local arg wrap=()
+    for arg in ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"}; do
+        case "$arg" in
+            --unit=*) wrap+=("--unit=loom-agent-probe-$$-${RANDOM}${RANDOM}.scope") ;;
+            *) wrap+=("$arg") ;;
+        esac
+    done
+    bounded_run 10 ${wrap[@]+"${wrap[@]}"} "$BASH" -o pipefail -s -- "$@" 2>/dev/null
+}
+_codex_bin=("$_codex_program")
+_codex_catalog_cache="${CODEX_HOME:-$HOME/.codex}/.loom-model-catalog.txt"
+if [[ "$CODEX_SESSION_EXEC" == true ]]; then
+    _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
+    _codex_catalog_cache=""  # the container owns the profile
+fi
+_codex_login_plan() {
+    _codex_probe "${_codex_bin[@]}" <<'LOGIN'
+# Drain stdout AND stderr. An early grep -q could give the CLI SIGPIPE.
+"$@" login status </dev/null 2>&1 | grep -iF 'logged in using chatgpt' >/dev/null
+status=("${PIPESTATUS[@]}")
+(( status[0] == 0 )) || exit "${status[0]}"
+if (( status[1] == 0 )); then echo chatgpt; fi
+LOGIN
+}
+_codex_check_catalog() {
+    _codex_probe "$1" "$_codex_catalog_cache" "${_codex_bin[@]}" <<'CATALOG'
+exec 2>/dev/null  # only the catalog decision leaves this probe
+model=$1 cache=$2
+shift 2
+if [[ -n "$cache" ]] && read -r ts <"$cache" && [[ "$ts" =~ ^[0-9]+$ ]] && (( $(date +%s) - ts < 3600 )); then
+    slugs=$(tail -n +2 "$cache") || exit 1
+else
+    # Parse the complete JSON in the scope. Cache only a successful, nonempty
+    # result. pipefail rejects a failed CLI even if it wrote valid-looking JSON.
+    slugs=$("$@" debug models </dev/null | jq -r '(.models // [])[].slug' | grep -E '^[A-Za-z0-9._-]+$') || exit 1
+    [[ -n "$slugs" ]] || exit 1
+    if [[ -n "$cache" ]] && tmp=$(mktemp "${cache}.XXXXXX"); then
+        { date +%s && printf '%s\n' "$slugs"; } >"$tmp" && mv -f "$tmp" "$cache" || rm -f "$tmp"
+    fi
+fi
+[[ -n "$slugs" ]] || exit 1
+if grep -Fx -- "$model" <<<"$slugs" >/dev/null; then echo listed; else echo unlisted; fi
+CATALOG
+}
+# The supervisor pins replay's model. Every invocation of the replay CLI
+# must follow the mandatory hook check below, including authentication probes.
+if [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
       && "${LOOM_CODEX_AUTH_MODE_CHECK:-1}" != "0" ]] \
     && command -v "${_codex_bin[0]}" >/dev/null 2>&1; then
     _auth_mode_bounded_run_lib="${_SCRIPT_DIR}/lib/bounded-run.sh"
     if [[ -f "$_auth_mode_bounded_run_lib" ]]; then
         # shellcheck source=./lib/bounded-run.sh
         source "$_auth_mode_bounded_run_lib"
-        _login_status_out="$(bounded_run 10 "${_codex_bin[@]}" login status </dev/null 2>&1)"
-        _login_status_rc=$?
-        if [[ $_login_status_rc -eq 0 ]] \
-            && printf '%s' "$_login_status_out" | grep -qi "logged in using chatgpt"; then
-            _codex_pin_base="${EFFECTIVE_MODEL%%@*}"   # `model@effort` grammar (#3702): the base is what the CLI resolves
-            _codex_read_catalog
-            if [[ "$_codex_catalog_ok" == "true" ]] \
-                && printf '%s\n' "$_codex_catalog_slugs" | grep -qxF -- "$_codex_pin_base"; then
+        _codex_scope_init
+        _login_plan="$(_codex_login_plan)"
+        if [[ "$_login_plan" == chatgpt ]]; then
+            _codex_pin_base="${EFFECTIVE_MODEL%%@*}"   # the catalog lists the base of a model@effort pin
+            _catalog_result="$(_codex_check_catalog "$_codex_pin_base")" || _catalog_result=unreadable
+            if [[ "$_catalog_result" == listed ]]; then
                 log_info "spawn-codex: ChatGPT-plan profile: pinned model '$_codex_pin_base' is listed in this account's catalog — keeping the pin (issue #14121)"
             else
                 CODEX_DROPPED_MODEL="$EFFECTIVE_MODEL"
-                if [[ "$_codex_catalog_ok" != "true" ]]; then
+                if [[ "$_catalog_result" != unlisted ]]; then
                     log_warn "spawn-codex: this Codex profile is authenticated via a ChatGPT plan, and this account's catalog could not be read — dropping the pinned model '$EFFECTIVE_MODEL' rather than risking a doomed invocation (issues #5499, #14121)."
                 else
                     log_warn "spawn-codex: this Codex profile is authenticated via a ChatGPT plan, and this account's catalog does not list '$_codex_pin_base' (issue #14121)."
@@ -1077,7 +1127,7 @@ if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
         fi
     fi
 fi
-unset -f _codex_read_catalog
+unset -f _codex_probe _codex_login_plan _codex_check_catalog
 
 # --- Managed hook readiness / trust preflight (issue #4495) ---
 #
@@ -1153,7 +1203,27 @@ _hook_status="unknown"
 _hook_reason=""
 _hook_trust_bypass="never"
 
-if [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    if [[ "$CODEX_SESSION_EXEC" == "true" || -z "${CODEX_HOME:-}" || -z "${LOOM_DAEMON_SELF_BIN:-}" ]]; then
+        log_error "Replay requires its reserved host profile and packaged verifier."
+        exit 78
+    fi
+    # Replay's seal is mandatory even when the profile has recorded trust.
+    # Use the daemon pinned by the selector rather than a checkout helper.
+    _hook_verify_out="$("$LOOM_DAEMON_SELF_BIN" codex-hooks verify \
+        --codex-home "$CODEX_HOME" --runtime-codex-home "$CODEX_HOME" \
+        --allow-sealed --cwd "$PWD" --json -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"} 2>/dev/null)" || {
+        _hook_reason="$(jq -r '.reason // empty' <<< "$_hook_verify_out" 2>/dev/null)" || _hook_reason=""
+        log_error "Replay hook verification failed${_hook_reason:+: $_hook_reason}."
+        exit 78
+    }
+    if ! jq -e '.ready == true and .bypassHookTrust == true' <<< "$_hook_verify_out" >/dev/null 2>&1; then
+        log_error "Replay requires a sealed managed hook verdict."
+        exit 78
+    fi
+    _hook_status="ready"; _hook_trust_bypass="sealed"
+    _hook_reason="replay boundary and protected managed hook verified"
+elif [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
     # Private-clone session (issue #8787). The managed hook this launch runs
     # under is NOT the one this check would look at: it is registered in the
     # account profile for `/workspace/repo`, naming the image-owned bridge at
@@ -1199,12 +1269,14 @@ else
     # with, so name where THIS launch runs, never the derived default (#9390).
     _hook_runtime_home="/home/loom/.codex-profile"
     [[ "$CODEX_SESSION_EXEC" == "true" ]] || _hook_runtime_home="$(cd -P -- "$CODEX_HOME" 2>/dev/null && pwd -P)" || _hook_runtime_home="$CODEX_HOME"
-    # Sealed registration (#10102): asked for only once posture proved a
-    # hardened host-mode container (so verify can check the container's own
-    # copies), and only with jq to read back whether the waiver is required.
+    # The Docker seal (#10102) needs hardened host-mode posture so verify
+    # can check the container's copies, and jq to read the waiver verdict.
     _hook_seal=()
-    [[ "$CODEX_SESSION_EXEC" != "true" || "${_posture_mode:-}" != "mode=host" ]] || ! command -v jq >/dev/null 2>&1 \
-        || _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+    if command -v jq >/dev/null 2>&1; then
+        if [[ "$CODEX_SESSION_EXEC" == "true" && "${_posture_mode:-}" == "mode=host" ]]; then
+            _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+        fi
+    fi
     _hook_verify() { bash "$_hook_provisioner" verify --codex-home "$CODEX_HOME" --workspace "$WORKSPACE" --runtime-codex-home "$_hook_runtime_home" --json "$@" 2>/dev/null; }
     _hook_rc=0; _hook_verify_out="$(_hook_verify ${_hook_seal[@]+"${_hook_seal[@]}"})" || _hook_rc=$?
     # A daemon predating #10102 rejects --allow-sealed (clap exits 2): judge on recorded trust alone.
@@ -1271,20 +1343,72 @@ if [[ "$CODEX_DROP_PINNED_MODEL" == "true" ]]; then
 else
     CODEX_ARGS+=(${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
 fi
-if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
+# Capture only the terminal stdout line of a plain Champion run. Structured
+# mode already identifies the reply, and older hosts can attest a text run's
+# successful exit without buffering or rewriting the CLI's output.
+_reply_format=""
+if [[ "$HAS_PROMPT" == true && -z "${LOOM_CODEX_NO_CAPTURE:-}" && -z "${LOOM_CODEX_NO_EXEC:-}" ]] &&
+    [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
+    _reply_format=capture
+    for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+        case "$_arg" in --json|--experimental-json) _reply_format=json ;; esac
+    done
+fi
+# Replay already received the exact prompt checked by the stage.
+if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
-    _codex_prof_role="$(loom_extract_prompt_role "$PROMPT")"
+    # A resume continues the role's session, so it resolves as that role does.
+    _codex_prof_prompt="$PROMPT"
+    [[ -z "${LOOM_RESUME_SESSION_ID:-}" || -z "${LOOM_ROLE:-}" ]] || _codex_prof_prompt="/loom:$LOOM_ROLE"
+    _codex_prof_role="$(loom_extract_prompt_role "$_codex_prof_prompt")"
     _codex_prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_codex_prof_role")"
-    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$PROMPT")"
+    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$_codex_prof_prompt" "${WORKSPACE:-$(pwd)}")"
     if [[ "$_codex_prof_eff" == "minimal" ]]; then
-        PROMPT="$(loom_expand_role_prompt "$PROMPT" "${WORKSPACE:-$(pwd)}" "minimal")"
+        _codex_prof_text="$(loom_expand_role_prompt "$_codex_prof_prompt" "${WORKSPACE:-$(pwd)}" "minimal")"
+        # The short contract replaces the role's skill, so Codex is not offered
+        # the loom-* skills (#17934): `skills.config`, the counterpart of
+        # spawn-claude.sh's --disable-slash-commands.
+        if [[ "$_codex_prof_text" != "$_codex_prof_prompt" ]] && loom_prompt_has_minimal_contract "${WORKSPACE:-$(pwd)}" "$_codex_prof_prompt"; then
+            if [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" || "${_posture_mode:-}" == "mode=private-clone" ]]; then
+                # The clone's own worker adds the option; an older image ignores this.
+                SESSION_EXTRA_ENV+=(--env LOOM_CODEX_ROLE_SKILLS=off)
+            else
+                # Merged with the caller's own skill rules, which Codex would
+                # otherwise lose. A daemon without the action keeps the skills.
+                # requires-daemon: expand-prompt optional   #17934 — see above.
+                _codex_skills=""
+                if _codex_skills_bin="$(_loom_expand_prompt_bin "${WORKSPACE:-$(pwd)}")"; then
+                    _codex_skills="$("$_codex_skills_bin" expand-prompt --workspace="${WORKSPACE:-$(pwd)}" codex-skills -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"} 2>/dev/null)" || _codex_skills=""
+                fi
+                [[ -z "$_codex_skills" ]] || CODEX_ARGS+=(-c "$_codex_skills")
+            fi
+        fi
+        [[ -n "${LOOM_RESUME_SESSION_ID:-}" ]] || PROMPT="$_codex_prof_text"
     fi
-    unset _codex_prof_role _codex_prof_req _codex_prof_eff
+    unset _codex_prof_prompt _codex_prof_role _codex_prof_req _codex_prof_eff _codex_prof_text _codex_skills _codex_skills_bin
 fi
-[[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+if [[ "$HAS_PROMPT" == "true" ]]; then
+    # The replay selector admits one literal prompt, including strings that
+    # look like CLI options. Deliver it after the verified options.
+    [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" ]] || CODEX_ARGS+=(--)
+    CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+fi
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT
+
+if [[ "$_reply_format" == capture ]]; then
+    _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
+    # requires-daemon: session-exec optional — older hosts use completion-bound text.
+    if [[ "$CODEX_SESSION_EXEC" == true ]]; then
+        "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec host --codex-stdout-id probe --help >/dev/null 2>&1 || _reply_format=text
+    else
+        _capture_bin="$(loom_resolve_self_daemon_bin 2>/dev/null)" || _capture_bin=""
+        if [[ -z "$_capture_bin" ]] || ! "$_capture_bin" session-exec capture-codex --help >/dev/null 2>&1; then
+            _reply_format=text
+        fi
+    fi
+fi
 
 # --- Session-exec invocation assembly (issue #6926) ---
 # Bare-metal: `codex <CODEX_ARGS...>`. Session-exec: `docker exec <container>
@@ -1337,9 +1461,48 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     # journal writes (a Judge's `forge verdict-labels --sha`) inside the
     # container.
     for _v in LOOM_ROLE LOOM_RUNTIME LOOM_TERMINAL_ID LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT LOOM_PROJECT_ROOT LOOM_SWEEP_CLAIM_OWNED LOOM_SWEEP_LEASE_RENEW_DISPATCHED GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER LOOM_DAEMON_ITEM_ID LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_PUBLISH_HOSTNAME LOOM_ROLE_PR_LEASE_FILE LOOM_PICK_JOURNAL LOOM_ROLL_PAUSE_DIR LOOM_ROLL_PAUSE_BIN LOOM_MERGE_QUEUE_BROKER_REQUIRED CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do [[ -n "${!_v:-}" ]] && CODEX_INVOKE+=(--env "$_v=${!_v}"); done
+    [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=(--codex-stdout-id "$_capture_id")
     CODEX_INVOKE+=(--)
 fi
-CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
+CODEX_INVOKE+=("$_codex_program" ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
+
+# Landlock write confinement (#17187, phase 2 of #17182), opt-in:
+# `runtimes.sandbox.enabled` (env `LOOM_SWEEP_SANDBOX`). Bare-metal dispatch
+# only: a session-exec dispatch runs `codex` inside its own container, which is
+# that boundary (the launcher would only confine the `docker exec` client).
+# Off (the default): SANDBOX_WRAP stays empty and CODEX_INVOKE is unchanged.
+# shellcheck source=lib/sandbox-wrap.sh
+if [[ -r "${_SCRIPT_DIR}/lib/sandbox-wrap.sh" ]]; then
+    source "${_SCRIPT_DIR}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who turned the sandbox on, by the env flag or by
+    # `runtimes.sandbox.enabled`, still must not get an unconfined session
+    # (#17322). The config tier is read only when lib/config-resolver.sh is
+    # readable and the read succeeds: refuse (78) on a positive read, pass on
+    # unknown, as lib/sandbox-wrap.sh treats an unreadable config as off. Kept
+    # inline: the lib is the thing that may be missing.
+    loom_sandbox_wrap() {
+        local _sb_flag="${LOOM_SWEEP_SANDBOX:-}" _sb_resolver="${_SCRIPT_DIR}/lib/config-resolver.sh"
+        SANDBOX_WRAP=()
+        if [[ -z "$_sb_flag" && -r "$_sb_resolver" ]]; then
+            # Subshell: sourcing the resolver must not leak into this script.
+            _sb_flag="$(source "$_sb_resolver" 2>/dev/null &&
+                loom_config_get "${1:-}" "runtimes.sandbox.enabled" "" 2>/dev/null)" || _sb_flag=""
+        fi
+        case "$_sb_flag" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
+    loom_sandbox_wrap "$WORKSPACE" || { log_error "spawn-codex: sandbox launcher unavailable (see above)"; exit 78; }
+    CODEX_INVOKE=(${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "${CODEX_INVOKE[@]}")
+fi
 
 # --- Test/CI hook: surface the resolved argv without touching the real CLI ---
 # Checked BEFORE the binary check so the mocked test can assert argv assembly on
@@ -1357,214 +1520,47 @@ fi
 # runtime binary is the contract's "Runtime-missing" facet, which
 # spawn-claude.sh answers with 127.
 [[ "$CODEX_SESSION_EXEC" != "true" ]] || "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec protocol >/dev/null 2>&1 || { _session_exec_floor="$(_codex_session_exec_floor)"; log_error "Session dispatch requires an updated loom-daemon${_session_exec_floor:+ (>= $_session_exec_floor)} with session-exec supervision; update Loom before retrying."; exit 78; }
-if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v codex >/dev/null 2>&1; then
-    log_error "'codex' command not found in PATH. Install the OpenAI Codex CLI (>= 0.146.0), e.g.: npm install -g @openai/codex  # or: brew install codex"
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" && ! -x "$_codex_program" ]]; then
+    log_error "Replay requires its packaged Codex executable."
+    exit 78
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v "$_codex_program" >/dev/null 2>&1; then
+    log_error "'codex' command not found in PATH. Install the OpenAI Codex CLI (>= 0.146.0), e.g.: curl -fsSL https://chatgpt.com/codex/install.sh | sh"
     exit 127
 fi
 
+# --- Per-launch containment scope (issue #16272) ---
+# See the header's "Containment scope". Built here, after the test hook and
+# the binary check. Enter it at dispatch, once the execution mode is known.
+_codex_scope_init
+
 # --- Dispatch ---
+# A managed launch reaches Codex only after session-exec admits the worker.
+_cli_transport=direct
+[[ "$CODEX_SESSION_EXEC" != "true" ]] || _cli_transport=session-exec
+_cli_start_marker="# LOOM_CLI_START runtime=codex transport=$_cli_transport"
+
 # Interactive runs (no prompt) and an explicit LOOM_CODEX_NO_CAPTURE keep a
 # plain pid-preserving `exec`. Note stdin is NOT redirected in the interactive
 # case — an operator at the keyboard needs it. A prompt run with
 # LOOM_CODEX_NO_CAPTURE is headless, so it gets /dev/null like the capture path.
 if [[ "$HAS_PROMPT" != "true" || -n "${LOOM_CODEX_NO_CAPTURE:-}" ]]; then
-    echo "# LOOM_CLI_START runtime=codex" >&2; [[ "$HAS_PROMPT" == "true" ]] && exec </dev/null
-    exec "${CODEX_INVOKE[@]}"
+    echo "$_cli_start_marker" >&2; [[ "$HAS_PROMPT" == "true" ]] && exec </dev/null
+    exec ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "${CODEX_INVOKE[@]}"
 fi
 
-# Headless run. Two live-CLI behaviors force a child (not `exec`) here:
-#   - stdin must be /dev/null so `codex exec` does not block reading a pipe
-#     nobody writes to (behavior 1);
-#   - the `session id:` / `tokens used` lines land on STDERR (behavior 3), so
-#     they must be tee'd to be observable while the caller's stdout — the agent's
-#     final message, and nothing else — passes through byte-for-byte.
-# fd juggling: `2>&1 1>&3` sends codex's STDERR into the pipe (to tee) and its
-# STDOUT to fd 3, which the outer `3>&1` has already pointed at this script's
-# real stdout. PIPESTATUS[0] recovers codex's own exit code, so the contract's
-# exit-code passthrough is preserved despite not using `exec`.
-_stderr_file="$(mktemp -t loom-spawn-codex.XXXXXX 2>/dev/null || mktemp)"
-# shellcheck disable=SC2064  # expand $_stderr_file now, at trap-install time.
-trap "rm -f '$_stderr_file' '$_stderr_file.cancel'" EXIT
-
-# Live session-id capture (#10830): a roll needs the id while the session is
-# still running, not after it exits. `loom-daemon agent-resume capture-codex`
-# watches the capture below and writes LOOM_RESUME_HANDLE_FILE as soon as the
-# `session id:` line lands; it ends with this script ($$). It can outlive this
-# script by one poll, so nothing it leaves running may hold a private account's
-# lease (LOOM_PRIVATE_LEASE_FD), or the next dispatch on that account is refused:
-#   * `exec`, so the backgrounded subshell BECOMES the watcher. Without it bash
-#     keeps that subshell waiting on the watcher, and the subshell holds the
-#     lease whatever the watcher's own redirections say.
-#   * The watcher closes the descriptor LOOM_PRIVATE_LEASE_FD names as its first
-#     act. Do not add `N>&-` here instead: on an `exec`, bash 3.2 keeps a saved
-#     copy of the descriptor open in the new process.
-# The handle path is consumed once the watcher is forked, so it is unset on the
-# same line: a nested spawn's watcher would overwrite this session's handle.
-[[ -z "${LOOM_RESUME_HANDLE_FILE:-}" ]] || LOOM_CODEX_SANDBOX_MODE="${SANDBOX_MODE:-}" exec "$(loom_resolve_self_daemon_bin)" agent-resume capture-codex --stderr-file "$_stderr_file" --handle-file "$LOOM_RESUME_HANDLE_FILE" --watch-pid $$ --codex-home "${CODEX_HOME:-}" --account "${CODEX_PROFILE_NAME:-}" --container "${CODEX_SESSION_CONTAINER:-}" </dev/null >/dev/null 2>&1 & unset LOOM_RESUME_HANDLE_FILE
-set +e
-echo "# LOOM_CLI_START runtime=codex" >&2
-if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
-    # The Rust transport tees stderr itself. Keep this shell alive until its
-    # cleanup acknowledgement, including signals arriving during child startup.
-    _session_pid=""; _session_cancelled=0
-    trap '_session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
-    LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
-    _session_pid=$!
-    wait "$_session_pid"; _exit_code=$?
-    # wait is interrupted by a trap; the next wait still owns the live child.
-    while jobs -pr | grep -x "$_session_pid" >/dev/null; do wait "$_session_pid"; _exit_code=$?; done
-    [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
-    trap - TERM INT HUP
-else
-    { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
-        | tee "$_stderr_file" >&2; } 3>&1
-    _exit_code=${PIPESTATUS[0]}
+# The launcher owns cleanup even if the step's memory limit kills the
+# capture process. All transcript data is written and read inside the scope.
+_stderr_file="$(mktemp -t loom-spawn-codex.XXXXXXXXXXXX 2>/dev/null || mktemp)"
+trap 'rm -f "$_stderr_file" "$_stderr_file.cancel"' EXIT
+_headless="$_SCRIPT_DIR/lib/spawn-codex-headless.sh"
+if [[ -n "${LOOM_AGENT_SCOPE_WRAP[0]:-}" ]]; then
+    export _stderr_file _reply_format _capture_id _capture_bin _cli_start_marker
+    export CODEX_SESSION_EXEC CODEX_SESSION_CONTAINER CODEX_PROFILE_NAME SANDBOX_MODE
+    export EFFECTIVE_MODEL CODEX_DROP_PINNED_MODEL CODEX_DROPPED_MODEL APPLIED_EFFORT APPLIED_TIER
+    "${LOOM_AGENT_SCOPE_WRAP[@]}" "$BASH" "$_headless" "${CODEX_INVOKE[@]}"
+    exit $?
 fi
-set -e
-
-# --- Session / transcript / cost reporting (contract points 1, 2 and 4) ---
-# `session id: <uuid>` is the transcript join key. The durable per-session JSONL
-# is `$CODEX_HOME/sessions/<YYYY>/<MM>/<DD>/rollout-<ts>-<session-id>.jsonl`;
-# resolve the concrete path when the session dir is reachable, and fall back to
-# reporting just the id when it is not (e.g. `--ephemeral`, or ambient auth
-# whose CODEX_HOME this script never set).
-# The read is line-anchored: only a line that IS the banner (after leading
-# whitespace) is a launch, the same rule as the daemon's
-# `usage_source::codex_session_banner`. A banner quoted mid-line in a message
-# block is data about a launch, not evidence of one.
-_session_id="$(
-    grep -aoE '^[[:space:]]*session id:[[:space:]]*[0-9a-fA-F-]{8,}' "$_stderr_file" 2>/dev/null \
-    | head -1 | sed -E 's/^[[:space:]]*session id:[[:space:]]*//' || true
-)"
-if [[ -n "$_session_id" ]]; then
-    log_info "spawn-codex: session=$_session_id"
-    _sessions_root="${CODEX_HOME:-$HOME/.codex}/sessions"
-    _transcript=""
-    if [[ -d "$_sessions_root" ]]; then
-        _transcript="$(
-            find "$_sessions_root" -type f -name "*${_session_id}*.jsonl" 2>/dev/null \
-            | head -1 || true
-        )"
-    fi
-    if [[ -n "$_transcript" ]]; then
-        log_info "spawn-codex: transcript=$_transcript"
-    else
-        log_info "spawn-codex: transcript=unresolved (session $_session_id; searched $_sessions_root)"
-    fi
-else
-    log_info "spawn-codex: transcript=unresolved (no 'session id:' line in codex output)"
-fi
-
-# `tokens used` is followed by the count on the NEXT line. This is an aggregate
-# per-session signal, not the per-turn usage the Claude transcript carries — the
-# durable JSONL above is the higher-fidelity source once mapped (Phase 4).
-_tokens_used="$(
-    grep -aA1 '^tokens used' "$_stderr_file" 2>/dev/null \
-    | tail -1 | tr -d ' ,' | grep -aE '^[0-9]+$' || true
-)"
-if [[ -n "$_tokens_used" ]]; then
-    log_info "spawn-codex: tokens_used=$_tokens_used"
-fi
-
-# Stable, bounded terminal feedback for the daemon. The classifier remains the
-# single source of truth; this adapter only packages its result with the
-# provider/account attribution already selected for this child. Raw output is
-# neither included in this record nor persisted by the health layer.
-#
-# v2 (#8277) adds `model=` so a class-scoped MODEL_CREDITS_EXHAUSTED mark
-# (#8058 Phase 2, `class_cooldowns`) has a producer: `EFFECTIVE_MODEL` is the
-# same value already threaded into token selection above, sanitized to the
-# same charset `account=` uses, plus `@` for a suffixed ID — Loom's own
-# `model@effort` rung grammar (#3702, the same suffix the #5028 check above
-# strips with `${EFFECTIVE_MODEL%%@*}`) or a pinned `model@date`. Anything
-# else, or no model at all, becomes the `none` sentinel, which the daemon
-# parser treats identically to a v1 record with no model field (fail-safe:
-# account-wide, never a fabricated class). The suffix is NOT stripped here:
-# `tokens_pool::health::model_class_of` collapses it onto the bare model's
-# class daemon-side (#8380), so the record stays a faithful report of what
-# was actually pinned and classification keeps happening in exactly one place.
-#
-# The field reports the model that was ACTUALLY IN FLIGHT, which is not always
-# `EFFECTIVE_MODEL`: the #5499 ChatGPT-plan guard above may set
-# CODEX_DROP_PINNED_MODEL, in which case the `-m`/`--model` flag was stripped
-# from the invocation and the account's own default model ran instead. Naming
-# the dropped model in `model=` here would pin a class-scoped
-# credit-exhaustion hold on a class that never ran — and, worse, leave the
-# class that DID run selectable. We cannot know the account's default from
-# here, so that case reports `none` and takes the account-wide path, which is
-# the fail-safe direction #8058 requires. The dropped pin is NOT lost,
-# though: #14121 emits it as `requested_model=` on a v3 record, so a
-# configured-but-ignored model is visible in the record itself without
-# reading the guard's WARN lines.
-_classifier_lib="${_SCRIPT_DIR}/lib/classify-error.sh"
-if [[ -f "$_classifier_lib" ]]; then
-    # shellcheck source=./lib/classify-error.sh
-    source "$_classifier_lib"
-    _classifier_input="$(tail -c 65536 "$_stderr_file" 2>/dev/null || true)"
-    _terminal_category="$(classify_error "$_classifier_input" "$_exit_code" codex)"
-    # #10003: an exit-0 session whose sandbox refused every shell command
-    # did no work, so report SANDBOX_UNAVAILABLE rather than SUCCESS. The
-    # rule is `loom-daemon codex-sandbox-noop`'s. Only its exit 0 plus a line
-    # means a no-op, so an older binary keeps the shared classifier's verdict.
-    # The exit code still passes through unchanged (the adapter contract).
-    if [[ "$_exit_code" -eq 0 && "$_terminal_category" == "SUCCESS" ]] \
-        && declare -F loom_resolve_self_daemon_bin >/dev/null \
-        && _noop_detail="$("$(loom_resolve_self_daemon_bin)" codex-sandbox-noop "$_stderr_file" 2>/dev/null)" \
-        && [[ -n "$_noop_detail" ]]; then
-        _terminal_category="SANDBOX_UNAVAILABLE"
-        log_warn "spawn-codex: exited 0 but the sandbox refused every shell command ($_noop_detail); reporting SANDBOX_UNAVAILABLE (#10003)"
-        printf '# LOOM_RUNTIME_NOOP runtime=codex reason=sandbox-unavailable %s\n' "$_noop_detail" >&2
-    fi
-    _terminal_account="${LOOM_ACCOUNT_NAME:-${CODEX_PROFILE_NAME:-unknown}}"
-    [[ "$_terminal_account" =~ ^[A-Za-z0-9._-]+$ ]] || _terminal_account="unknown"
-    # `none` when nothing was pinned, when the #5499 guard stripped the pin
-    # before exec (the account's own default ran and we cannot name it), or
-    # when the value is not record-safe — all three fail safe to account-wide.
-    _terminal_model="${EFFECTIVE_MODEL:-none}"
-    [[ "${CODEX_DROP_PINNED_MODEL:-false}" != "true" && "$_terminal_model" =~ ^[A-Za-z0-9._@-]+$ ]] || _terminal_model="none"
-    # #14121: a dropped pin is named in `requested_model=` on a v3 record (7
-    # fields); without a drop the record stays v2 (6 fields), byte-for-byte
-    # unchanged. `model=` stays `none` in both (the #8058 fail-safe above);
-    # the daemon parser accepts both arities, and an older daemon fails
-    # closed on v3 — degrading to "no health mutation", the same safe
-    # direction this record already takes for a dropped pin.
-    _terminal_version="v=2"
-    _terminal_requested_field=""
-    if [[ "${CODEX_DROP_PINNED_MODEL:-false}" == "true" \
-        && "${CODEX_DROPPED_MODEL:-}" =~ ^[A-Za-z0-9._@-]+$ ]]; then
-        _terminal_version="v=3"
-        _terminal_requested_field=" requested_model=${CODEX_DROPPED_MODEL}"
-    fi
-    # #14141: the launch settings actually applied ride on a v4 record —
-    # `effort=` and `tier=` (each `none` when unset), appended after
-    # `model=`/`requested_model=`. A launch that applied NEITHER keeps the
-    # v2/v3 record byte-for-byte, so the new fields only exist when there is
-    # something to report; an older daemon fails closed on v4 (no health
-    # mutation, the same safe direction as v3). Values that are not
-    # record-safe report `none`.
-    _terminal_effort="${APPLIED_EFFORT:-none}"
-    [[ "$_terminal_effort" =~ ^[A-Za-z0-9._-]+$ ]] || _terminal_effort="none"
-    _terminal_tier="${APPLIED_TIER:-none}"
-    [[ "$_terminal_tier" =~ ^[A-Za-z0-9._-]+$ ]] || _terminal_tier="none"
-    if [[ "$_terminal_effort" != "none" || "$_terminal_tier" != "none" ]]; then
-        _terminal_version="v=4"
-        _terminal_requested_field="${_terminal_requested_field} effort=${_terminal_effort} tier=${_terminal_tier}"
-    fi
-    case "$_terminal_category" in
-        # MODEL_CREDITS_EXHAUSTED (#5687) is listed so the allowlist stays a
-        # complete mirror of the classifier's category set. The `codex` table
-        # emits no credit-exhaustion pattern of its own today, so this arm is
-        # unreachable for provider=codex — but an allowlist that silently drops
-        # a valid category is exactly how terminal feedback goes missing.
-        SUCCESS|TOKEN_EXPIRED|TOKEN_EXHAUSTED|MODEL_CREDITS_EXHAUSTED|RECOVERABLE|TIMEOUT|FATAL|CWD_DELETED|MODEL_REFUSAL|SESSION_LIMIT|SANDBOX_UNAVAILABLE)
-            printf '# LOOM_TERMINAL_RESULT %s provider=codex account=%s category=%s exit_code=%s model=%s%s\n' \
-                "$_terminal_version" "$_terminal_account" "$_terminal_category" \
-                "$_exit_code" "$_terminal_model" "$_terminal_requested_field" >&2
-            ;;
-        *)
-            log_warn "spawn-codex: classifier returned an invalid category; terminal feedback omitted"
-            ;;
-    esac
-fi
-
-exit "$_exit_code"
+# Stay in this process for the session host's cancellation trap.
+# shellcheck source=./lib/spawn-codex-headless.sh
+source "$_headless" "${CODEX_INVOKE[@]}"

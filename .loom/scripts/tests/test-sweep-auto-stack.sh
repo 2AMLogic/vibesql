@@ -19,7 +19,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SWEEP_SKILL_DIR="$SCRIPT_DIR/../../../defaults/.claude/commands/loom"
-GUIDE_MD="$SCRIPT_DIR/../../../defaults/roles/guide.md"
+GUIDE_MD="$SCRIPT_DIR/../../../defaults/.claude/commands/loom/guide-unblocking.md"
 
 if [[ ! -d "$SWEEP_SKILL_DIR" ]]; then
     echo "FAIL: skill directory not found at $SWEEP_SKILL_DIR" >&2
@@ -34,7 +34,6 @@ fi
 SWEEP_SKILL_FILES=(
     sweep.md
     sweep-arguments.md
-    sweep-examples.md
     sweep-execution-model.md
     sweep-backend-detection.md
     sweep-scheduling-signals.md

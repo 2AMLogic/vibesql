@@ -21,7 +21,10 @@
 #   1. extracts the classifier from the shared file and RUNS it on fixture
 #      change lists (hermetic git fixtures, no forge),
 #   2. asserts the generated skill twin matches it and that neither role
-#      carries a second copy, so the roles cannot drift apart again,
+#      carries a second copy, so the roles cannot drift apart again. The twin
+#      is every page generate-agent-skills emits for a role, in reading order:
+#      once the page passes MAX_REF_BYTES it is split into -part2, -part3, ...
+#      (#17988), and each part is still that twin,
 #   3. asserts the classifier's surface table has not drifted from
 #      land-resync-commit.sh's is_resync_surface_path() -- the same parity the
 #      Rust resync_surface_parity_tests.rs already holds between the two
@@ -38,7 +41,9 @@
 #
 #   6. (#16491) runs the settings.json proof for real: a modified
 #      .claude/settings.json is MANAGED only when the release's own installer,
-#      replayed on the diff base, reproduces it; paired faithful/mixed fixtures.
+#      replayed on the diff base, reproduces it; paired faithful/mixed
+#      fixtures. (#17157) a hook pinned in .loom/resync-ignore is in the replay
+#      like a byte-copy of the release's, and nothing else changes.
 #
 #   7. (#17039) runs the title trigger. The rule is loaded by the title, and
 #      until 2026-12-06 it named the versionless form alone: Doctor declined
@@ -87,20 +92,36 @@ else
     PROMPT_DIR="$(cd "$SCRIPTS_DIR/../.claude/commands/loom" && pwd)"
     SKILLS_DIR="$(cd "$SCRIPTS_DIR/../.agents/skills" && pwd)"
 fi
-JUDGE_MD="$PROMPT_DIR/judge.md"
-DOCTOR_MD="$PROMPT_DIR/doctor.md"
-JUDGE_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
-DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
+JUDGE_RAW_MD="$PROMPT_DIR/judge.md"
+DOCTOR_RAW_MD="$PROMPT_DIR/doctor.md"
+JUDGE_RAW_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
+DOCTOR_RAW_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
 SHARED_MD="$PROMPT_DIR/resync-pr-upstream-defects.md"
-SHARED_SKILL="$SKILLS_DIR/loom-resync-pr-upstream-defects/SKILL.md"
+JUDGE_SHARED_PAGE="$SKILLS_DIR/loom-judge/references/resync-pr-upstream-defects.md"
+DOCTOR_SHARED_PAGE="$SKILLS_DIR/loom-doctor/references/resync-pr-upstream-defects.md"
 LAND_RESYNC="$SCRIPTS_DIR/land-resync-commit.sh"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$JUDGE_MD" "$DOCTOR_MD" "$JUDGE_SKILL" "$DOCTOR_SKILL" "$SHARED_MD" "$SHARED_SKILL" "$LAND_RESYNC" "$RESYNC"; do
+for f in "$JUDGE_RAW_MD" "$DOCTOR_RAW_MD" "$JUDGE_RAW_SKILL" "$DOCTOR_RAW_SKILL" "$SHARED_MD" "$JUDGE_SHARED_PAGE" "$DOCTOR_SHARED_PAGE" "$LAND_RESYNC" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
+
+# shared_pages <skill> -- every page generate-agent-skills emits for the shared
+# reference under <skill>, in reading order: resync-pr-upstream-defects.md,
+# then each part the generator split out of it once it passed MAX_REF_BYTES
+# (-part2, -part3, ...; #17988), by number.
+shared_pages() {
+    local base="$SKILLS_DIR/$1/references/resync-pr-upstream-defects" f n
+    echo "$base.md"
+    for f in "$base"-part*.md; do
+        [[ -f "$f" ]] || continue
+        n="${f##*-part}"
+        [[ "$n" =~ ^[0-9]+\.md$ ]] || continue
+        printf '%s\t%s\n' "${n%.md}" "$f"
+    done | sort -n | cut -f2
+}
 
 JUDGE_SECTION='## Mechanical Resync PRs in a Consumer Repo (#16050)'
 DOCTOR_SECTION='### Resync PR whose findings are all in upstream-matching files (#16050)'
@@ -148,6 +169,33 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-pr.XXXXXX")"
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
 cleanup() { rm -rf "$WORKDIR" 2>/dev/null || true; }
 trap cleanup EXIT
+JUDGE_MD="$WORKDIR/judge-bundle.md"
+DOCTOR_MD="$WORKDIR/doctor-bundle.md"
+JUDGE_SKILL="$WORKDIR/judge-skill-bundle.md"
+DOCTOR_SKILL="$WORKDIR/doctor-skill-bundle.md"
+cp "$JUDGE_RAW_MD" "$JUDGE_MD"
+cat "$DOCTOR_RAW_MD" "$PROMPT_DIR/doctor-worktree.md" "$PROMPT_DIR/doctor-resync-gate.md" > "$DOCTOR_MD"
+cp "$JUDGE_RAW_SKILL" "$JUDGE_SKILL"
+cat "$DOCTOR_RAW_SKILL" "$SKILLS_DIR/loom-doctor/references/doctor-worktree.md" "$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md" > "$DOCTOR_SKILL"
+# The two skill twins, one bundle per role: every page shared_pages lists for
+# it, in reading order, a blank line between pages. A fence is never split
+# across pages (the generator keeps each fenced block whole), so a bundle reads
+# as the one page the source is.
+SHARED_SKILL="$WORKDIR/judge-shared-skill-bundle.md"
+DOCTOR_SHARED_SKILL="$WORKDIR/doctor-shared-skill-bundle.md"
+# bundle_pages -- stdin: one page path per line; stdout: their contents.
+bundle_pages() { local f; while read -r f; do cat "$f"; echo; done; }
+shared_pages loom-judge | bundle_pages > "$SHARED_SKILL"
+shared_pages loom-doctor | bundle_pages > "$DOCTOR_SHARED_SKILL"
+# The list is the page, then its parts by number, and nothing else that
+# happens to share the stem: this tree's single page does not exercise that.
+assert_eq "resync-pr-upstream-defects.md
+resync-pr-upstream-defects-part2.md
+resync-pr-upstream-defects-part10.md" "$(
+    d="$WORKDIR/pages/loom-judge/references"; mkdir -p "$d"
+    touch "$d/resync-pr-upstream-defects-part10.md" "$d/resync-pr-upstream-defects.md" \
+          "$d/resync-pr-upstream-defects-partners.md" "$d/resync-pr-upstream-defects-part2.md"
+    SKILLS_DIR="$WORKDIR/pages" shared_pages loom-judge | sed 's|.*/||')" "shared_pages lists the page, then its parts by number, and no other file"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
@@ -180,6 +228,31 @@ last() { printf '%s\n' "$1" | tail -n1 | cut -d= -f2; }
 # cls_of <scope-output> <path> -- the class the classifier gave <path>
 cls_of() { grep -F "	$2" <<<"$1" | head -n1 | cut -f1; }
 
+# A committed directory link may lead to a directory with no optional pin file.
+# Git reports "dangling" for the full path in that case and for a broken pin link.
+linked="$WORKDIR/linked-loom"
+mkdir -p "$linked/managed" "$linked/.claude"
+git -C "$linked" init -q -b main
+ln -s managed "$linked/.loom"
+printf 'managed\n' > "$linked/managed/README.md"
+printf 'old\n' > "$linked/.claude/README.md"
+git -C "$linked" add -A
+git -C "$linked" commit -qm base
+cp "$REL/defaults/.claude/README.md" "$linked/.claude/README.md"
+git -C "$linked" commit -qam resync
+readme_change=$'modified\t.claude/README.md'
+OUT="$(scope "$linked" "$readme_change")"
+assert_eq PAYLOAD "$(cls_of "$OUT" .claude/README.md)" "a linked .loom without a pin file leaves the README as payload"
+assert_eq clean "$(last "$OUT")" "an absent optional pin file under a linked .loom stays clean"
+ln -s missing "$linked/managed/resync-ignore"
+git -C "$linked" add -f managed/resync-ignore
+git -C "$linked" commit -qm "dangling pin link"
+assert_eq dirty "$(last "$(scope "$linked" "$readme_change")")" "a dangling pin link under a linked .loom holds the proof"
+printf '.claude/README.md\n' > "$linked/managed/missing"
+git -C "$linked" add managed/missing
+git -C "$linked" commit -qm "resolve pin link"
+assert_eq REPO_OWNED "$(cls_of "$(scope "$linked" "$readme_change")" .claude/README.md)" "a resolved pin through both links still holds the README"
+
 CLEAN=$'modified\t.loom/hooks/guard.sh\nadded\t.loom/scripts/tool.sh\nremoved\t.loom/scripts/status.sh\nremoved\t.loom/hooks/old.sh\nmodified\t.loom/roles/judge.md\nadded\t.agents/skills/loom-judge/SKILL.md\nmodified\t.claude/README.md\nmodified\t.github/CONFIGURATION.md\nmodified\t.loom/install-metadata.json\nmodified\t.gitignore\nadded\t.loom/AGENTS.md\nmodified\t.loom/CLAUDE.md'
 OUT="$(scope "$HEADROOT" "$CLEAN")"
 assert_eq clean "$(last "$OUT")" "a faithful resync diff is clean"
@@ -210,7 +283,7 @@ REFUSED=(
     $'modified\t.loom/resync-pin-base\tREPO_OWNED'
     $'added\t.loom/credentials.md\tREPO_OWNED'
     $'modified\t.loom-local/local.json\tREPO_OWNED'
-    $'renamed\t.loom/scripts/new.sh\tOFF_SURFACE'                     # a resync never renames or copies
+    $'renamed\t.loom/scripts/new.sh\tOFF_SURFACE'                     # renamed without previous_filename fails closed (#17374)
     $'copied\t.claude/README.md\tOFF_SURFACE'
     $'changed\t.loom/hooks/guard.sh\tOFF_SURFACE'                     # a status the proof does not know
     $'removed\t.loom/hooks/post-worktree.sh\tOFF_SURFACE'             # a deletion that is not a listed retirement
@@ -396,6 +469,162 @@ JSON
     rm -f "$WORKDIR/hp-nolauncher/.loom/hooks/hook-wiring.sh"
     assert_eq MANAGED "$(cls_of "$(sw "$WORKDIR/hp-nolauncher" "$SETLIST")" .claude/settings.json)" "an absent launcher is allowed (entries then run their scripts directly)"
 
+    # A pinned hook is the repo's own (#17157): by construction not the release's
+    # bytes, yet the installer wires any script on disk and renders the same
+    # entry for it, so the replay includes it too.
+    # pinned_copy <name> <from-dir> <pin> -- a copy of <from-dir> whose
+    # .loom/resync-ignore holds <pin>, under a comment and blank lines.
+    # The pin is read from the commits, as the installer saw it: committed at
+    # HEAD, and present at a base that also carries the hook. PB_NOPIN=1 leaves
+    # it out of the base, PB_NOHOOK=1 leaves the hook out, PB_UNCOMMITTED=1
+    # leaves it in the checkout only. PB_PIN_LINK sets a relative link target
+    # for the pin file. PB_BASE_HOOK carries a second hook unchanged.
+    pinned_copy() {
+        local hk="$WORKDIR/hp-$1" tree idx="$WORKDIR/pb-index" pin_path=.loom/resync-ignore target=""
+        rm -rf "$hk"; mkdir -p "$hk"; cp -a "$2/." "$hk/"
+        if [[ -n "${PB_PIN_LINK:-}" ]]; then
+            target=".loom/$PB_PIN_LINK"
+            mkdir -p "$hk/${target%/*}"
+            ln -s "$PB_PIN_LINK" "$hk/$pin_path"
+            if [[ ! -f "$hk/$target" ]]; then
+                printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/$target"
+            fi
+        else
+            printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/$pin_path"
+        fi
+        rm -f "$idx"; GIT_INDEX_FILE="$idx" git -C "$hk" read-tree "$BASE"
+        [[ -n "${PB_NOPIN:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" add -f -- "$pin_path" ${target:+"$target"}
+        [[ -n "${PB_NOHOOK:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" add -- .loom/hooks/guard-worktree-paths.sh
+        if [[ -n "${PB_BASE_HOOK:-}" ]]; then
+            GIT_INDEX_FILE="$idx" git -C "$hk" add -- "$PB_BASE_HOOK"
+        fi
+        tree="$(GIT_INDEX_FILE="$idx" git -C "$hk" write-tree)"
+        git -C "$hk" -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$BASE" -m "pinned base" > "$WORKDIR/hp-$1.base"
+        if [[ -z "${PB_UNCOMMITTED:-}" ]]; then
+            git -C "$hk" add -A >/dev/null 2>&1
+            git -C "$hk" -c user.name=t -c user.email=t@t commit -qm "head" >/dev/null 2>&1
+        fi
+    }
+    # swp <name> <list> -- sw over a pinned_copy fixture, against its own base.
+    swp() { sw "$WORKDIR/hp-$1" "$2" "$(<"$WORKDIR/hp-$1.base")"; }
+    for hookpin in hooks/guard-worktree-paths.sh .loom/hooks/guard-worktree-paths.sh; do
+        pinned_copy pinned "$WORKDIR/hp-edited" "$hookpin"
+        OUT="$(swp pinned "$SETLIST")"
+        assert_eq MANAGED "$(cls_of "$OUT" .claude/settings.json)" "a wired script that differs from the release but is pinned ($hookpin) -> MANAGED"
+        assert_eq clean "$(last "$OUT")" "$hookpin: the diff is clean"
+    done
+    # The installer also works through a committed `.loom -> managed` link, so
+    # the pinned hook's mode is read through it in both commits.
+    pinned_copy pinned-linked "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    hk="$WORKDIR/hp-pinned-linked"
+    # relink <rev> -- print <rev> rewritten with .loom/ moved behind a link.
+    relink() {
+        local idx="$WORKDIR/link-index" mode oid path link tree
+        rm -f "$idx"; GIT_INDEX_FILE="$idx" git -C "$hk" read-tree "$1"
+        while IFS=$' \t' read -r mode _ oid path; do
+            GIT_INDEX_FILE="$idx" git -C "$hk" update-index --force-remove "$path"
+            GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "$mode,$oid,managed/${path#.loom/}"
+        done < <(git -C "$hk" ls-tree -r "$1" -- .loom)
+        link="$(printf managed | git -C "$hk" hash-object -w --stdin)"
+        GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "120000,$link,.loom"
+        tree="$(GIT_INDEX_FILE="$idx" git -C "$hk" write-tree)"
+        git -C "$hk" -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$BASE" -m linked
+    }
+    relink "$(<"$WORKDIR/hp-pinned-linked.base")" > "$WORKDIR/hp-pinned-linked.base"
+    git -C "$hk" update-ref HEAD "$(relink HEAD)"
+    mv "$hk/.loom" "$hk/managed"; ln -s managed "$hk/.loom"
+    assert_eq MANAGED "$(cls_of "$(swp pinned-linked "$SETLIST")" .claude/settings.json)" "a pinned hook under a linked .loom -> MANAGED"
+    pinned_copy pinned "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    # Simulate a release read error for this otherwise admissible pinned hook.
+    OUT="$(
+        cmp() {
+            if [[ "$3" == "$REL6/defaults/hooks/guard-worktree-paths.sh" ]]; then
+                return 2
+            fi
+            command cmp "$@"
+        }
+        swp pinned "$SETLIST"
+    )"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "a pin cannot excuse a failed release hook comparison"
+    assert_eq dirty "$(last "$OUT")" "a comparison error holds the settings proof"
+    # The proof must account for an unchanged, differing hook even when the
+    # head settings omit its entry and another differing hook has a valid pin.
+    variant incomplete 'del(.hooks.SessionStart)'
+    printf '# unpinned repo copy\n' >> "$WORKDIR/hp-incomplete/.loom/hooks/gh-front-env.sh"
+    printf '# pinned repo copy\n' >> "$WORKDIR/hp-incomplete/.loom/hooks/guard-worktree-paths.sh"
+    PB_BASE_HOOK=.loom/hooks/gh-front-env.sh pinned_copy incomplete-settings "$WORKDIR/hp-incomplete" hooks/guard-worktree-paths.sh
+    ERR="$WORKDIR/incomplete-settings.err"
+    OUT="$(swp incomplete-settings "$SETLIST" 2>"$ERR")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "settings that omit a present, differing unpinned hook -> OFF_SURFACE"
+    assert_contains "$(<"$ERR")" ".loom/hooks/gh-front-env.sh differs from the release" "the incomplete replay names the hook that failed provenance"
+
+    PB_PIN_LINK=../config/pins.txt pinned_copy pinned-symlink "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq yes "$(installer_honours "$WORKDIR/hp-pinned-symlink/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer sees the pin in the symlink's target file"
+    assert_eq MANAGED "$(cls_of "$(swp pinned-symlink "$SETLIST")" .claude/settings.json)" "a symlink to a committed regular pin file -> MANAGED"
+    ln -sfn "$WORKDIR/hp-pinned/.loom/resync-ignore" "$WORKDIR/hp-pinned-symlink/.loom/resync-ignore"
+    git -C "$WORKDIR/hp-pinned-symlink" add .loom/resync-ignore
+    git -C "$WORKDIR/hp-pinned-symlink" -c user.name=t -c user.email=t@t commit -qm "pin link outside the tree"
+    OUT="$(swp pinned-symlink "$SETLIST")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "a pin file resolving only outside the commit cannot supply provenance"
+    assert_eq dirty "$(last "$OUT")" "a checkout-external pin link holds the scope proof"
+    PB_PIN_LINK=hooks/guard-worktree-paths.sh pinned_copy pin-shaped-link "$WORKDIR/hp-edited" ""
+    assert_eq no "$(installer_honours "$WORKDIR/hp-pin-shaped-link/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer finds no pin in the linked hook script"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pin-shaped-link "$SETLIST")" .claude/settings.json)" "a symlink whose target path looks like a pin supplies no pin"
+
+    # The pin admits the script and nothing else: each extra still fails.
+    pinned_copy pinned-perm "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
+    jq '.permissions.allow += ["Bash(rm:*)"]' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-perm/.claude/settings.json"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-perm "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra permission -> OFF_SURFACE"
+    pinned_copy pinned-hook "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
+    jq '.hooks.Notification = [{"matcher":"","hooks":[{"type":"command","command":"./extra.sh"}]}]' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-hook/.claude/settings.json"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-hook "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra hook -> OFF_SURFACE"
+    pinned_copy pinned-tmo "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
+    jq '.hooks.PreToolUse |= map(.hooks |= map(if (.command | contains(".loom/hooks/guard-worktree-paths.sh")) then .timeout = 600 else . end))' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-tmo/.claude/settings.json"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-tmo "$SETLIST")" .claude/settings.json)" "a pinned hook plus an edited timeout -> OFF_SURFACE"
+    # Absent from disk or a symlink, a pinned hook is not wired, as an unpinned
+    # one is not; and the launcher stays the release's, pin or no pin.
+    rm -rf "$WORKDIR/hp-pinned-gone"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-gone"; cp "$WORKDIR/hp-pinned.base" "$WORKDIR/hp-pinned-gone.base"
+    rm -f "$WORKDIR/hp-pinned-gone/.loom/hooks/guard-worktree-paths.sh"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-gone "$SETLIST")" .claude/settings.json)" "a pinned hook the head does not carry -> OFF_SURFACE"
+    rm -rf "$WORKDIR/hp-pinned-link"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-link"; cp "$WORKDIR/hp-pinned.base" "$WORKDIR/hp-pinned-link.base"
+    rm -f "$WORKDIR/hp-pinned-link/.loom/hooks/guard-worktree-paths.sh"
+    ln -s "$REL6/defaults/hooks/guard-worktree-paths.sh" "$WORKDIR/hp-pinned-link/.loom/hooks/guard-worktree-paths.sh"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-link "$SETLIST")" .claude/settings.json)" "a pinned hook that is a symlink -> OFF_SURFACE"
+    pinned_copy pinned-launcher "$WORKDIR/hp-launcher" hooks/hook-wiring.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-launcher "$SETLIST")" .claude/settings.json)" "a pinned launcher that differs from the release -> OFF_SURFACE"
+    # A pin for something else admits nothing.
+    pinned_copy pinned-other "$WORKDIR/hp-edited" hooks/post-worktree.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-other "$SETLIST")" .claude/settings.json)" "a differing script that some other pin does not name -> OFF_SURFACE"
+    # The proof reads the pin and the hook from the commits (#17200 review).
+    PB_NOPIN=1 pinned_copy pinned-nobasepin "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nobasepin "$SETLIST")" .claude/settings.json)" "a pin the PR itself adds (absent at the base) -> OFF_SURFACE"
+    PB_NOHOOK=1 pinned_copy pinned-nobasehook "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nobasehook "$SETLIST")" .claude/settings.json)" "an existing pin whose hook first appears in the PR -> OFF_SURFACE"
+    PB_UNCOMMITTED=1 pinned_copy pinned-local "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-local "$SETLIST")" .claude/settings.json)" "a pin file only in the checkout (not in HEAD) -> OFF_SURFACE"
+    # Entries the installer does not honour for .loom/hooks/x.sh.
+    pinned_copy pinned-double "$WORKDIR/hp-edited" .loom/.loom/hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-double "$SETLIST")" .claude/settings.json)" "a .loom/.loom/ doubled pin -> OFF_SURFACE (the installer misses it)"
+    # The named release's is_ignored() may trim only what the locale calls a
+    # space (v0.20.182 does), so an entry padded with any other space admits
+    # nothing, in any locale. ASCII whitespace is trimmed by every release.
+    released_honours() { ( while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" == "$2" ]] && exit 0; done <"$1"; exit 1 ) && echo yes || echo no; }
+    unicode_locale="$(locale -a | awk 'tolower($0) ~ /utf-?8/ { print; exit }')"
+    for pin_locale in C ${unicode_locale:+"$unicode_locale"}; do
+        for space in $'\t' $'\xe2\x80\x83' $'\xe3\x80\x80' $'\xc2\xa0'; do
+            expected_class=OFF_SURFACE; [[ "$space" == $'\t' ]] && expected_class=MANAGED
+            pinned_copy pinned-space "$WORKDIR/hp-edited" "${space}hooks/guard-worktree-paths.sh${space}"
+            space_bytes="$(LC_ALL=C printf '%q' "$space")"
+            if [[ "$expected_class" == MANAGED || "$pin_locale" == C ]]; then
+                expected_pin=no; [[ "$expected_class" == MANAGED ]] && expected_pin=yes
+                assert_eq "$expected_pin" "$(export LC_ALL="$pin_locale"; released_honours "$WORKDIR/hp-pinned-space/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "a released installer reads pin whitespace $space_bytes in $pin_locale"
+            fi
+            assert_eq "$expected_class" "$(cls_of "$(LC_ALL="$pin_locale" swp pinned-space "$SETLIST")" .claude/settings.json)" "the replay admits only what every release honours: $space_bytes in $pin_locale"
+        done
+    done
+
     # Inputs it cannot read or parse.
     rm -rf "$WORKDIR/hp-bad"; cp -a "$HP" "$WORKDIR/hp-bad"
     printf '{ "hooks": ' > "$WORKDIR/hp-bad/.claude/settings.json"
@@ -445,7 +674,312 @@ JSON
 fi
 
 # =====================================================================
-# 1c. The title trigger: both resync PR forms, and nothing else (#17039)
+# 1c. Installer wiring in .agents/hooks.json (#17377)
+# =====================================================================
+echo "agents/hooks.json wiring (#17377)"
+if ! command -v jq >/dev/null 2>&1; then
+    echo "  SKIP: needs jq"
+else
+    REL_AH="$WORKDIR/release-ah"
+    mkdir -p "$REL_AH/defaults/scripts" "$REL_AH/defaults/hooks"
+    cp "$RESYNC" "$REL_AH/defaults/scripts/resync-installed.sh"
+    printf '#!/usr/bin/env bash\n# guard-agy-bridge.sh as released\n' > "$REL_AH/defaults/hooks/guard-agy-bridge.sh"
+    chmod +x "$REL_AH/defaults/hooks/guard-agy-bridge.sh"
+
+    # Case 1: First-time add (absent at base, created by installer)
+    AH_ADD="$WORKDIR/ah-add"
+    mkdir -p "$AH_ADD/.loom/hooks"
+    git -C "$AH_ADD" init -q -b main
+    printf 'readme\n' > "$AH_ADD/README.md"
+    git -C "$AH_ADD" add -A >/dev/null 2>&1
+    git -C "$AH_ADD" commit -qm "base" >/dev/null 2>&1
+    AH_ADD_BASE="$(git -C "$AH_ADD" rev-parse HEAD)"
+    cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_ADD/.loom/hooks/guard-agy-bridge.sh"
+    _resync_replay_agents_hooks "$REL_AH" "$AH_ADD" 0 >/dev/null
+    git -C "$AH_ADD" add -A >/dev/null 2>&1
+    git -C "$AH_ADD" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
+
+    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_ADD" 1)" "fixture: already-wired installer dry-run is a no-op after first-time add"
+    BEFORE="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "first-time add of .agents/hooks.json -> MANAGED"
+    assert_eq clean "$(last "$OUT")" "first-time add of .agents/hooks.json as sole diff row -> clean"
+    AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
+    assert_eq "$BEFORE" "$AFTER" "agents/hooks.json proof leaves the PR head checkout untouched"
+
+    # Change only the Git mode so a proof based on the file bytes or working
+    # tree permissions cannot mistake it for installer output.
+    AH_EXEC="$WORKDIR/ah-executable"
+    cp -a "$AH_ADD" "$AH_EXEC"
+    AH_EXEC_BASE="$(git -C "$AH_EXEC" rev-parse HEAD)"
+    git -C "$AH_EXEC" update-index --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC" commit -qm "mark registration executable"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "first-time registration committed executable -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "first-time registration committed executable -> dirty"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_EXEC_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mode-only change to an existing registration -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "mode-only change to an existing registration -> dirty"
+
+    # Git ignores an absent registration at the base. The head tracks the
+    # exact installer JSON and, in the nested case, drops the ignore rule.
+    for AH_IGNORE_FILE in .gitignore .agents/.gitignore; do
+        AH_IGNORED="$WORKDIR/ah-ignored-${AH_IGNORE_FILE//\//-}"
+        mkdir -p "$AH_IGNORED/.agents" "$AH_IGNORED/.loom/hooks"
+        git -C "$AH_IGNORED" init -q -b main
+        cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_IGNORED/.loom/hooks/guard-agy-bridge.sh"
+        AH_IGNORE_PATTERN=/.agents/hooks.json
+        [[ "$AH_IGNORE_FILE" == .gitignore ]] || AH_IGNORE_PATTERN=/hooks.json
+        printf '%s\n' "$AH_IGNORE_PATTERN" > "$AH_IGNORED/$AH_IGNORE_FILE"
+        git -C "$AH_IGNORED" add -f -- "$AH_IGNORE_FILE" .loom/hooks/guard-agy-bridge.sh
+        git -C "$AH_IGNORED" commit -qm "base with ignore rule"
+        AH_IGNORED_BASE="$(git -C "$AH_IGNORED" rev-parse HEAD)"
+        if _resync_replay_agents_hooks "$REL_AH" "$AH_IGNORED" 0 >/dev/null \
+            && [[ ! -e "$AH_IGNORED/.agents/hooks.json" ]]; then
+            pass "fixture: installer leaves registration ignored by $AH_IGNORE_FILE absent"
+        else
+            fail "fixture: installer did not skip registration ignored by $AH_IGNORE_FILE"
+        fi
+        cp "$AH_ADD/.agents/hooks.json" "$AH_IGNORED/.agents/hooks.json"
+        git -C "$AH_IGNORED" add -f .agents/hooks.json
+        if [[ "$AH_IGNORE_FILE" == .agents/.gitignore ]]; then
+            git -C "$AH_IGNORED" rm -q "$AH_IGNORE_FILE"
+        fi
+        git -C "$AH_IGNORED" commit -qm "add registration"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORED" "$AH_IGNORED_BASE")"
+        assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "add ignored at the base by $AH_IGNORE_FILE -> OFF_SURFACE"
+        assert_eq dirty "$(last "$OUT")" "add ignored at the base by $AH_IGNORE_FILE -> dirty"
+    done
+
+    # Add with extra sibling key in head -> OFF_SURFACE & dirty
+    rm -rf "$WORKDIR/ah-add-extra"; cp -a "$AH_ADD" "$WORKDIR/ah-add-extra"
+    jq '. + {"extra": {}}' "$AH_ADD/.agents/hooks.json" > "$WORKDIR/ah-add-extra/.agents/hooks.json"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-add-extra" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "add with extra sibling key -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "add with extra sibling key -> dirty"
+
+    # Case 2: Merge preserving a sibling bundle
+    AH_MOD="$WORKDIR/ah-mod"
+    mkdir -p "$AH_MOD/.agents" "$AH_MOD/.loom/hooks"
+    git -C "$AH_MOD" init -q -b main
+    cat > "$AH_MOD/.agents/hooks.json" <<'JSON'
+{
+  "count": 1,
+  "repo-skills-handoff": {
+    "Stop": [
+      { "type": "command", "command": "./repo-handoff.sh" }
+    ]
+  }
+}
+JSON
+    git -C "$AH_MOD" add -A >/dev/null 2>&1
+    # A committed registration remains updatable even when it matches a rule.
+    printf '/.agents/hooks.json\n' > "$AH_MOD/.gitignore"
+    git -C "$AH_MOD" add .gitignore
+    git -C "$AH_MOD" commit -qm "base" >/dev/null 2>&1
+    AH_MOD_BASE="$(git -C "$AH_MOD" rev-parse HEAD)"
+    cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_MOD/.loom/hooks/guard-agy-bridge.sh"
+    _resync_replay_agents_hooks "$REL_AH" "$AH_MOD" 0 >/dev/null
+    git -C "$AH_MOD" add -A >/dev/null 2>&1
+    git -C "$AH_MOD" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
+
+    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_MOD" 1)" "fixture: already-wired installer dry-run is a no-op after merge"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
+    assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
+
+    # A faithful update preserves an executable mode already present at base.
+    AH_EXEC_MOD="$WORKDIR/ah-mod-executable"
+    cp -a "$AH_MOD" "$AH_EXEC_MOD"
+    git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" > "$AH_EXEC_MOD/.agents/hooks.json"
+    chmod 0755 "$AH_EXEC_MOD/.agents/hooks.json"
+    git -C "$AH_EXEC_MOD" add --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "executable base registration"
+    AH_EXEC_MOD_BASE="$(git -C "$AH_EXEC_MOD" rev-parse HEAD)"
+    _resync_replay_agents_hooks "$REL_AH" "$AH_EXEC_MOD" 0 >/dev/null
+    git -C "$AH_EXEC_MOD" add -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "update executable registration"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC_MOD" "$AH_EXEC_MOD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "installer update preserving executable mode -> MANAGED"
+    assert_eq clean "$(last "$OUT")" "installer update preserving executable mode -> clean"
+
+    # Key order is not a difference
+    rm -rf "$WORKDIR/ah-mod-keys"; cp -a "$AH_MOD" "$WORKDIR/ah-mod-keys"
+    jq -S . "$AH_MOD/.agents/hooks.json" > "$WORKDIR/ah-mod-keys/.agents/hooks.json"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-mod-keys" "$AH_MOD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json: key order is not a difference"
+    assert_eq clean "$(last "$OUT")" "agents/hooks.json: key order stays clean"
+
+    # Simulate a failed copy over an existing file, even when run as root.
+    # The PR head simply reformats the base, so comparing after a failed
+    # replay would accept the old JSON without the required bundle.
+    AH_REFORMAT="$WORKDIR/ah-mod-reformatted"
+    cp -a "$AH_MOD" "$AH_REFORMAT"
+    git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" | jq -c . > "$AH_REFORMAT/.agents/hooks.json"
+    with_failed_hooks_copy() (
+        cp() {
+            [[ "${2:-}" != */.agents/hooks.json ]] || return 1
+            command cp "$@"
+        }
+        "$@"
+    )
+    AH_BEFORE="$(<"$AH_REFORMAT/.agents/hooks.json")"
+    AH_COPY_RC=0
+    AH_COPY_OUT="$(with_failed_hooks_copy _resync_replay_agents_hooks "$REL_AH" "$AH_REFORMAT" 0 2>&1)" || AH_COPY_RC=$?
+    assert_contains "$AH_COPY_OUT" "failed to update .agents/hooks.json" "fixture: installer reached the failing copy"
+    assert_eq 1 "$AH_COPY_RC" "fixture: a failed copy makes replay fail"
+    assert_eq "$AH_BEFORE" "$(<"$AH_REFORMAT/.agents/hooks.json")" "fixture: the failed copy leaves the original JSON"
+    assert_eq "" "$(find "$AH_REFORMAT/.agents" -name '.hooks.json.*' -print)" "fixture: the failed copy cleans up the staged file"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | with_failed_hooks_copy resync_pr_scope "$REL_AH" "$AH_REFORMAT" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "failed installer copy -> OFF_SURFACE even when base and head JSON match"
+    assert_eq dirty "$(last "$OUT")" "failed installer copy -> dirty"
+
+    # Status 'added' when path already exists at diff base -> OFF_SURFACE & dirty
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "status added when base already has .agents/hooks.json -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "status added when base already has .agents/hooks.json -> dirty"
+
+    # Status 'modified' when path is absent at diff base -> OFF_SURFACE & dirty
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "status modified when base lacks .agents/hooks.json -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "status modified when base lacks .agents/hooks.json -> dirty"
+
+    # Tampered head variants: all OFF_SURFACE & dirty
+    ah_variant() {
+        rm -rf "$WORKDIR/ah-v-$1"; cp -a "$AH_MOD" "$WORKDIR/ah-v-$1"
+        jq "$2" "$AH_MOD/.agents/hooks.json" > "$WORKDIR/ah-v-$1/.agents/hooks.json"
+        OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-v-$1" "$AH_MOD_BASE")"
+        assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json $1 -> OFF_SURFACE"
+        assert_eq dirty "$(last "$OUT")" "agents/hooks.json $1 -> dirty"
+    }
+    ah_variant edited-cmd '.["loom-guards"].Stop[0].command = "../.loom/hooks/evil.sh"'
+    ah_variant extra-guard '.["loom-guards"].Stop += [{"type":"command","command":"./extra.sh"}]'
+    ah_variant changed-sibling '.["repo-skills-handoff"].Stop[0].command = "./changed.sh"'
+    ah_variant removed-sibling 'del(.["repo-skills-handoff"])'
+
+    # Invalid / non-object JSON at head
+    rm -rf "$WORKDIR/ah-badjson"; cp -a "$AH_MOD" "$WORKDIR/ah-badjson"
+    printf '{not json\n' > "$WORKDIR/ah-badjson/.agents/hooks.json"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badjson" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "invalid JSON at head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "invalid JSON at head -> dirty"
+
+    # With a permissive parser the malformed sibling compares equal to the
+    # installer's valid output. Exercise the same bytes on either side.
+    AH_LEADING_ZERO="$WORKDIR/ah-leading-zero"
+    cp -a "$AH_MOD" "$AH_LEADING_ZERO"
+    sed 's/"count": 1,/"count": 01,/' "$AH_MOD/.agents/hooks.json" > "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "malformed numeric sibling"
+    AH_INVALID_BASE="$(git -C "$AH_LEADING_ZERO" rev-parse HEAD)"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at head -> dirty"
+
+    cp "$AH_MOD/.agents/hooks.json" "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "correct malformed numeric sibling"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_INVALID_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at base -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at base -> dirty"
+
+    rm -rf "$WORKDIR/ah-array"; cp -a "$AH_MOD" "$WORKDIR/ah-array"
+    printf '[]\n' > "$WORKDIR/ah-array/.agents/hooks.json"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-array" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "non-object JSON at head -> dirty"
+
+    # Invalid / non-object JSON at base (for modified)
+    AH_BADBASE="$WORKDIR/ah-badbase"
+    mkdir -p "$AH_BADBASE/.agents" "$AH_BADBASE/.loom/hooks"
+    git -C "$AH_BADBASE" init -q -b main
+    printf '[]\n' > "$AH_BADBASE/.agents/hooks.json"
+    git -C "$AH_BADBASE" add -A >/dev/null 2>&1
+    git -C "$AH_BADBASE" commit -qm "base" >/dev/null 2>&1
+    AH_BADBASE_SHA="$(git -C "$AH_BADBASE" rev-parse HEAD)"
+    cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_BADBASE/.loom/hooks/guard-agy-bridge.sh"
+    cp "$AH_ADD/.agents/hooks.json" "$AH_BADBASE/.agents/hooks.json"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_BADBASE" "$AH_BADBASE_SHA")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at base -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "non-object JSON at base -> dirty"
+
+    # The contents match a replay that processes each input object separately,
+    # but a registration must be a single JSON document.
+    AH_STREAM="$WORKDIR/ah-json-stream"
+    cp -a "$AH_MOD" "$AH_STREAM"
+    printf '{"first":1}\n{"second":2}\n' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "base with two JSON objects"
+    AH_STREAM_BASE="$(git -C "$AH_STREAM" rev-parse HEAD)"
+    jq -n --slurpfile registration "$AH_ADD/.agents/hooks.json" \
+        '({first: 1}, {second: 2}) + $registration[0]' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "add hooks to both objects"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_STREAM" "$AH_STREAM_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "stream of JSON objects -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "stream of JSON objects -> dirty"
+
+    # Symlinked registration paths
+    rm -rf "$WORKDIR/ah-symfile"; cp -a "$AH_ADD" "$WORKDIR/ah-symfile"
+    mv "$WORKDIR/ah-symfile/.agents/hooks.json" "$WORKDIR/ah-symfile/real-hooks.json"
+    ln -s ../real-hooks.json "$WORKDIR/ah-symfile/.agents/hooks.json"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symfile" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked .agents/hooks.json -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "symlinked .agents/hooks.json -> dirty"
+
+    rm -rf "$WORKDIR/ah-symdir"; cp -a "$AH_ADD" "$WORKDIR/ah-symdir"
+    mv "$WORKDIR/ah-symdir/.agents" "$WORKDIR/ah-symdir/real-agents"
+    ln -s real-agents "$WORKDIR/ah-symdir/.agents"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symdir" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked .agents dir -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "symlinked .agents dir -> dirty"
+
+    # Missing / unreadable diff base
+    for badbase in "" "${AH_ADD_BASE:0:10}" "0000000000000000000000000000000000000000" "--all"; do
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$badbase")"
+        assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json bad diff base '$badbase' -> OFF_SURFACE"
+        assert_eq dirty "$(last "$OUT")" "agents/hooks.json bad diff base '$badbase' -> dirty"
+    done
+
+    # Missing, mismatched, or symlinked bridge
+    rm -rf "$WORKDIR/ah-nobridge"; cp -a "$AH_ADD" "$WORKDIR/ah-nobridge"
+    rm -f "$WORKDIR/ah-nobridge/.loom/hooks/guard-agy-bridge.sh"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-nobridge" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "missing guard-agy-bridge.sh -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "missing guard-agy-bridge.sh -> dirty"
+
+    rm -rf "$WORKDIR/ah-badbridge"; cp -a "$AH_ADD" "$WORKDIR/ah-badbridge"
+    printf '# tampered\n' >> "$WORKDIR/ah-badbridge/.loom/hooks/guard-agy-bridge.sh"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badbridge" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mismatched guard-agy-bridge.sh -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "mismatched guard-agy-bridge.sh -> dirty"
+
+    rm -rf "$WORKDIR/ah-symbridge"; cp -a "$AH_ADD" "$WORKDIR/ah-symbridge"
+    mv "$WORKDIR/ah-symbridge/.loom/hooks/guard-agy-bridge.sh" "$WORKDIR/ah-symbridge/real-bridge.sh"
+    ln -s ../../real-bridge.sh "$WORKDIR/ah-symbridge/.loom/hooks/guard-agy-bridge.sh"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symbridge" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked guard-agy-bridge.sh -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "symlinked guard-agy-bridge.sh -> dirty"
+
+    # Removed registration (and non-add/modify statuses)
+    for badst in removed renamed copied changed; do
+        OUT="$(printf '%s\t.agents/hooks.json\n' "$badst" | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+        assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json $badst -> OFF_SURFACE"
+        assert_eq dirty "$(last "$OUT")" "agents/hooks.json $badst -> dirty"
+    done
+
+    # Pinned registration in every spelling honored by is_ignored(), including ./.loom/.agents/hooks.json
+    for pin in '.agents/hooks.json' './.agents/hooks.json' '.loom/.agents/hooks.json' './.loom/.agents/hooks.json' 'hooks.json'; do
+        rm -rf "$WORKDIR/ah-pin"; cp -a "$AH_ADD" "$WORKDIR/ah-pin"
+        printf '%s\n' "$pin" > "$WORKDIR/ah-pin/.loom/resync-ignore"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-pin" "$AH_ADD_BASE")"
+        assert_eq REPO_OWNED "$(cls_of "$OUT" .agents/hooks.json)" "pinned .agents/hooks.json ($pin) -> REPO_OWNED"
+        assert_eq dirty "$(last "$OUT")" "pinned .agents/hooks.json ($pin) -> dirty"
+    done
+fi
+
+# =====================================================================
+# 1d. The title trigger: both resync PR forms, and nothing else (#17039)
 # =====================================================================
 # The title only decides whether the rule is loaded; conditions 2 and 3
 # decide whether it applies. Until 2026-12-06 the rule named the versionless
@@ -472,7 +1006,7 @@ done
 resync_pr_title; assert_eq 1 "$?" "no title at all -> not a resync PR (fail closed)"
 
 # =====================================================================
-# 1d. A removed generated skill: derived, not listed (#17282)
+# 1e. A removed generated skill: derived, not listed (#17282)
 # =====================================================================
 # retire_agent_skills() (#12507) deletes an installed
 # .agents/skills/loom-<name>/SKILL.md that carries the marker once the release
@@ -641,12 +1175,209 @@ rm -f "$HS/.loom/resync-ignore"
 assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
 
 # =====================================================================
+# 1e. GitHub `renamed` rows (#17374)
+# =====================================================================
+echo "renamed entries (#17374)"
+RELR="$WORKDIR/release-rename"
+mkdir -p "$RELR/defaults/.agents/skills/loom-judge/references" "$RELR/defaults/scripts"
+printf '<!-- loom-managed-skill -->\n# judge\n' > "$RELR/defaults/.agents/skills/loom-judge/SKILL.md"
+printf '# judge reference\n' > "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md"
+printf 'tool\n' > "$RELR/defaults/scripts/tool.sh"
+printf 'scripts/status.sh\n' > "$RELR/defaults/.loom-retired.list"
+
+HR="$WORKDIR/head-rename"
+mkdir -p "$HR/.agents/skills/loom-judge-reference" "$HR/.agents/skills/loom-custom" "$HR/.loom/scripts"
+printf '<!-- loom-managed-skill -->\n# judge reference\n' > "$HR/.agents/skills/loom-judge-reference/SKILL.md"
+printf '# consumer-authored skill\n' > "$HR/.agents/skills/loom-custom/SKILL.md"
+printf 'old status\n' > "$HR/.loom/scripts/status.sh"
+git -C "$HR" init -q
+git -C "$HR" add -A
+git -C "$HR" commit -q -m "base"
+RN_BASE="$(git -C "$HR" rev-parse HEAD)"
+
+rm -rf "$HR/.agents/skills/loom-judge-reference" "$HR/.agents/skills/loom-custom" "$HR/.loom/scripts/status.sh"
+mkdir -p "$HR/.agents/skills/loom-judge/references"
+cp "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+cp "$RELR/defaults/scripts/tool.sh" "$HR/.loom/scripts/tool.sh"
+git -C "$HR" add -A
+git -C "$HR" commit -q -m "resync"
+
+rn_scope() { printf '%s\n' "$1" | resync_pr_scope "$RELR" "$HR" "${2-$RN_BASE}"; }
+
+# Exact v0.20.125 generated-skill move as the only row -> PAYLOAD and clean.
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq PAYLOAD "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "valid generated-skill rename -> PAYLOAD"
+assert_eq clean "$(last "$OUT")" "valid generated-skill rename as only row -> clean"
+
+# Published jq input shape from the recipe, fed directly into resync_pr_scope.
+if command -v jq >/dev/null 2>&1; then
+    RN_JSON='[{"status":"renamed","filename":".agents/skills/loom-judge/references/judge-reference.md","previous_filename":".agents/skills/loom-judge-reference/SKILL.md"},{"status":"added","filename":".loom/scripts/tool.sh"}]'
+    OUT="$(printf '%s' "$RN_JSON" | jq -r '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+    assert_eq PAYLOAD "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "published jq recipe: renamed skill -> PAYLOAD"
+    assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "published jq recipe: added file without previous_filename -> PAYLOAD"
+    assert_eq clean "$(last "$OUT")" "published jq recipe: mixed renamed + added -> clean"
+fi
+
+# Listed retirement rename -> PAYLOAD and clean.
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/scripts/status.sh')"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "listed retirement rename -> PAYLOAD"
+assert_eq clean "$(last "$OUT")" "listed retirement rename -> clean"
+
+# A byte-identical defaults file can still be excluded from the installed
+# payload. The same membership rule applies whether GitHub pairs the retirement
+# with an addition or reports the addition on its own.
+printf '  .claude/commands/loom/internal.md  # Loom-only\n' > "$RELR/defaults/.loom-internal.list"
+for dest in \
+    .loom/hooks/example-context/universal.md \
+    .loom/hooks/guard-readonly-dirs.sh.template \
+    .loom/hooks/example-context/example.sh \
+    .claude/commands/loom/internal.md; do
+    src="${dest#.loom/}"
+    mkdir -p "$RELR/defaults/$(dirname "$src")" "$HR/$(dirname "$dest")"
+    printf 'release bytes\n' > "$RELR/defaults/$src"
+    cp "$RELR/defaults/$src" "$HR/$dest"
+    OUT="$(rn_scope "$(printf 'renamed\t%s\t.loom/scripts/status.sh' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "rename to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "rename to excluded payload ($dest) -> dirty"
+    OUT="$(rn_scope "$(printf 'added\t%s' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "addition to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "addition to excluded payload ($dest) -> dirty"
+done
+
+for hook in hooks/guard.sh hooks/tests/test-hook.sh; do
+    mkdir -p "$RELR/defaults/$(dirname "$hook")" "$HR/.loom/$(dirname "$hook")"
+    printf 'release hook\n' > "$RELR/defaults/$hook"
+    cp "$RELR/defaults/$hook" "$HR/.loom/$hook"
+    OUT="$(rn_scope "$(printf 'renamed\t.loom/%s\t.loom/scripts/status.sh' "$hook")")"
+    assert_eq PAYLOAD "$(cls_of "$OUT" ".loom/$hook")" "rename to installed hook ($hook) -> PAYLOAD"
+    assert_eq clean "$(last "$OUT")" "rename to installed hook ($hook) -> clean"
+done
+
+# A listed retirement is matched at its installed path (scripts/status.sh ->
+# .loom/scripts/status.sh); a repo-root namesake is the consumer's (#17378).
+mkdir -p "$HR/scripts"; printf 'consumer\n' > "$HR/scripts/status.sh"
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\tscripts/status.sh')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .loom/scripts/tool.sh)" "rename from repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "rename from repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\tscripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" scripts/status.sh)" "removal of repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "removal of repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\t.loom/scripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/status.sh)" "removal of the installed path of a listed retirement -> PAYLOAD"
+rm -rf "$HR/scripts"
+
+# Rejection cases -> OFF_SURFACE and dirty.
+for rn_case in \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge/references/judge-reference.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t/etc/passwd' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t../escape' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/../loom-judge-reference/SKILL.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-custom/SKILL.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge/SKILL.md' \
+    $'renamed\tsrc/design.v\t.loom/scripts/status.sh' \
+    $'renamed\t.loom/scripts/unknown.sh\t.loom/scripts/status.sh'; do
+    dest="$(awk -F'\t' '{print $2}' <<<"$rn_case")"
+    OUT="$(rn_scope "$rn_case")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "rejected rename ($(printf '%s' "$rn_case" | tr '\t' ' ')) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "rejected rename -> dirty"
+done
+
+# Missing DIFF_BASE leaves marker-proven skill rename unproven -> OFF_SURFACE, dirty.
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md' '')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "renamed retired skill without DIFF_BASE -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "renamed retired skill without DIFF_BASE -> dirty"
+
+# Byte-different destination -> OFF_SURFACE, dirty.
+printf '# drifted\n' > "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "byte-different rename destination -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "byte-different rename destination -> dirty"
+
+# Symlinked destination -> OFF_SURFACE, dirty.
+ln -sf "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "symlinked rename destination -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "symlinked rename destination -> dirty"
+
+# Restore faithful destination for pin & repo-owned checks.
+rm -f "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+cp "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+
+# Repo-owned path on either side -> REPO_OWNED, dirty.
+OUT="$(rn_scope $'renamed\t.loom/config.json\t.loom/scripts/status.sh')"
+assert_eq REPO_OWNED "$(cls_of "$OUT" .loom/config.json)" "repo-owned destination -> REPO_OWNED"
+assert_eq dirty "$(last "$OUT")" "repo-owned destination -> dirty"
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/config.json')"
+assert_eq REPO_OWNED "$(cls_of "$OUT" .loom/scripts/tool.sh)" "repo-owned source -> REPO_OWNED"
+assert_eq dirty "$(last "$OUT")" "repo-owned source -> dirty"
+
+# Pins on destination or source, in repo-relative and installer spellings -> REPO_OWNED, dirty.
+for pin in \
+    '.agents/skills/loom-judge/references/judge-reference.md' \
+    'agents-skills/loom-judge/references/judge-reference.md' \
+    '.loom/agents-skills/loom-judge/references/judge-reference.md' \
+    '.agents/skills/loom-judge-reference/SKILL.md' \
+    'agents-skills/loom-judge-reference/SKILL.md' \
+    '.loom/agents-skills/loom-judge-reference/SKILL.md'; do
+    printf '%s\n' "$pin" > "$HR/.loom/resync-ignore"
+    OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+    assert_eq REPO_OWNED "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "pin ($pin) on rename -> REPO_OWNED"
+    assert_eq dirty "$(last "$OUT")" "pin ($pin) on rename -> dirty"
+done
+rm -f "$HR/.loom/resync-ignore"
+
+# =====================================================================
 # 2. The two role copies, and the two skill twins, are the same code
 # =====================================================================
 echo "mirrors"
 assert_eq "$SHARED_FN" "$(fence_with "$SHARED_SKILL" 'resync_pr_scope() {')" "the shared skill twin carries the same classifier"
+assert_eq "$SHARED_FN" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync_pr_scope() {')" "the Doctor shared skill twin carries the same classifier"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')" "judge.md and doctor.md carry no copy of the classifier (one source, load-gated)"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_title() {')$(fence_with "$DOCTOR_MD" 'resync_pr_title() {')" "judge.md and doctor.md carry no copy of the title trigger (one source, load-gated)"
+
+# links_to <page> <file name> -- <page> has a Markdown link whose destination
+# is the sibling <file name> itself: bare or "./"-prefixed, with or without a
+# "#fragment". The name in a label or in prose, or inside a longer destination
+# (<file name>.old), takes a reader nowhere.
+links_to() {
+    local dest
+    while IFS= read -r dest; do
+        dest="${dest#']('}"
+        dest="${dest%')'}"
+        dest="${dest%%#*}"
+        [[ "${dest#./}" == "$2" ]] && return 0
+    done < <(grep -oE '\]\([^()[:space:]]+\)' "$1")
+    return 1
+}
+# Pinned here because this tree's single page never needs a link.
+for d in 'p-part2.md yes' './p-part2.md#a-heading yes' 'p-part2.md.old no' \
+    'p-part2.md.old#a-heading no' 'old-p-part2.md no' 'gone/p-part2.md no'; do
+    printf -- '- [p-part2.md](%s)\n' "${d% *}" > "$WORKDIR/link.md"
+    assert_eq "${d##* }" "$(links_to "$WORKDIR/link.md" p-part2.md && echo yes || echo no)" "links_to: destination '${d% *}'"
+done
+
+# reach <skill> <heading line> -- a reader who opens
+# resync-pr-upstream-defects.md reaches <heading line>: it is on that first
+# page, or the first page links to the part holding it. The generator moves each
+# contents-list link to the part its section was split onto and adds a split
+# index to the first page (#17988), so a split must not strand the rule or a
+# role's disposition on a page nothing points at.
+reach() {
+    local first hits page f
+    first="$SKILLS_DIR/$1/references/resync-pr-upstream-defects.md"
+    hits="$(while read -r f; do grep -qxF -- "$2" "$f" && echo "$f"; done < <(shared_pages "$1"))"
+    assert_eq 1 "$(grep -c . <<<"$hits")" "$1: one generated page carries '$2'"
+    page="$(head -n1 <<<"$hits")"
+    linked=no
+    [[ "$page" == "$first" ]] && linked=yes
+    links_to "$first" "${page##*/}" && linked=yes
+    assert_eq yes "$linked" "$1: the first page reaches '$2' directly or through a link"
+}
+reach loom-judge '## Rule and proof (Judge and Doctor)'
+reach loom-judge '## Judge: approve'
+reach loom-doctor '## Rule and proof (Judge and Doctor)'
+reach loom-doctor '## Doctor: hand back with no push'
 
 # The trigger and the role docs' own resync guards -- judge.md's "no
 # automated update" guard (#16226, #16170) and doctor.md's drift gate
@@ -679,8 +1410,8 @@ table_patterns() {
         printf '%s\n' $managed
     } | sort -u
 }
-# The first case arm of is_resync_surface_path(), as the Rust parity test
-# reads it: one pattern list, `\`-continued, up to the `)` that closes it.
+# The first case arm of is_resync_surface_path(): one pattern list,
+# `\`-continued, up to the `)` that closes it.
 land_patterns() {
     awk '
         /^is_resync_surface_path\(\) \{$/ { infn = 1; next }
@@ -695,14 +1426,23 @@ land_patterns() {
 TABLE="$(table_patterns "$SHARED_FN")" || exit 1
 LAND="$(land_patterns)"
 [[ -n "$LAND" ]] || { echo "FATAL: could not read is_resync_surface_path() from $LAND_RESYNC" >&2; exit 1; }
-# Two paths are resync output that land-resync-commit.sh's list does not name,
-# each for a documented reason: package.json is resync-installed.sh's #4285
-# field edit, and .loom/AGENTS.md is the guide the daemon's payload resync
-# writes (Rule::Guide), which the script only creates when absent. Everything
-# else must agree with land's list exactly.
-EXTRAS=$'package.json\n.loom/AGENTS.md'
-assert_eq "$LAND" "$(grep -vxF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE")" "the classifier's surface table mirrors is_resync_surface_path() exactly"
-assert_eq "$(sort <<<"$EXTRAS")" "$(grep -xF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE" | sort)" "the classifier also knows the two paths only resync-installed.sh / the payload resync write"
+# The two lists differ only as declared:
+#  - Table-only: package.json is resync output that land-resync-commit.sh's
+#    list does not name, for a documented reason: it is resync-installed.sh's
+#    #4285 field edit.
+#  - Land-only: .agents/hooks.json (#17432). The landing helper names the
+#    candidate path before checking its content. The classifier checks content
+#    via _resync_agents_hooks_wiring (#17377) outside its path table.
+#  - .loom/AGENTS.md (#17435) used to be table-only too; both staging
+#    classifiers name it now, so it must stay in BOTH lists.
+EXTRAS=$'package.json'
+PROVED=$'.agents/hooks.json'
+assert_eq "$(grep -vxF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "$(grep -vxF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE")" "the classifier's surface table mirrors is_resync_surface_path() exactly, save the declared differences"
+assert_eq "$(sort <<<"$EXTRAS")" "$(grep -xF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE" | sort)" "the classifier also knows the one path only resync-installed.sh writes"
+assert_eq "$PROVED" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "land-resync-commit.sh names .agents/hooks.json as a candidate"
+assert_eq yes "$(grep -qF '[[ "$p" == .agents/hooks.json ]]' <<<"$SHARED_FN" && echo yes || echo no)" "the classifier admits .agents/hooks.json through its wiring proof"
+assert_eq "" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$TABLE")" "no table entry admits .agents/hooks.json without the proof"
+assert_eq ".loom/AGENTS.md" "$(grep -xF -f <(printf '%s\n' ".loom/AGENTS.md") <<<"$LAND")" "land-resync-commit.sh names the backfilled guide .loom/AGENTS.md (#17435)"
 
 # =====================================================================
 # 4. The prose: each role carries the rule once, with its dispositions
@@ -714,6 +1454,7 @@ echo "prose"
 flat() { tr '\n' ' ' <<<"$1" | tr -s ' '; }
 SEC="$(flat "$(cat "$SHARED_MD")")"
 SSEC="$(flat "$(cat "$SHARED_SKILL")")"
+DSEC="$(flat "$(cat "$DOCTOR_SHARED_SKILL")")"
 JGATE="$(section_of "$JUDGE_MD" "$JUDGE_SECTION")"
 DGATE="$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")"
 JSGATE="$(section_of "$JUDGE_SKILL" "$JUDGE_SECTION")"
@@ -754,24 +1495,27 @@ for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'create-issue.sh --repo 2AMLogic/loom --label loom:triage' \
               'no linked issue: intentional' '--reviews-reconciled' '--overrules-prior' \
               'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file' \
-              'would prune manifest entry' 'ensure_project_hook_wiring' 'DIFF_BASE' \
+              'would prune manifest entry' 'ensure_project_hook_wiring' 'ensure_agents_hooks_json' 'DIFF_BASE' \
               'retire_agent_skills' 'loom-managed-skill' \
               'resync_agent_skills' 'agents-skills/<name>/SKILL.md' \
               'An added, removed or renamed settings file never qualifies'; do
     assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
     assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
+    assert_contains "$DSEC" "$needle" "Doctor shared skill twin: $needle"
 done
-# The trigger is stated for both title forms, once, in the shared file and its
-# skill twin (#17039): in the load trigger and in condition 1, which is
+# The trigger is stated for both title forms, once, in the shared file and each
+# role's skill twin (#17039): in the load trigger and in condition 1, which is
 # checked with the shipped predicate. The old carve-out -- the daemon's form
 # "proven" elsewhere, so to be evaluated normally -- is what sent
 # daemon-titled PRs to the operator; it must not come back.
 load_when() { awk '/^\*\*Load when\*\*/ { on = 1 } on && /^$/ { exit } on' "$1"; }
 condition_1() { awk '/^1\. The title begins/ { on = 1 } /^2\. / { exit } on' "$1"; }
-for f in "$SHARED_MD" "$SHARED_SKILL"; do
-    n="$(basename "$f")"
+for pair in "resync-pr-upstream-defects.md"$'\t'"$SHARED_MD" \
+            "shared skill twin"$'\t'"$SHARED_SKILL" \
+            "Doctor shared skill twin"$'\t'"$DOCTOR_SHARED_SKILL"; do
+    n="${pair%%$'\t'*}" f="${pair#*$'\t'}"
     LW="$(flat "$(load_when "$f")")"; C1="$(flat "$(condition_1 "$f")")"
-    [[ -n "$LW" && -n "$C1" ]] || { echo "FATAL: $f lost its load trigger or condition 1" >&2; exit 1; }
+    [[ -n "$LW" && -n "$C1" ]] || { echo "FATAL: $n lost its load trigger or condition 1" >&2; exit 1; }
     for needle in 'chore: resync installed Loom surfaces' 'chore(loom): resync installed Loom to v'; do
         assert_contains "$LW" "$needle" "$n: the load trigger names $needle"
         assert_contains "$C1" "$needle" "$n: condition 1 names $needle"
@@ -780,13 +1524,14 @@ for f in "$SHARED_MD" "$SHARED_SKILL"; do
 done
 assert_not_contains "$SEC" 'Evaluate it normally' "resync-pr-upstream-defects.md no longer sends the daemon's form to a normal review"
 assert_not_contains "$SSEC" 'Evaluate it normally' "nor does the shared skill twin"
+assert_not_contains "$DSEC" 'Evaluate it normally' "nor does the Doctor shared skill twin"
 assert_contains "$SEC" '| `RESYNC_PR_TITLE=no` |' "the table says what a non-resync title means"
 # The dry-run command the roles are told to run carries the flags part 5 pins.
 JCMD="$(fence_with "$SHARED_MD" 'resync-installed.sh --dry-run')"
 [[ -n "$JCMD" ]] || { echo "FATAL: the shared file does not prescribe the resync-installed.sh dry-run" >&2; exit 1; }
 assert_contains "$JCMD" 'resync-installed.sh --dry-run --output' "prescribes --dry-run --output (the only form legal from a linked worktree)"
 assert_contains "$JCMD" '--source "$REL"' "prescribes --source naming the release"
-assert_contains "$JCMD" ".[] | [.status, .filename] | @tsv" "feeds the classifier status+path from the paginated files endpoint"
+assert_contains "$JCMD" ".[] | [.status, .filename, (.previous_filename // empty)] | @tsv" "feeds the classifier status+path+previous_filename from the paginated files endpoint"
 assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file list"
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
 assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE"' "hands the classifier the PR's diff base (#16491)"
@@ -806,6 +1551,7 @@ assert_contains "$JCMD" 'resync-installed.sh --dry-run --output "$SCRATCH/stagin
 assert_contains "$JCMD" 'rm -rf "$SCRATCH"' "removes the scratch parent"
 assert_not_contains "$JCMD" '"$(mktemp -d)' "every scratch directory the recipe creates is named (SCRATCH), so each can be removed"
 assert_eq "$JCMD" "$(fence_with "$SHARED_SKILL" 'resync-installed.sh --dry-run')" "the shared skill twin prescribes the same dry-run"
+assert_eq "$JCMD" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync-installed.sh --dry-run')" "the Doctor shared skill twin prescribes the same dry-run"
 pass "the shared file pins the dry-run flags"
 
 # recipe_title <title> -- the recipe's own title step, run as written with gh

@@ -41,11 +41,26 @@ does a bare `Status: Proposed`. A fenced or quoted example of the phrase still
 holds: a false hold costs one operator comment, a false pass ratifies a spec.
 
 On a candidate path, a built-in or repository-configured phrase anywhere in the
-file always holds. The fallback checks a proposed or ratified status together
-with wording that links ratification to merge or approval. It skips a match
-only when the entire passage explicitly denies ratification by this merge or
-defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous wording
-still holds, even when the denial and an affirmative declaration share a
+file always holds. The fallback checks a `Proposed`, `Ratified` or
+`Partially Ratified` status together with wording that links ratification to
+merge or approval. `Partially Ratified` is that status too (#17492): an
+operator ruling can ratify part of a record and leave the rest proposed, and
+the record's own clause still decides whether its merge is the ratification
+act — a partial status by itself holds nothing. The wording is read across a
+Markdown soft wrap. The merge can be the subject of the declaration, as in
+“The merge of this PR ratifies the record” or “Merging the PR that carries
+this record ratifies it with the operator's consent.” An explicit declaration
+such as “On merge, this PR ratifies the record with the operator's sign-off”
+also holds. Blank lines, hard breaks and list items keep clauses separate, so
+adjacent metadata fields do not form a declaration. An unordered bullet has
+the same meaning as its text in prose.
+A conditional heading governs its section, including metadata and
+subsections, until the next heading at the same or a higher level. A
+conditional paragraph governs the following block, including when the
+condition is soft-wrapped or contains an abbreviation such as `Acme Inc.`.
+The detector skips a match only when the entire passage explicitly denies ratification by this
+merge or defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous
+wording still holds, even when the denial and an affirmative declaration share a
 sentence. A period after a word such as `Inc.` can belong to an abbreviation.
 The scanner keeps the hold if a denial starts after such a period, unless the
 preceding passage ends with the status field or is itself a recognized denial
@@ -81,6 +96,16 @@ operator's control moves after the merge: a 24-hour veto from the forge's
 merge timestamp, exercised by revert or by reopening the decision
 ([`ratification-lane.md` § The post-merge veto](ratification-lane.md#the-post-merge-veto)).
 
+A market **`not-applicable`** beside that ee `approve` counts as much as an
+approving market key (#17857): the market key found nothing a buyer or a
+connected device could observe, which is its own verdict, not a missing key,
+so the verb answers `keys=pass` and the notice shows `market=not-applicable`.
+A measured-failure relaxation anywhere in the EE review holds the PR.
+Truncated EE reviews and multipart reviews whose text cannot be verified
+also hold. An edit to the marker or a continuation that changes the effective
+EE classification wakes Champion at the same head
+([`ratification-lane.md` § A market `not-applicable`](ratification-lane.md#a-market-not-applicable-17857)).
+
 ## The ee key's rejection goes to Doctor (#16715)
 
 Two gaps in how a held ratification PR reached the operator, both in the
@@ -114,7 +139,9 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   the PR forever. The tick makes one `gh pr edit` (`loom:changes-requested`
   on, `loom:pr` off, `loom:blocked` off only when the other-holds read
   succeeded and said none stands) and posts one comment linking the ee
-  review.
+  review. When that head is the recorded result of a one-cycle Doctor grant,
+  the verb answers `action=capped`. Champion keeps the ratification park and
+  swaps the verdict labels. The blocking EE review closes the granted cycle.
 - **Idempotent per head.** The routing notice opens with the ordinary
   `ratification-release-respected` marker and carries
   `<!-- champion:ratification-doctor head=<sha> -->` on a line of its own —
@@ -253,8 +280,8 @@ need no change), two deliberate differences:
 2. **Release is the keys or a person's comment, not label absence.** The
    critical-file hold treats a hand-removed `loom:blocked` as the release
    (#9016). Here a removed label is re-asserted by the next tick, and only the
-   two approving keys at the head (#16711) or a trusted non-bot, non-Champion
-   comment opening with `clear the hold —`
+   two keys passing the gate at the head (#16711, #17857) or a trusted
+   non-bot, non-Champion comment opening with `clear the hold —`
    (the #12599 trusted-person rule; narrower than `merge-risk`'s phrases:
    `merge anyway` / `ok to merge` do not release a ratification) ends it.
 
@@ -298,8 +325,10 @@ holds, whatever its wording, emphasis or line wrapping:
   so `an independent review` matches in the singular and a record that asks
   for one holds: the false hold costs one operator comment;
 - the record's own PR: a merge word, or `this PR`, `that same PR`, `its own
-  PR`, `this record's own PR`. A "separate" or "later" PR is a deferral, not
-  this PR.
+  PR`, `this record's own PR`. Ratification and reviews explicitly tied to a
+  separate or later PR belong to that PR, including when the current PR
+  records the decision. A declaration or review requirement for the current
+  merge still holds when the same sentence assigns an index update to a later PR.
 
 The status line is still required, so a process description in a README and a
 bare `Status: Proposed` do not hold. A paragraph that names the pair, the PR
