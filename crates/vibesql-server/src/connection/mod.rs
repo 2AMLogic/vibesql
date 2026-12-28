@@ -36,7 +36,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -56,7 +56,7 @@ use self::{
         handle_bind, handle_close, handle_describe, handle_execute, handle_flush, handle_parse,
         handle_sync, ExtendedQueryState,
     },
-    io::read_message,
+    io::{flush_write_buffer, read_message},
     protocol::{send_backend_key_data, send_parameter_status, send_ready_for_query},
     query::execute_query,
     subscription::{handle_cross_connection_notification, handle_subscribe},
@@ -65,7 +65,7 @@ use crate::{
     auth::PasswordStore,
     config::Config,
     observability::ObservabilityProvider,
-    protocol::{FrontendMessage, TransactionStatus},
+    protocol::{BackendMessage, FrontendMessage, TransactionStatus},
     registry::DatabaseRegistry,
     session::Session,
     subscription::SubscriptionManager,
@@ -124,6 +124,12 @@ const KEEPALIVE_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 /// Interval between keepalive probes (where the platform supports it).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// SQLSTATE `25P03` (`idle_in_transaction_session_timeout`), as PostgreSQL.
+const SQLSTATE_IDLE_IN_TRANSACTION: &str = "25P03";
+/// How long to try to deliver the idle-in-transaction error to a peer that
+/// may have stopped reading. The transaction is already rolled back by then.
+const IDLE_ERROR_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Enable TCP keepalive on a pgwire client socket (#6910 review): a client
 /// whose host vanished (no FIN/RST) is eventually detected, its connection
@@ -324,10 +330,8 @@ impl ConnectionHandler {
                         fields.insert(b'V', "FATAL".to_string());
                         fields.insert(b'C', code.to_string());
                         fields.insert(b'M', e.to_string());
-                        crate::protocol::BackendMessage::ErrorResponse { fields }
-                            .encode(&mut self.write_buf);
-                        let _ =
-                            io::flush_write_buffer(&mut self.write_half, &mut self.write_buf).await;
+                        BackendMessage::ErrorResponse { fields }.encode(&mut self.write_buf);
+                        let _ = flush_write_buffer(&mut self.write_half, &mut self.write_buf).await;
                         return Err(anyhow::anyhow!("{e}"));
                     }
                 };
@@ -409,6 +413,11 @@ impl ConnectionHandler {
     /// Uses `tokio::select!` to wait on both sources simultaneously with near-zero
     /// latency, avoiding the previous 100ms polling approach.
     async fn process_queries(&mut self) -> Result<()> {
+        // When the idle-in-transaction timeout expires (#6920); `None` while
+        // it does not apply. Only frontend activity clears it, so the interval
+        // restarts after a request is processed and broadcasts do not extend it.
+        let mut idle_deadline: Option<tokio::time::Instant> = None;
+
         loop {
             // First, process any complete messages already in the buffer
             // This handles cases where multiple messages arrived in a single TCP read
@@ -430,11 +439,33 @@ impl ConnectionHandler {
                         return Ok(());
                     }
                 }
+                idle_deadline = None;
+            }
+
+            idle_deadline = self.idle_in_transaction_timeout().and_then(|timeout| {
+                idle_deadline.or_else(|| tokio::time::Instant::now().checked_add(timeout))
+            });
+            if idle_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                // A request already waiting on the socket (it arrived while a
+                // notification was being handled) is activity, not idleness.
+                match self.read_half.try_read_buf(&mut self.read_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        idle_deadline = None;
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        self.end_idle_transaction().await;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
 
             // No complete message in buffer - wait for either:
             // 1. More data from the client TCP stream
             // 2. Broadcast notifications from other connections
+            // 3. The idle-in-transaction deadline, if one is armed
             //
             // Using select! provides near-zero latency for cross-connection notifications
             // compared to the previous 100ms timeout polling approach.
@@ -446,7 +477,7 @@ impl ConnectionHandler {
                     match notification {
                         Ok(n) => {
                             if self.subscription_manager.connection_subscription_count(&self.connection_id) > 0 {
-                                handle_cross_connection_notification(
+                                let notify = handle_cross_connection_notification(
                                     &mut self.session,
                                     &self.config,
                                     &self.observability,
@@ -455,7 +486,23 @@ impl ConnectionHandler {
                                     &mut self.write_half,
                                     &mut self.write_buf,
                                     &n.affected_tables,
-                                ).await;
+                                );
+                                match idle_deadline {
+                                    // A peer that stopped reading must not stall
+                                    // the idle timer inside a notification write.
+                                    Some(deadline) => {
+                                        let cut_off = tokio::time::timeout_at(deadline, notify)
+                                            .await
+                                            .is_err();
+                                        // Cut off mid-write: the stream is unusable.
+                                        // Otherwise the check above decides.
+                                        if cut_off && !self.write_buf.is_empty() {
+                                            self.end_idle_transaction().await;
+                                            break;
+                                        }
+                                    }
+                                    None => notify.await,
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -477,12 +524,18 @@ impl ConnectionHandler {
                         }
                         Ok(_) => {
                             // Data received - loop back to decode and process messages
+                            idle_deadline = None;
                         }
                         Err(e) => {
                             return Err(e.into());
                         }
                     }
                 }
+
+                // Expiry is handled at the top of the loop
+                _ = tokio::time::sleep_until(
+                    idle_deadline.unwrap_or_else(tokio::time::Instant::now)
+                ), if idle_deadline.is_some() => {}
             }
         }
 
@@ -499,6 +552,55 @@ impl ConnectionHandler {
         }
 
         Ok(())
+    }
+
+    /// The idle-in-transaction timeout, when it currently applies: it is
+    /// configured, and this session holds its database's writer lock in an
+    /// open transaction (#6920; never the case for a replicated session).
+    fn idle_in_transaction_timeout(&self) -> Option<Duration> {
+        let ms = self.config.server.idle_in_transaction_timeout_ms;
+        let holds_writer =
+            self.session.as_ref().is_some_and(|s| s.holds_writer_lock() && s.in_transaction());
+        (ms > 0 && holds_writer).then(|| Duration::from_millis(ms))
+    }
+
+    /// End a session that stayed idle in a write transaction too long: roll
+    /// back and release the writer lock first, then tell the peer, which may
+    /// be gone or not reading. The caller closes the connection.
+    async fn end_idle_transaction(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
+        session.close().await;
+        let outcome = match crate::writer::check_writable(session.shared_database()) {
+            Ok(()) => "the transaction was rolled back",
+            // The rollback failed, so the writer lock was not released.
+            Err(_) => "the transaction could not be rolled back and writes are disabled",
+        };
+        let message = format!(
+            "terminating connection due to idle-in-transaction timeout ([server] \
+             idle_in_transaction_timeout_ms = {}); {outcome}",
+            self.config.server.idle_in_transaction_timeout_ms
+        );
+        warn!("Connection from {}: {message}", self.peer_addr);
+
+        // A partially written message is still buffered: nothing can follow it.
+        if !self.write_buf.is_empty() {
+            return;
+        }
+        let fields = [
+            (b'S', "FATAL".to_string()),
+            (b'V', "FATAL".to_string()),
+            (b'C', SQLSTATE_IDLE_IN_TRANSACTION.to_string()),
+            (b'M', message),
+        ];
+        BackendMessage::ErrorResponse { fields: fields.into() }.encode(&mut self.write_buf);
+        let send = async {
+            flush_write_buffer(&mut self.write_half, &mut self.write_buf).await?;
+            self.write_half.shutdown().await?;
+            anyhow::Ok(())
+        };
+        if !matches!(tokio::time::timeout(IDLE_ERROR_SEND_TIMEOUT, send).await, Ok(Ok(()))) {
+            debug!("Could not deliver the idle-in-transaction error to {}", self.peer_addr);
+        }
     }
 
     /// Handle a single client message

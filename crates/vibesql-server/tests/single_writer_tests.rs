@@ -210,3 +210,124 @@ async fn disconnect_releases_writer_lock() {
     }
     assert_eq!(column(&b, "SELECT id FROM t").await, ["1"]);
 }
+
+async fn idle_timeout_server(idle_ms: u64) -> TestServer {
+    let mut config = test_config();
+    config.server.busy_timeout_ms = 5_000;
+    config.server.idle_in_transaction_timeout_ms = idle_ms;
+    start_test_server_with_config(config).await
+}
+
+/// Like [`connect`], but also returns the connection task, which resolves
+/// with the error when the server ends the session on its own (#6920).
+async fn connect_watched(
+    server: &TestServer,
+) -> (Client, tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>) {
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=test dbname=test", server.addr().port()),
+        NoTls,
+    )
+    .await
+    .expect("connect");
+    (client, tokio::spawn(connection))
+}
+
+/// #6920: a connected client that sits idle while holding the writer lock is
+/// rolled back and disconnected, and a waiting writer proceeds. Sessions
+/// outside a write transaction stay connected however long they idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_in_transaction_timeout_rolls_back_and_frees_the_writer() {
+    let server = idle_timeout_server(500).await;
+    let b = connect(&server).await;
+    b.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    b.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+
+    // Controls: an idle session outside a transaction, and an idle
+    // transaction that never took the writer lock.
+    let idle = connect(&server).await;
+    let reader = connect(&server).await;
+    reader.simple_query("BEGIN").await.unwrap();
+    reader.simple_query("SELECT id FROM t").await.unwrap();
+
+    let (a, a_connection) = connect_watched(&server).await;
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (99)").await.unwrap();
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), b.simple_query("INSERT INTO t VALUES (2)"))
+        .await
+        .expect("the idle holder must be timed out before B's busy timeout")
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(300), "B must have waited for A");
+
+    let err = tokio::time::timeout(Duration::from_secs(3), a_connection)
+        .await
+        .expect("the server must close A's connection")
+        .unwrap()
+        .expect_err("A must receive the timeout error");
+    assert_eq!(sqlstate(&err), Some("25P03"), "{err:?}");
+    let message = err.as_db_error().unwrap().message();
+    assert!(message.contains("idle-in-transaction timeout"), "{message}");
+    assert!(message.contains("rolled back"), "{message}");
+    assert!(a.is_closed());
+
+    assert_eq!(column(&b, "SELECT id FROM t ORDER BY id").await, ["1", "2"]);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(column(&idle, "SELECT COUNT(*) FROM t").await, ["2"]);
+    assert_eq!(column(&reader, "SELECT COUNT(*) FROM t").await, ["2"]);
+    reader.simple_query("COMMIT").await.unwrap();
+}
+
+/// #6920: each request restarts the idle interval, so a transaction that
+/// stays busy outlives the timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_in_transaction_timeout_restarts_on_client_activity() {
+    let server = idle_timeout_server(1_000).await;
+    let a = connect(&server).await;
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1_800) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        a.simple_query("SELECT id FROM t").await.unwrap();
+    }
+    a.simple_query("COMMIT").await.unwrap();
+    assert_eq!(column(&a, "SELECT id FROM t").await, ["1"]);
+}
+
+/// #6920: notifications about other connections' mutations (here on another
+/// database, so they flow while A holds its writer lock) do not extend the
+/// idle interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_in_transaction_timeout_is_not_extended_by_broadcasts() {
+    let server = idle_timeout_server(500).await;
+    let (other, other_connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=test dbname=other", server.addr().port()),
+        NoTls,
+    )
+    .await
+    .expect("connect");
+    tokio::spawn(other_connection);
+    other.simple_query("CREATE TABLE noise (id INT)").await.unwrap();
+
+    let (a, a_connection) = connect_watched(&server).await;
+    a.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("INSERT INTO t VALUES (1)").await.unwrap();
+
+    let noise = tokio::spawn(async move {
+        loop {
+            other.simple_query("INSERT INTO noise VALUES (1)").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let err = tokio::time::timeout(Duration::from_secs(4), a_connection)
+        .await
+        .expect("broadcasts must not keep A alive")
+        .unwrap()
+        .expect_err("A must receive the timeout error");
+    assert_eq!(sqlstate(&err), Some("25P03"), "{err:?}");
+    assert!(!noise.is_finished(), "broadcasts were flowing throughout");
+    noise.abort();
+}

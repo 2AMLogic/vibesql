@@ -44,6 +44,7 @@ Configuration values are resolved in this order (highest to lowest priority):
 | `VIBESQL_SERVER_SSL_CERT` | `server.ssl_cert` | `/path/to/cert.pem` |
 | `VIBESQL_SERVER_SSL_KEY` | `server.ssl_key` | `/path/to/key.pem` |
 | `VIBESQL_SERVER_BUSY_TIMEOUT_MS` | `server.busy_timeout_ms` | `5000` |
+| `VIBESQL_SERVER_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `server.idle_in_transaction_timeout_ms` | `30000` |
 | `VIBESQL_AUTH_METHOD` | `auth.method` | `scram-sha-256` |
 | `VIBESQL_AUTH_PASSWORD_FILE` | `auth.password_file` | `/etc/vibesql/passwords` |
 | `VIBESQL_LOG_LEVEL` | `logging.level` | `info` |
@@ -159,6 +160,7 @@ port = 5432
 max_connections = 100
 ssl_enabled = false
 busy_timeout_ms = 5000
+# idle_in_transaction_timeout_ms = 30000  # default 0 (disabled)
 # ssl_cert = "/path/to/cert.pem"
 # ssl_key = "/path/to/key.pem"
 
@@ -231,6 +233,7 @@ Core server settings.
 | `ssl_cert` | string | - | Path to SSL certificate file (required if SSL enabled) |
 | `ssl_key` | string | - | Path to SSL private key file (required if SSL enabled) |
 | `busy_timeout_ms` | integer | `5000` | How long a write waits for a standalone database's single-writer lock before failing with SQLSTATE `55006` ([details](#transactions-and-concurrency-standalone)) |
+| `idle_in_transaction_timeout_ms` | integer | `0` (disabled) | How long a pgwire session holding the writer lock in an open transaction may stay idle before it is rolled back and disconnected with SQLSTATE `25P03` ([details](#transactions-and-concurrency-standalone)) |
 
 ### Authentication (`[auth]`)
 
@@ -483,6 +486,18 @@ and proposed through consensus at `COMMIT`.
   it. When the timeout expires, the write fails with SQLSTATE `55006` (`object_in_use`; HTTP 409
   Conflict) and nothing is applied. The client may retry. With a timeout of `0`, the write fails
   at once.
+- **Idle-in-transaction timeout.** By default a connected client may hold the writer lock for as
+  long as it likes. `[server] idle_in_transaction_timeout_ms` (default `0`, disabled; env
+  `VIBESQL_SERVER_IDLE_IN_TRANSACTION_TIMEOUT_MS`) bounds that. It applies only to a standalone
+  pgwire session that holds the writer lock in an open transaction, and measures the time the
+  client sends nothing. Data from the client restarts the interval, after the server has processed
+  any request in it; subscription notifications the server sends do not. On expiry the server rolls
+  the transaction back, releases the lock, sends a `FATAL` error with SQLSTATE `25P03`
+  (`idle_in_transaction_session_timeout`) and closes the connection. Idle connections outside a
+  transaction, transactions that have not written, and the time spent processing a request
+  (including sending its response) are not limited. This differs from the busy timeout: that bounds
+  how long *another* writer waits before giving up, and never ends the lock holder's session. Set
+  the busy timeout above the idle timeout if waiting writers should outlast an idle holder.
 - **Read-then-write transactions.** A transaction that reads before its first write becomes the
   writer only if no other session wrote, or was writing, since that first read. Otherwise its
   first write fails at once with `55006`, without waiting. This is SQLite's `SQLITE_BUSY_SNAPSHOT`
