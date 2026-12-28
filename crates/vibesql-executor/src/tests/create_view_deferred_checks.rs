@@ -15,7 +15,10 @@ use crate::errors::ExecutorError;
 const UNMATCHED: &str = "1st ORDER BY term does not match any column in the result set";
 
 fn exec(db: &mut Database, sql: &str) -> Result<(), ExecutorError> {
-    let stmt = vibesql_parser::Parser::parse_sql(sql).expect("parse");
+    run(db, vibesql_parser::Parser::parse_sql(sql).expect("parse"), sql)
+}
+
+fn run(db: &mut Database, stmt: Statement, sql: &str) -> Result<(), ExecutorError> {
     match stmt {
         Statement::CreateTable(s) => {
             crate::CreateTableExecutor::execute_with_source(&s, db, Some(sql)).map(|_| ())
@@ -53,6 +56,9 @@ fn likelihood_probability_must_be_a_float_literal_in_range() {
     for good in ["0.0", "0.5", "1.0", "(0.5)", "1e-1", ".5"] {
         let sql = format!("SELECT likelihood(7, {})", good);
         exec(&mut db, &sql).unwrap_or_else(|e| panic!("`{}` failed: {}", sql, e));
+        // The CLI's parser types float literals differently (func3-5.1).
+        let stmt = vibesql_parser::parse_with_arena_fallback(&sql).expect("parse");
+        run(&mut db, stmt, &sql).unwrap_or_else(|e| panic!("arena `{}` failed: {}", sql, e));
     }
     for bad in ["0", "1", "1.5", "-0.5", "0.25+0.25", "'0.5'", "NULL", "(1,2)", "nosuch"] {
         let sql = format!("SELECT likelihood(7, {})", bad);

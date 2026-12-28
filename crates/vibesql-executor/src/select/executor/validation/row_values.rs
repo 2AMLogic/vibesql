@@ -57,8 +57,17 @@ pub fn validate_row_value_usage(expr: &Expression) -> Result<(), ExecutorError> 
 /// and 1.0. SQLite rejects anything else at prepare time, including integer
 /// literals (`0`, `1`) and constant expressions (`0.25+0.25`).
 fn validate_likelihood_probability(probability: &Expression) -> Result<(), ExecutorError> {
-    match probability {
-        Expression::Literal(SqlValue::Numeric(p)) if (0.0..=1.0).contains(p) => Ok(()),
+    // The two parsers type a float literal differently (`Numeric` from the
+    // standard one, `Double` from the arena one the CLI uses).
+    let value = match probability {
+        Expression::Literal(SqlValue::Numeric(p) | SqlValue::Double(p) | SqlValue::Real(p)) => {
+            Some(*p)
+        }
+        Expression::Literal(SqlValue::Float(p)) => Some(f64::from(*p)),
+        _ => None,
+    };
+    match value {
+        Some(p) if (0.0..=1.0).contains(&p) => Ok(()),
         _ => Err(ExecutorError::LikelihoodProbability),
     }
 }
