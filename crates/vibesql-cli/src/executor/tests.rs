@@ -2803,7 +2803,8 @@ fn test_attach_reattach_view_on_view_binds_to_the_attached_schema() {
 fn test_attach_reattach_round_trips_spatial_and_vector_indexes() {
     // Issue #6908: spatial / IVFFlat / HNSW indexes on an attached schema's
     // table must be dumped to the attachment's own file (not the main one) and
-    // rebuilt on re-ATTACH. Table names are distinct across schemas.
+    // rebuilt on re-ATTACH. Table names are distinct across schemas; the
+    // spatial index name `sp` is deliberately reused by `main`.
     use vibesql_catalog::{IndexType, VectorDistanceMetric};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2816,7 +2817,7 @@ fn test_attach_reattach_round_trips_spatial_and_vector_indexes() {
         let mut ex = SqlExecutor::new(Some(main_path_str.clone())).unwrap();
         ex.execute(&format!("ATTACH '{}' AS aux", aux_path_str)).unwrap();
         ex.execute("CREATE TABLE main_t (g TEXT, v VECTOR(3))").unwrap();
-        ex.execute("CREATE SPATIAL INDEX main_sp ON main_t(g)").unwrap();
+        ex.execute("CREATE SPATIAL INDEX sp ON main_t(g)").unwrap();
         ex.execute("CREATE INDEX main_iv ON main_t USING ivfflat (v vector_l2_ops)").unwrap();
         ex.execute("CREATE TABLE aux.attached_t (g TEXT, v VECTOR(3))").unwrap();
         ex.execute("INSERT INTO aux.attached_t (g) VALUES ('POINT(1 1)')").unwrap();

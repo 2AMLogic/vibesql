@@ -773,8 +773,7 @@ impl Database {
         writer: &mut W,
         owned_by: impl Fn(&str) -> bool,
     ) -> Result<(), StorageError> {
-        for index_key in self.list_spatial_indexes() {
-            let Some(meta) = self.get_spatial_index_metadata(&index_key) else { continue };
+        for meta in self.iter_spatial_index_metadata() {
             if !owned_by(&meta.schema) {
                 continue;
             }
