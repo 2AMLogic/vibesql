@@ -511,3 +511,31 @@ fn test_schema_blob_trailer_v1_still_parses() {
     assert_eq!(decoded.columns.len(), 2);
     assert!(decoded.columns.iter().all(|c| c.default_value.is_none()));
 }
+
+/// Issue #6916: deleting blob metadata is logged, so the deleted blobs stay
+/// deleted (and the others resolvable) after a crash.
+#[test]
+fn test_deleted_blob_metadata_stays_deleted_after_crash() {
+    use crate::{
+        BlobId, BlobMetadata, BlobMetadataLookup, BlobStorageConfig, BlobStorageService,
+        DatabaseBlobMetadataLookup,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let checkpoint_dir = temp.path().join("checkpoints");
+    let wal_path = temp.path().join("t.wal");
+    let mut db = persisted_db(&wal_path, 0);
+    let blobs = BlobStorageService::new(BlobStorageConfig::default());
+    let ids: Vec<BlobId> = (0..3).map(|_| BlobId::new()).collect();
+    for (id, size) in ids.iter().zip(10..) {
+        let metadata = BlobMetadata::new(id.clone(), size, "text/plain".to_string());
+        blobs.store_metadata(&mut db, &metadata).unwrap();
+    }
+    checkpoint(&db, &checkpoint_dir);
+    blobs.delete_metadata(&mut db, &ids[1]);
+
+    let recovered = crash_and_recover(db, &checkpoint_dir, &wal_path);
+    let lookup = DatabaseBlobMetadataLookup::new(&recovered);
+    let sizes: Vec<_> = ids.iter().map(|id| lookup.blob_size(id)).collect();
+    assert_eq!(sizes, vec![Some(10), None, Some(12)]);
+}
