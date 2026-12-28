@@ -212,7 +212,9 @@ impl Database {
         // Export indexes (skip auto-generated indexes which are recreated by constraints)
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        for index_name in self.list_indexes() {
+        // Indexes of TEMP and attached tables are session-scoped and never
+        // reach the loop (#6310, #6967).
+        for (index_name, metadata) in self.persistable_indexes() {
             // Skip auto-generated indexes - these are automatically created by constraints:
             // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
@@ -224,16 +226,6 @@ impl Database {
                 || lower_name.starts_with("sqlite_autoindex_")
                 || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             {
-                continue;
-            }
-            let metadata = self.get_index(&index_name).unwrap();
-            // Skip indexes on tables in attached schemas - session-scoped (#6310).
-            // Filter on `metadata.schema` (the owning schema resolved at CREATE
-            // INDEX time), not a qualifier embedded in `table_name`: an
-            // unqualified `CREATE INDEX i1 ON t(z)` that resolves to an attached
-            // table stores the bare `"t"` as table_name, so a name-prefix check
-            // would leak the index into the dump.
-            if self.catalog.is_attached_schema(&metadata.schema) {
                 continue;
             }
             // Emit the verbatim CREATE INDEX text when we captured it (issue
@@ -335,8 +327,13 @@ impl Database {
             // Emit WHERE clause for partial indexes so they round-trip through
             // the SQL-dump persistence path. The catalog-side IndexMetadata
             // carries the predicate; the storage-side metadata does not, so
-            // we look it up by name.
-            if let Some(catalog_meta) = self.catalog.find_index_by_name(&index_name) {
+            // we look it up by owning schema and name.
+            if let Some(catalog_meta) = self
+                .catalog
+                .get_schema_indexes(&metadata.schema)
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
+            {
                 if let Some(where_expr) = catalog_meta.where_clause.as_deref() {
                     use vibesql_ast::pretty_print::ToSql;
                     write!(writer, " WHERE {}", where_expr.to_sql())
@@ -349,12 +346,8 @@ impl Database {
         }
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
-        // #6890). Same attached-schema filter as above.
-        for index_key in self.list_spatial_indexes() {
-            let Some(meta) = self.get_spatial_index_metadata(&index_key) else { continue };
-            if self.catalog.is_attached_schema(&meta.schema) {
-                continue;
-            }
+        // #6890). Session-scoped ones are left out, as above.
+        for meta in self.persistable_spatial_indexes() {
             let sql = vibesql_catalog::IndexType::RTree
                 .special_create_sql(
                     &quote_identifier(&meta.index_name),

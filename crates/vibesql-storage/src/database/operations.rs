@@ -1122,6 +1122,14 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Every index as `(storage key, metadata, data)`, with no name resolution.
+    pub(crate) fn iter_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &super::indexes::IndexMetadata, Option<&super::indexes::IndexData>)>
+    {
+        self.index_manager.iter_indexes()
+    }
+
     /// List all indexes for a specific table
     ///
     /// Delegates to [`IndexManager::list_indexes_for_table`], which filters
@@ -1623,6 +1631,15 @@ impl Operations {
         }
 
         indexes_to_drop
+    }
+
+    /// Metadata of every spatial index, one entry per physical index.
+    ///
+    /// Unlike a `list_spatial_indexes` + `get_spatial_index_metadata` round
+    /// trip, this does no name resolution, so same-named indexes in different
+    /// schemas are each reported exactly once.
+    pub fn iter_spatial_index_metadata(&self) -> impl Iterator<Item = &SpatialIndexMetadata> {
+        self.spatial_indexes.values().map(|(metadata, _)| metadata)
     }
 
     /// List all spatial indexes

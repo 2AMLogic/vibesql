@@ -1019,6 +1019,12 @@ impl Database {
         self.operations.drop_spatial_indexes_for_table(table_name)
     }
 
+    /// Metadata of every spatial index, one entry per physical index, with no
+    /// name resolution.
+    pub fn iter_spatial_index_metadata(&self) -> impl Iterator<Item = &SpatialIndexMetadata> {
+        self.operations.iter_spatial_index_metadata()
+    }
+
     /// List all spatial indexes
     pub fn list_spatial_indexes(&self) -> Vec<String> {
         self.operations.list_spatial_indexes()

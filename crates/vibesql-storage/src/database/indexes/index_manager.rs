@@ -706,6 +706,19 @@ impl IndexManager {
         self.indexes.keys().cloned().collect()
     }
 
+    /// Every index as `(storage key, metadata, data)`, in creation order.
+    ///
+    /// Unlike a `list_indexes` + `get_index` round trip, this does no name
+    /// resolution, so a `main` index is never swapped for a same-named index
+    /// of another schema.
+    pub(crate) fn iter_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&IndexData>)> {
+        self.indexes
+            .iter()
+            .map(|(key, metadata)| (key.as_str(), metadata, self.index_data.get(key)))
+    }
+
     /// List all indexes for a specific table (case-insensitive exact match on
     /// the stored `table_name`, preserving the historical semantics of this
     /// method exactly — see [`IndexMetadata::matches_table`] for the

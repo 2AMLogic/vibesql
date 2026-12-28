@@ -515,6 +515,56 @@ impl Database {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
     }
 
+    /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
+    /// exported image of the database, as `(storage key, metadata)` in
+    /// creation order.
+    ///
+    /// Indexes of TEMP and ATTACHed tables are left out: their tables are not
+    /// written, so reloading such an index fails, or binds it to a same-named
+    /// `main` table (issue #6967).
+    pub fn persistable_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &super::indexes::IndexMetadata)> {
+        use super::indexes::IndexData;
+
+        self.operations.iter_indexes().filter_map(|(key, metadata, data)| {
+            let session_scoped = match data {
+                Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. }) => {
+                    self.is_session_scoped_vector_index(metadata)
+                }
+                _ => self.is_session_scoped_schema(&metadata.schema),
+            };
+            (!session_scoped).then_some((key, metadata))
+        })
+    }
+
+    /// The spatial counterpart of [`Self::persistable_indexes`].
+    pub fn persistable_spatial_indexes(
+        &self,
+    ) -> impl Iterator<Item = &super::operations::SpatialIndexMetadata> {
+        self.iter_spatial_index_metadata()
+            .filter(|metadata| !self.is_session_scoped_schema(&metadata.schema))
+    }
+
+    /// Storage tags IVFFlat / HNSW metadata `main` whatever schema owns the
+    /// table, so only the catalog entry can tell.
+    fn is_session_scoped_vector_index(&self, metadata: &super::indexes::IndexMetadata) -> bool {
+        use vibesql_catalog::IndexType;
+
+        let mut entries = self
+            .catalog
+            .list_all_indexes()
+            .into_iter()
+            .filter(|entry| {
+                matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
+                    && entry.name.eq_ignore_ascii_case(&metadata.index_name)
+                    && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
+            })
+            .peekable();
+        entries.peek().is_some()
+            && entries.all(|entry| self.is_session_scoped_schema(&entry.schema))
+    }
+
     // ============================================================================
     // AUTO_INCREMENT / LAST_INSERT_ROWID Support
     // ============================================================================
