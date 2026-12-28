@@ -223,8 +223,19 @@ export interface PgInterval {
   seconds?: number;
 }
 
+/**
+ * Longest interval string that is parsed. The patterns in `parseInterval` are
+ * unanchored and take quadratic time on long digit runs, so longer input is
+ * rejected to avoid blocking the JavaScript thread.
+ */
+const MAX_INTERVAL_LENGTH = 256;
+
 function parseInterval(value: string): PgInterval {
   const result: PgInterval = {};
+
+  if (value.length > MAX_INTERVAL_LENGTH) {
+    return result;
+  }
 
   // PostgreSQL interval format examples:
   // "1 year 2 mons 3 days 04:05:06"

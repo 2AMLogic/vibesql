@@ -13,6 +13,9 @@ on:
       - 'scripts/check-web-translations.py'
       - '.github/workflows/i18n-check.yml'
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
