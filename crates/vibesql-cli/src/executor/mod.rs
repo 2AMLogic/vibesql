@@ -1536,14 +1536,15 @@ impl SqlExecutor {
             .get_table(&normalized_name)
             .ok_or_else(|| anyhow::anyhow!("Table '{}' does not exist", stmt.table_name))?;
 
-        let index_names = self.db.list_indexes();
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
 
         // The storage index metadata carries no kind, so take Index_type (and
         // the vector build parameters, reported in Comment) from the catalog
         // entry. Issue #6889: every index used to be reported as BTREE.
-        let kind_of = |index_name: &str| -> (String, String) {
-            self.db.catalog.get_index(&normalized_name, index_name).map_or_else(
+        // The entry is looked up in the index's own schema, so a same-named
+        // index elsewhere can't lend this one its kind (issue #6962).
+        let kind_of = |entry: Option<&vibesql_catalog::IndexMetadata>| -> (String, String) {
+            entry.map_or_else(
                 || ("BTREE".to_string(), String::new()),
                 |meta| {
                     (
@@ -1553,8 +1554,11 @@ impl SqlExecutor {
                 },
             )
         };
-        let mut push_row = |key_name: &str, unique: bool, seq: usize, column: &str| {
-            let (index_type, comment) = kind_of(key_name);
+        let mut push_row = |key_name: &str,
+                            (index_type, comment): (String, String),
+                            unique: bool,
+                            seq: usize,
+                            column: &str| {
             rows.push(vec![
                 Some(normalized_name.clone()),                    // Table
                 Some(if unique { "0" } else { "1" }.to_string()), // Non_unique
@@ -1572,18 +1576,22 @@ impl SqlExecutor {
             ]);
         };
 
-        for index_name in index_names {
-            if let Some(index_meta) = self.db.get_index(&index_name) {
-                if index_meta.table_name == normalized_name {
-                    // Add one row per column in the index
-                    for (seq, col) in index_meta.columns.iter().enumerate() {
-                        push_row(
-                            &index_meta.index_name,
-                            index_meta.unique,
-                            seq,
-                            col.expect_column_name(),
-                        );
-                    }
+        for index_meta in self.db.iter_index_metadata() {
+            if index_meta.table_name == normalized_name {
+                // Vector bodies are always tagged `main` in storage, hence the
+                // unscoped fallback.
+                let entry = self.db.index_catalog_entry(index_meta).or_else(|| {
+                    self.db.catalog.get_index(&normalized_name, &index_meta.index_name)
+                });
+                // Add one row per column in the index
+                for (seq, col) in index_meta.columns.iter().enumerate() {
+                    push_row(
+                        &index_meta.index_name,
+                        kind_of(entry),
+                        index_meta.unique,
+                        seq,
+                        col.expect_column_name(),
+                    );
                 }
             }
         }
@@ -1591,7 +1599,8 @@ impl SqlExecutor {
         // Spatial indexes live outside the B-tree index manager, so they were
         // missing from this listing altogether.
         for (meta, _) in self.db.get_spatial_indexes_for_table(&normalized_name) {
-            push_row(&meta.index_name, false, 0, &meta.column_name);
+            let entry = self.db.catalog.get_index(&normalized_name, &meta.index_name);
+            push_row(&meta.index_name, kind_of(entry), false, 0, &meta.column_name);
         }
 
         let row_count = rows.len();

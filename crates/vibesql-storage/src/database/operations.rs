@@ -1122,6 +1122,12 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Metadata of every index, one entry per physical index. See
+    /// [`IndexManager::iter_index_metadata`].
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.index_manager.iter_index_metadata()
+    }
+
     /// List all indexes for a specific table
     ///
     /// Delegates to [`IndexManager::list_indexes_for_table`], which filters
@@ -1141,19 +1147,17 @@ impl Operations {
         let normalized_column = column_name.to_lowercase();
 
         // Check B-tree indexes
-        for index_name in self.index_manager.list_indexes() {
-            if let Some(metadata) = self.index_manager.get_index(&index_name) {
-                if metadata.table_name.to_lowercase() == normalized_table {
-                    for col in &metadata.columns {
-                        // Use column_name() instead of expect_column_name() to handle
-                        // expression indexes gracefully - they return None for column_name
-                        if let Some(col_name) = col.column_name() {
-                            if col_name.to_lowercase() == normalized_column {
-                                return true;
-                            }
+        for metadata in self.index_manager.iter_index_metadata() {
+            if metadata.table_name.to_lowercase() == normalized_table {
+                for col in &metadata.columns {
+                    // Use column_name() instead of expect_column_name() to handle
+                    // expression indexes gracefully - they return None for column_name
+                    if let Some(col_name) = col.column_name() {
+                        if col_name.to_lowercase() == normalized_column {
+                            return true;
                         }
-                        // Skip expression indexes - they don't have named columns
                     }
+                    // Skip expression indexes - they don't have named columns
                 }
             }
         }

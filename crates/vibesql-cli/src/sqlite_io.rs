@@ -525,12 +525,12 @@ fn sql_value_to_sqlite(value: &SqlValue) -> SqliteValue {
 
 /// Export indexes from VibeSQL to SQLite
 fn export_indexes(db: &Database, conn: &Connection, warnings: &mut Vec<String>) {
-    for index_name in db.list_indexes() {
+    for metadata in db.iter_index_metadata() {
+        let index_name = &metadata.index_name;
         let lower_name = index_name.to_lowercase();
         if lower_name.starts_with("pk_") || lower_name.starts_with("sqlite_autoindex_") {
             continue;
         }
-        let Some(metadata) = db.get_index(&index_name) else { continue };
         // Indexes on tables in ATTACHed schemas are session-scoped (#6310) and
         // not exported. Filter on `metadata.schema` (the owning schema resolved
         // at CREATE INDEX time) — an unqualified `CREATE INDEX i1 ON t(z)` that

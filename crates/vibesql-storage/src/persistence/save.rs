@@ -212,21 +212,20 @@ impl Database {
         // Export indexes (skip auto-generated indexes which are recreated by constraints)
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        for index_name in self.list_indexes() {
+        for metadata in self.iter_index_metadata() {
             // Skip auto-generated indexes - these are automatically created by constraints:
             // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
-            let lower_name = index_name.to_lowercase();
+            let lower_name = metadata.index_name.to_lowercase();
             if lower_name.starts_with("pk_")
                 || lower_name.starts_with("sqlite_autoindex_")
                 || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             {
                 continue;
             }
-            let metadata = self.get_index(&index_name).unwrap();
             // Skip indexes on tables in attached schemas - session-scoped (#6310).
             // Filter on `metadata.schema` (the owning schema resolved at CREATE
             // INDEX time), not a qualifier embedded in `table_name`: an
@@ -243,12 +242,8 @@ impl Database {
             // CREATE TABLE `sql_source` handling above. The verbatim text names
             // the table unqualified, so it is only used for main-schema indexes.
             if metadata.schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) {
-                let verbatim = self
-                    .catalog
-                    .get_schema_indexes(&metadata.schema)
-                    .into_iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
-                    .and_then(|m| m.sql_source.as_deref());
+                let verbatim =
+                    self.index_catalog_entry(metadata).and_then(|m| m.sql_source.as_deref());
                 if let Some(src) = verbatim {
                     writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -258,9 +253,12 @@ impl Database {
             // IVFFlat / HNSW indexes share the B-tree index manager but need
             // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
             // recreates them as B-trees (issue #6890).
+            // Vector bodies are always tagged `main` in storage, so one owned
+            // by another schema is only found by the unscoped fallback.
             if let ([vibesql_ast::IndexColumn::Column { column_name, .. }], Some(catalog_meta)) = (
                 metadata.columns.as_slice(),
-                self.catalog.get_index(&metadata.table_name, &metadata.index_name),
+                self.index_catalog_entry(metadata)
+                    .or_else(|| self.catalog.get_index(&metadata.table_name, &metadata.index_name)),
             ) {
                 if let Some(sql) = catalog_meta.index_type.special_create_sql(
                     &quote_identifier(&metadata.index_name),
@@ -278,9 +276,9 @@ impl Database {
                 write!(writer, " UNIQUE")
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
-            // Emit the index name with its original case (#5579). `index_name`
-            // here is the IndexManager's *storage key*, which is normalized to
-            // lowercase for case-insensitive lookup (see `make_index_key`).
+            // Emit the index name with its original case (#5579). The
+            // IndexManager's *storage key* is normalized to lowercase for
+            // case-insensitive lookup (see `make_index_key`), whereas
             // `metadata.index_name` preserves the name exactly as the user wrote
             // it in `CREATE INDEX`, matching sqlite3 — whose `.dump` and
             // `sqlite_master.name`/`.sql` retain the original spelling while
@@ -336,7 +334,7 @@ impl Database {
             // the SQL-dump persistence path. The catalog-side IndexMetadata
             // carries the predicate; the storage-side metadata does not, so
             // we look it up by name.
-            if let Some(catalog_meta) = self.catalog.find_index_by_name(&index_name) {
+            if let Some(catalog_meta) = self.index_catalog_entry(metadata) {
                 if let Some(where_expr) = catalog_meta.where_clause.as_deref() {
                     use vibesql_ast::pretty_print::ToSql;
                     write!(writer, " WHERE {}", where_expr.to_sql())
@@ -871,24 +869,7 @@ impl Database {
         // schema-relative and need no qualifier stripping.
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        for index_key in self.list_indexes() {
-            // Resolve the metadata FIRST and filter on `metadata.index_name`,
-            // never on the iterated value. `IndexManager::list_indexes()`
-            // yields storage *map keys*, and `make_index_key` prefixes every
-            // non-`main` schema onto the key — an attached schema's
-            // auto-generated index is keyed `aux.sqlite_autoindex_t_1`, so a
-            // `starts_with("sqlite_autoindex_")` test against the key is
-            // always false for exactly the indexes this filter exists to
-            // exclude. The main dump's loop (`write_sql_dump_to_file`) gets
-            // away with testing the key because main-schema keys are bare;
-            // that stops holding the moment the same loop is pointed at a
-            // non-`main` schema. Emitting an auto-index here is not cosmetic:
-            // `CREATE TABLE` already recreates it on reload, and the reserved
-            // `sqlite_autoindex_*` / WITHOUT ROWID PK name makes the replayed
-            // statement a hard error ("object name reserved for internal
-            // use"), so the attachment persists fine and can then never be
-            // re-ATTACHed.
-            let Some(metadata) = self.get_index(&index_key) else { continue };
+        for metadata in self.iter_index_metadata() {
             if !metadata.schema.eq_ignore_ascii_case(schema_name) {
                 continue;
             }
@@ -898,6 +879,11 @@ impl Database {
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
+            //
+            // Filter on `metadata.index_name`, never on the storage key: a
+            // non-`main` key is schema-prefixed (`aux.sqlite_autoindex_t_1`),
+            // and replaying a reserved name is a hard error, so the attachment
+            // could never be re-ATTACHed.
             let lower_name = metadata.index_name.to_lowercase();
             if lower_name.starts_with("pk_")
                 || lower_name.starts_with("sqlite_autoindex_")

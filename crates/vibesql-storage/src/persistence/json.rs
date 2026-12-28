@@ -279,16 +279,15 @@ impl Database {
 
         // Indexes (skip auto-generated indexes which are recreated by constraints)
         let indexes = self
-            .list_indexes()
-            .into_iter()
-            .filter(|index_name| {
+            .iter_index_metadata()
+            .filter(|metadata| {
                 // Skip auto-generated indexes - these are automatically created by constraints:
                 // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
                 // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
                 //   constraints (follows SQLite naming convention for implicit indexes)
                 // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the
                 //   CREATE TABLE DDL on reload, so it must not be dumped
-                let lower_name = index_name.to_lowercase();
+                let lower_name = metadata.index_name.to_lowercase();
                 !lower_name.starts_with("pk_")
                     && !lower_name.starts_with("sqlite_autoindex_")
                     && !lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
@@ -298,13 +297,9 @@ impl Database {
             // at CREATE INDEX time): an unqualified `CREATE INDEX i1 ON t(z)`
             // that resolves to an attached table stores the bare `"t"` as
             // table_name, so only the schema tag identifies it reliably.
-            .filter(|index_name| {
-                self.get_index(index_name)
-                    .is_none_or(|metadata| !self.catalog.is_attached_schema(&metadata.schema))
-            })
-            .filter_map(|index_name| {
-                self.get_index(&index_name).map(|metadata| JsonIndex {
-                    name: index_name,
+            .filter(|metadata| !self.catalog.is_attached_schema(&metadata.schema))
+            .map(|metadata| JsonIndex {
+                    name: metadata.index_name.clone(),
                     table: metadata.table_name.clone(),
                     columns: metadata
                         .columns
@@ -340,7 +335,6 @@ impl Database {
                         })
                         .collect(),
                     unique: metadata.unique,
-                })
             })
             .collect();
 

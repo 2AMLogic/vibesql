@@ -177,23 +177,20 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // here and reloaded as plain B-tree indexes (issue #6786). They are now
     // excluded from this section and written to the v20 spatial/vector index
     // section below instead.
-    let index_names: Vec<String> = db
-        .list_indexes()
-        .into_iter()
-        .filter(|name| {
-            db.get_index(name).is_none_or(|metadata| {
-                !db.catalog.is_attached_schema(&metadata.schema)
-                    && !is_vector_index(db, &metadata.schema, &metadata.index_name)
-            })
+    let indexes: Vec<&crate::database::IndexMetadata> = db
+        .iter_index_metadata()
+        .filter(|metadata| {
+            !db.catalog.is_attached_schema(&metadata.schema)
+                && !is_vector_index(db, &metadata.schema, &metadata.index_name)
         })
         .collect();
-    write_u32(writer, index_names.len() as u32)?;
+    write_u32(writer, indexes.len() as u32)?;
 
-    for index_name in index_names {
-        if let Some(metadata) = db.get_index(&index_name) {
+    for metadata in indexes {
+        {
             // Emit the index name with its original case, mirroring the
             // SQL-dump persistence path's `quote_identifier(&metadata.index_name)`
-            // (issue #5579). `index_name` here is `IndexManager`'s *storage
+            // (issue #5579). `IndexManager`'s *storage
             // key*, which `make_index_key` normalizes to lowercase for a
             // main-schema index (issue #5540) — writing it directly silently
             // lowercased every index name (including a table's implicit
@@ -269,8 +266,7 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
             // re-parsed on load.
             use vibesql_ast::pretty_print::ToSql;
             let where_sql = db
-                .catalog
-                .find_index_by_name(&index_name)
+                .index_catalog_entry(metadata)
                 .and_then(|m| m.where_clause.as_deref())
                 .map(|expr| expr.to_sql());
             match where_sql {
@@ -287,15 +283,8 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
             // `sqlite_master.sql` keeps the user's exact formatting across a
             // cross-process reload. Like the WHERE clause, it lives on the
             // catalog-side metadata only. Written last in the per-index
-            // record, after the WHERE clause. Looked up by the index's owning
-            // schema + exact name (not the bare storage key), so a same-named
-            // index in another schema can never lend this one its text.
-            let sql_source = db
-                .catalog
-                .get_schema_indexes(&metadata.schema)
-                .into_iter()
-                .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
-                .and_then(|m| m.sql_source.as_deref());
+            // record, after the WHERE clause.
+            let sql_source = db.index_catalog_entry(metadata).and_then(|m| m.sql_source.as_deref());
             match sql_source {
                 Some(src) => {
                     write_bool(writer, true)?;

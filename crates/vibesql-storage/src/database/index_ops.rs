@@ -575,9 +575,32 @@ impl Database {
         self.operations.restore_indexes_for_table(indexes, new_table_name)
     }
 
-    /// List all indexes
+    /// List the storage keys of all indexes.
+    ///
+    /// To enumerate indexes, use [`Self::iter_index_metadata`] instead of
+    /// feeding these keys back into [`Self::get_index`].
     pub fn list_indexes(&self) -> Vec<String> {
         self.operations.list_indexes()
+    }
+
+    /// Metadata of every index, one entry per physical index, in creation
+    /// order, with no name resolution, so same-named indexes in different
+    /// schemas are each reported exactly once (issue #6962).
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.operations.iter_index_metadata()
+    }
+
+    /// The catalog definition of a storage index, looked up in the index's own
+    /// schema so a same-named index elsewhere can't lend it its kind,
+    /// predicate, or source text.
+    pub fn index_catalog_entry(
+        &self,
+        metadata: &super::indexes::IndexMetadata,
+    ) -> Option<&vibesql_catalog::IndexMetadata> {
+        self.catalog
+            .get_schema_indexes(&metadata.schema)
+            .into_iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(&metadata.index_name))
     }
 
     /// List all indexes for a specific table

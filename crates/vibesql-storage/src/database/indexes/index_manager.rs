@@ -701,9 +701,23 @@ impl IndexManager {
         Ok(())
     }
 
-    /// List all indexes
+    /// List the storage keys of all indexes.
+    ///
+    /// To enumerate indexes, use [`Self::iter_index_metadata`] instead of
+    /// feeding these keys back into [`Self::get_index`].
     pub fn list_indexes(&self) -> Vec<String> {
         self.indexes.keys().cloned().collect()
+    }
+
+    /// Metadata of every index, one entry per physical index, in creation
+    /// order, with no name resolution.
+    ///
+    /// A `list_indexes` + `get_index` round trip is not equivalent: a `main`
+    /// index's storage key is its bare name, which `get_index` resolves to a
+    /// same-named TEMP or attached-schema index, so the `main` index is never
+    /// seen (issue #6962).
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &IndexMetadata> {
+        self.indexes.values()
     }
 
     /// List all indexes for a specific table (case-insensitive exact match on

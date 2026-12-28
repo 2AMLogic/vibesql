@@ -319,16 +319,11 @@ impl Database {
     /// HNSW) as the live engine holds it after the ALTER.
     fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
         let mut images = Vec::new();
-        for key in self.list_indexes() {
-            let Some(meta) = self.get_index(&key) else { continue };
+        for meta in self.iter_index_metadata() {
             if !meta.matches_table(table_name) {
                 continue;
             }
-            let catalog_meta = self
-                .catalog
-                .get_schema_indexes(&meta.schema)
-                .into_iter()
-                .find(|m| m.name.eq_ignore_ascii_case(&meta.index_name));
+            let catalog_meta = self.index_catalog_entry(meta);
             if catalog_meta.is_some_and(|m| {
                 matches!(
                     m.index_type,

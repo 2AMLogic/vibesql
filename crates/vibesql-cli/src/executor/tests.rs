@@ -3991,3 +3991,163 @@ fn test_pragma_page_count_stable_across_drop_column() {
     let after = executor.execute("PRAGMA page_count").unwrap();
     assert_eq!(before.rows, after.rows);
 }
+
+// Issue #6962: a `main` index's storage key is its bare name, which a
+// name lookup resolves to a same-named index in another schema. Persistence
+// that enumerated by key + lookup therefore wrote the other index twice and the
+// `main` one never.
+
+/// `main.same` on `m_t` (partial, not unique) and `aux.same` on `aux.a_t`
+/// (unique, no predicate), so a definition borrowed from the namesake shows.
+fn create_namesake_indexes(ex: &mut SqlExecutor, aux_path: &std::path::Path, aux_first: bool) {
+    ex.execute(&format!("ATTACH '{}' AS aux", aux_path.display())).unwrap();
+    ex.execute("CREATE TABLE m_t(x INTEGER)").unwrap();
+    ex.execute("CREATE TABLE aux.a_t(y INTEGER)").unwrap();
+    let mut statements =
+        ["CREATE INDEX same ON m_t(x) WHERE x > 0", "CREATE UNIQUE INDEX same ON aux.a_t(y)"];
+    if aux_first {
+        statements.reverse();
+    }
+    for sql in statements {
+        ex.execute(sql).unwrap();
+    }
+}
+
+fn assert_main_namesake_index(db: &vibesql_storage::Database) {
+    let meta = db.get_index("main.same").expect("main.same storage index");
+    assert_eq!((meta.table_name.as_str(), meta.unique), ("m_t", false));
+    let entry = db.catalog.get_index("main.m_t", "same").expect("main.same catalog entry");
+    assert!(entry.where_clause.is_some(), "main.same keeps its predicate");
+}
+
+#[test]
+fn test_attached_namesake_index_keeps_main_index_across_save() {
+    for (wal, aux_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.vbsql");
+        let main_path_str = main_path.to_str().unwrap().to_string();
+        let aux_path = dir.path().join("a.vbsql");
+        let open = || SqlExecutor::new_with_wal(Some(main_path_str.clone()), wal).unwrap();
+
+        {
+            let mut ex = open();
+            create_namesake_indexes(&mut ex, &aux_path, aux_first);
+            ex.save_database(&main_path_str)
+                .unwrap_or_else(|e| panic!("save (wal={wal}, aux_first={aux_first}): {e}"));
+        }
+
+        let dump = std::fs::read_to_string(&aux_path).unwrap();
+        assert_eq!(dump.matches("INDEX same").count(), 1, "{dump}");
+        assert!(dump.contains("CREATE UNIQUE INDEX same ON a_t (y);"), "{dump}");
+
+        let mut ex = open();
+        assert_main_namesake_index(&ex.db);
+        ex.execute(&format!("ATTACH '{}' AS aux", aux_path.display())).unwrap();
+        assert_main_namesake_index(&ex.db);
+        let aux = ex.db.catalog.get_index("aux.a_t", "same").expect("aux.same restored");
+        assert!(aux.is_unique && aux.where_clause.is_none());
+    }
+}
+
+#[test]
+fn test_attached_namesake_index_survives_alter_table_wal_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_path = dir.path().join("main.vbsql");
+    let main_path_str = main_path.to_str().unwrap().to_string();
+    let aux_path = dir.path().join("a.vbsql");
+
+    {
+        let mut ex = wal_executor(&main_path);
+        create_namesake_indexes(&mut ex, &aux_path, false);
+        // Checkpoint, then leave the ALTER in the WAL only.
+        ex.save_database(&main_path_str).unwrap();
+        ex.execute("ALTER TABLE m_t ADD COLUMN z INTEGER").unwrap();
+        ex.db.sync_persistence().unwrap();
+    }
+
+    let ex = wal_executor(&main_path);
+    assert_main_namesake_index(&ex.db);
+}
+
+#[test]
+fn test_temp_namesake_index_does_not_displace_main_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_path = dir.path().join("main.vbsql");
+    let main_path_str = main_path.to_str().unwrap().to_string();
+    let dump_path = dir.path().join("dump.sql");
+    let json_path = dir.path().join("dump.json");
+    let sqlite_path = dir.path().join("dump.db");
+
+    {
+        let mut ex = wal_executor(&main_path);
+        ex.execute("CREATE TABLE m_t(x INTEGER)").unwrap();
+        ex.execute("CREATE INDEX same ON m_t(x) WHERE x > 0").unwrap();
+        // Checkpoint before the TEMP objects exist: a checkpoint that
+        // includes a TEMP index cannot be reopened (#6967).
+        ex.save_database(&main_path_str).unwrap();
+        ex.execute("CREATE TEMP TABLE tt(y INTEGER)").unwrap();
+        ex.execute("CREATE UNIQUE INDEX same ON tt(y)").unwrap();
+
+        assert!(ex.db.has_index_on_column("m_t", "x"));
+
+        ex.db.save_sql_dump(&dump_path).unwrap();
+        let dump = std::fs::read_to_string(&dump_path).unwrap();
+        assert!(dump.contains("CREATE INDEX same ON m_t(x) WHERE x > 0;"), "{dump}");
+
+        ex.db.save_json(&json_path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let on_main: Vec<_> =
+            json["indexes"].as_array().unwrap().iter().filter(|i| i["table"] == "m_t").collect();
+        assert_eq!(on_main.len(), 1, "{json}");
+        assert_eq!(on_main[0]["name"], "same");
+        assert_eq!(on_main[0]["unique"], false);
+
+        crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+        let exported: String = rusqlite::Connection::open(&sqlite_path)
+            .unwrap()
+            .query_row(
+                "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='same'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exported, "m_t");
+
+        ex.execute("ALTER TABLE m_t ADD COLUMN z INTEGER").unwrap();
+        ex.db.sync_persistence().unwrap();
+    }
+
+    let ex = wal_executor(&main_path);
+    assert_main_namesake_index(&ex.db);
+}
+
+#[test]
+fn test_show_index_reports_each_namesake_with_its_own_table_and_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    create_namesake_indexes(&mut ex, &dir.path().join("a.vbsql"), true);
+
+    for (table, non_unique) in [("m_t", "1"), ("a_t", "0")] {
+        let result = ex.execute(&format!("SHOW INDEX FROM {table}")).unwrap();
+        assert_eq!(result.row_count, 1, "{table}: {:?}", result.rows);
+        assert_eq!(result.rows[0][1].as_deref(), Some(non_unique), "{table}");
+        assert_eq!(result.rows[0][2].as_deref(), Some("same"), "{table}");
+    }
+}
+
+#[test]
+fn test_distinct_not_eliminated_by_unique_index_of_same_named_attached_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.execute(&format!("ATTACH '{}' AS aux", dir.path().join("a.vbsql").display())).unwrap();
+    // Unqualified, so the index stores the bare `m` as its table name.
+    ex.execute("CREATE TABLE aux.m(x INTEGER NOT NULL)").unwrap();
+    ex.execute("CREATE UNIQUE INDEX u ON m(x)").unwrap();
+    ex.execute("CREATE TABLE main.m(x INTEGER NOT NULL)").unwrap();
+    ex.execute("INSERT INTO main.m VALUES (1)").unwrap();
+    ex.execute("INSERT INTO main.m VALUES (1)").unwrap();
+
+    let result = ex.execute("SELECT DISTINCT x FROM m").unwrap();
+    assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
+}
