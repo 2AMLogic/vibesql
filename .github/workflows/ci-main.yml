@@ -81,7 +81,7 @@ jobs:
 
       - name: Setup sccache
         if: steps.wasm-cache.outputs.cache-hit != 'true'
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Enable sccache GHA cache
         if: steps.wasm-cache.outputs.cache-hit != 'true'
