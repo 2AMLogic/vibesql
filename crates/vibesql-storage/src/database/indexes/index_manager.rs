@@ -12,7 +12,8 @@ use indexmap::IndexMap;
 use vibesql_types::{DataType, SqlValue};
 
 use super::index_metadata::{
-    acquire_btree_lock, normalize_index_name, IndexData, IndexMetadata, DEFAULT_INDEX_SCHEMA,
+    acquire_btree_lock, normalize_index_name, split_schema_qualifier, IndexData, IndexMetadata,
+    DEFAULT_INDEX_SCHEMA,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::backend::MemoryStorage;
@@ -706,23 +707,40 @@ impl IndexManager {
         self.indexes.keys().cloned().collect()
     }
 
-    /// List all indexes for a specific table (case-insensitive exact match on
-    /// the stored `table_name`, preserving the historical semantics of this
-    /// method exactly — see [`IndexMetadata::matches_table`] for the
-    /// separate, schema-aware matching rule used elsewhere).
+    /// List all indexes for a specific table, in creation order.
+    ///
+    /// An unqualified `table_name` is a case-insensitive exact match on the
+    /// stored `table_name`. A `schema.table` name returns the indexes on that
+    /// schema's table however their stored name is spelled, and none from a
+    /// same-named table in another schema (issue #6978; see
+    /// [`IndexMetadata::matches_table`]). Each returned name resolves (via
+    /// [`Self::resolve_index_key`]) to the index it was listed for.
     ///
     /// O(1) amortized via the [`Self::indexes_by_table`] reverse lookup
-    /// (issue #6665): the previous implementation (in
-    /// `Operations::list_indexes_for_table`) called [`Self::list_indexes`]
-    /// and then [`Self::get_index`] — i.e. [`Self::resolve_index_key`] —
-    /// once per index name in the *entire* database, making one call O(N) in
-    /// the total index count even though the result only ever contains
-    /// indexes for one table; a later, single-pass-filter version of this
-    /// method was still O(N) per call for the same reason (it still had to
-    /// scan every index to find the ones for this table).
+    /// (issue #6665), so the cost does not grow with the number of indexes on
+    /// other tables.
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         let normalized_search = table_name.to_lowercase();
-        self.indexes_by_table.get(&normalized_search).cloned().unwrap_or_default()
+        let Some((_, bare)) = split_schema_qualifier(&normalized_search) else {
+            return self.indexes_by_table.get(&normalized_search).cloned().unwrap_or_default();
+        };
+        [bare, normalized_search.as_str()]
+            .into_iter()
+            .filter_map(|stored| self.indexes_by_table.get(stored))
+            .flatten()
+            .filter(|key| {
+                self.indexes.get(*key).is_some_and(|meta| meta.matches_table(&normalized_search))
+            })
+            .map(|key| {
+                // A `main` index is keyed by its bare name, which resolves to
+                // a same-named TEMP or attached index when there is one.
+                if self.resolve_index_key(key).as_ref() == Some(key) {
+                    key.clone()
+                } else {
+                    format!("{DEFAULT_INDEX_SCHEMA}.{key}")
+                }
+            })
+            .collect()
     }
 
     /// Attach (or clear) a partial-index WHERE clause on an existing

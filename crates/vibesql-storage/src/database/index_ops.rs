@@ -363,6 +363,13 @@ impl Database {
         )
     }
 
+    /// The `<owning schema>.<table>` form of a statement's table name, used to
+    /// pick the indexes it reads or maintains. See
+    /// [`owning_table_name`](super::operations::owning_table_name).
+    fn index_table_name<'a>(&self, table_name: &'a str) -> std::borrow::Cow<'a, str> {
+        super::operations::owning_table_name(&self.catalog, table_name)
+    }
+
     /// Check if an index exists
     pub fn index_exists(&self, index_name: &str) -> bool {
         self.operations.index_exists(index_name)
@@ -422,6 +429,7 @@ impl Database {
         row_index: usize,
         changed_columns: Option<&std::collections::HashSet<usize>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_indexes_for_update(
             &self.catalog,
@@ -435,6 +443,7 @@ impl Database {
 
     /// Update user-defined indexes for delete operation
     pub fn update_indexes_for_delete(&mut self, table_name: &str, row: &Row, row_index: usize) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_indexes_for_delete(&self.catalog, table_name, row, row_index);
     }
@@ -448,6 +457,7 @@ impl Database {
         table_name: &str,
         rows_to_delete: &[(usize, &Row)],
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.batch_update_indexes_for_delete(&self.catalog, table_name, rows_to_delete);
     }
@@ -474,7 +484,11 @@ impl Database {
     /// alone is invisible in the CLI. The other indexes are rebuilt normally.
     pub fn try_rebuild_indexes(&mut self, table_name: &str) -> Result<(), StorageError> {
         self.snapshot_operations_for_mutation();
-        let unresolvable = self.operations.rebuild_indexes(&self.catalog, &self.tables, table_name);
+        let unresolvable = self.operations.rebuild_indexes(
+            &self.catalog,
+            &self.tables,
+            &self.index_table_name(table_name),
+        );
         if unresolvable.is_empty() {
             return Ok(());
         }
@@ -510,6 +524,7 @@ impl Database {
     /// executor's `rebuild_pending_expression_indexes` repopulates them, and
     /// until then the planner declines them (issue #5784).
     pub fn mark_expression_and_partial_indexes_pending(&mut self, table_name: &str) -> usize {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.mark_expression_and_partial_indexes_pending(table_name)
     }
@@ -582,6 +597,7 @@ impl Database {
 
     /// List all indexes for a specific table
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.list_indexes_for_table(table_name)
     }
 
@@ -591,6 +607,7 @@ impl Database {
     /// Returns true if any user-defined index (B-tree or spatial) includes this column.
     #[inline]
     pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_index_on_column(table_name, column_name)
     }
 
@@ -610,6 +627,7 @@ impl Database {
         row_index: usize,
         included_partial_indexes: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.add_to_partial_indexes_for_insert(
             &self.catalog,
@@ -630,6 +648,7 @@ impl Database {
         old_included: &std::collections::HashSet<String>,
         new_included: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_partial_indexes_for_update(
             &self.catalog,
@@ -650,6 +669,7 @@ impl Database {
         row_index: usize,
         included_partial_indexes: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_partial_indexes_for_delete_with_values(
             &self.catalog,
@@ -673,6 +693,7 @@ impl Database {
 
     /// Whether the given table has any partial indexes.
     pub fn has_partial_indexes(&self, table_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_partial_indexes(table_name)
     }
 
@@ -683,6 +704,7 @@ impl Database {
         &self,
         table_name: &str,
     ) -> Vec<(String, &super::indexes::IndexMetadata)> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.get_partial_indexes_for_table(table_name)
     }
 
@@ -700,6 +722,7 @@ impl Database {
         row_index: usize,
         expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.add_to_expression_indexes_for_insert(
             table_name,
@@ -716,6 +739,7 @@ impl Database {
         old_expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
         new_expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_expression_indexes_for_update(
             table_name,
@@ -732,6 +756,7 @@ impl Database {
         row_index: usize,
         expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_expression_indexes_for_delete(
             table_name,
@@ -748,16 +773,19 @@ impl Database {
         &self,
         table_name: &str,
     ) -> Vec<(String, &crate::database::indexes::IndexMetadata)> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.get_expression_indexes_for_table(table_name)
     }
 
     /// Check if a table has any expression indexes
     pub fn has_expression_indexes(&self, table_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_expression_indexes(table_name)
     }
 
     /// Clear expression index data for a table (for rebuilding after compaction)
     pub fn clear_expression_index_data(&mut self, table_name: &str) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.clear_expression_index_data(table_name);
     }
@@ -770,6 +798,7 @@ impl Database {
     /// partial index's WHERE predicate against the post-compaction rows and
     /// repopulates the body via `add_to_partial_indexes_for_insert`.
     pub fn clear_partial_index_data(&mut self, table_name: &str) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.clear_partial_index_data(table_name);
     }

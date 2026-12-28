@@ -551,7 +551,7 @@ pub fn enforce_unique_indexes(
                 let columns_str = index_metadata
                     .columns
                     .iter()
-                    .map(|col| format!("{}.{}", table_name, col.expect_column_name()))
+                    .map(|col| format!("{}.{}", schema.name, col.expect_column_name()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(ExecutorError::SqliteCompatError(format!(
@@ -577,7 +577,7 @@ pub fn enforce_unique_indexes(
                         let columns_str = index_metadata
                             .columns
                             .iter()
-                            .map(|col| format!("{}.{}", table_name, col.expect_column_name()))
+                            .map(|col| format!("{}.{}", schema.name, col.expect_column_name()))
                             .collect::<Vec<_>>()
                             .join(", ");
                         // SQLite-compatible: output the message as-is without prefix

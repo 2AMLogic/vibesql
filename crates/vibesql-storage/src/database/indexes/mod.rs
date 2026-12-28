@@ -38,6 +38,7 @@ mod value_normalization;
 // Re-export public API
 pub use hnsw::HnswIndex;
 pub use index_manager::IndexManager;
+pub(crate) use index_metadata::table_identity_matches;
 pub use index_metadata::{IndexData, IndexMetadata};
 pub use ivfflat::IVFFlatIndex;
 pub use streaming::OwnedStreamingRangeScan;

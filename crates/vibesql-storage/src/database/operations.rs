@@ -2,7 +2,7 @@
 // Table and Index Operations
 // ============================================================================
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use vibesql_ast::IndexColumn;
 
@@ -12,6 +12,26 @@ use crate::{
     progress::ProgressTracker,
     Row, StorageError, Table,
 };
+
+/// Rewrite a table name as a statement spelled it (`t`, `temp.t`, `aux.t`)
+/// into `<owning schema>.<table>`, the form index lookup and maintenance match
+/// against (issue #6978).
+///
+/// The `temp` alias becomes the session's temp schema, and a bare name gets the
+/// schema it resolves to (temp shadows main), so same-named tables in other
+/// schemas keep their indexes to themselves. A name that resolves to no table
+/// is returned unchanged.
+pub(super) fn owning_table_name<'a>(
+    catalog: &vibesql_catalog::Catalog,
+    name: &'a str,
+) -> Cow<'a, str> {
+    let Some(schema) = catalog.resolve_table_schema_name(name) else {
+        return Cow::Borrowed(name);
+    };
+    // A qualified name only resolves as `schema.table`, so split it the same way.
+    let table = name.split_once('.').map_or(name, |(_, table)| table);
+    Cow::Owned(format!("{}.{}", schema.to_lowercase(), table))
+}
 
 /// Metadata for a spatial index
 #[derive(Debug, Clone)]
@@ -26,6 +46,14 @@ pub struct SpatialIndexMetadata {
     /// See issue #5558.
     pub schema: String,
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl SpatialIndexMetadata {
+    /// Whether this index is defined on `table_name`, by the same rule as
+    /// B-tree indexes ([`super::indexes::table_identity_matches`]).
+    fn is_on_table(&self, table_name: &str) -> bool {
+        super::indexes::table_identity_matches(&self.table_name, &self.schema, table_name)
+    }
 }
 
 /// Build the storage key used to key spatial indexes in the `spatial_indexes`
@@ -309,11 +337,12 @@ impl Operations {
         let table = Self::find_table_mut(catalog, tables, table_name)?;
 
         let row_index = table.row_count();
+        let index_table = owning_table_name(catalog, table_name);
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
             self.index_manager.check_unique_constraints_for_insert(
-                table_name,
+                &index_table,
                 table_schema,
                 &row,
             )?;
@@ -324,11 +353,16 @@ impl Operations {
 
         // Update user-defined indexes
         if let Some(table_schema) = catalog.get_table(table_name) {
-            self.index_manager.add_to_indexes_for_insert(table_name, table_schema, &row, row_index);
+            self.index_manager.add_to_indexes_for_insert(
+                &index_table,
+                table_schema,
+                &row,
+                row_index,
+            );
         }
 
         // Update spatial indexes
-        self.update_spatial_indexes_for_insert(catalog, table_name, &row, row_index);
+        self.update_spatial_indexes_for_insert(catalog, &index_table, &row, row_index);
 
         Ok(row_index)
     }
@@ -362,6 +396,7 @@ impl Operations {
 
         // Get table schema once for all rows
         let table_schema = catalog.get_table(table_name);
+        let index_table = owning_table_name(catalog, table_name);
 
         // Check user-defined unique indexes BEFORE inserting any rows
         // This is separate from the table-level constraint checks in Table::insert_batch.
@@ -370,8 +405,11 @@ impl Operations {
         // the bulk append, so without in-batch tracking two colliding rows
         // in one batch would both pass and both be written.
         if let Some(schema) = table_schema {
-            self.index_manager
-                .check_unique_constraints_for_insert_batch(table_name, schema, &rows)?;
+            self.index_manager.check_unique_constraints_for_insert_batch(
+                &index_table,
+                schema,
+                &rows,
+            )?;
         }
 
         // Record start index for return value
@@ -379,8 +417,8 @@ impl Operations {
 
         // Check if we have any user-defined or spatial indexes for this table
         // Only clone rows if we actually need them for index updates
-        let has_btree_indexes = self.index_manager.has_indexes_for_table(table_name);
-        let has_spatial_indexes = self.has_spatial_indexes_for_table(table_name);
+        let has_btree_indexes = self.index_manager.has_indexes_for_table(&index_table);
+        let has_spatial_indexes = self.has_spatial_indexes_for_table(&index_table);
         let needs_index_updates = has_btree_indexes || has_spatial_indexes;
 
         // Conditionally clone rows only if index updates are needed
@@ -398,7 +436,7 @@ impl Operations {
         if let Some(rows_ref) = rows_for_indexes {
             let rows_to_insert: Vec<(usize, &Row)> =
                 rows_ref.iter().enumerate().map(|(i, row)| (start_index + i, row)).collect();
-            self.batch_add_to_indexes_for_insert(catalog, table_name, &rows_to_insert);
+            self.batch_add_to_indexes_for_insert(catalog, &index_table, &rows_to_insert);
         }
 
         Ok(row_indices)
@@ -1024,20 +1062,21 @@ impl Operations {
         };
 
         // First try direct lookup, then try with schema prefix if needed
-        let table = if let Some(table) = tables.get(&normalized_name) {
-            table
-        } else if !table_name.contains('.') {
-            // Try with schema prefix
-            let current_schema = catalog.get_current_schema();
-            let qualified_name = format!("{}.{}", current_schema, normalized_name);
-            if let Some(table) = tables.get(&qualified_name) {
+        let table =
+            if let Some(table) = tables.get(&normalized_name).or_else(|| tables.get(table_name)) {
                 table
+            } else if !table_name.contains('.') {
+                // Try with schema prefix
+                let current_schema = catalog.get_current_schema();
+                let qualified_name = format!("{}.{}", current_schema, normalized_name);
+                if let Some(table) = tables.get(&qualified_name) {
+                    table
+                } else {
+                    return Vec::new();
+                }
             } else {
                 return Vec::new();
-            }
-        } else {
-            return Vec::new();
-        };
+            };
         let table_rows: Vec<Row> = table.scan().to_vec();
         // Bitmap-deleted (not yet compacted) rows keep their physical slot but
         // must not get index entries — the live DELETE path removes theirs.
@@ -1143,7 +1182,7 @@ impl Operations {
         // Check B-tree indexes
         for index_name in self.index_manager.list_indexes() {
             if let Some(metadata) = self.index_manager.get_index(&index_name) {
-                if metadata.table_name.to_lowercase() == normalized_table {
+                if metadata.matches_table(&normalized_table) {
                     for col in &metadata.columns {
                         // Use column_name() instead of expect_column_name() to handle
                         // expression indexes gracefully - they return None for column_name
@@ -1160,7 +1199,7 @@ impl Operations {
 
         // Check spatial indexes
         for (metadata, _) in self.spatial_indexes.values() {
-            if metadata.table_name.to_lowercase() == normalized_table
+            if metadata.is_on_table(&normalized_table)
                 && metadata.column_name.to_lowercase() == normalized_column
             {
                 return true;
@@ -1644,7 +1683,7 @@ impl Operations {
     /// This is an O(n) operation over all spatial indexes but is useful for
     /// optimizing bulk insert operations when no indexes need updating.
     fn has_spatial_indexes_for_table(&self, table_name: &str) -> bool {
-        self.spatial_indexes.values().any(|(metadata, _)| metadata.table_name == table_name)
+        self.spatial_indexes.values().any(|(metadata, _)| metadata.is_on_table(table_name))
     }
 
     /// Update spatial indexes for insert operation
@@ -1663,7 +1702,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1710,7 +1749,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1748,7 +1787,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1789,7 +1828,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1832,7 +1871,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
