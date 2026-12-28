@@ -13,6 +13,8 @@ pub mod validation;
 pub mod wal;
 
 #[cfg(test)]
+mod namesake_index_tests;
+#[cfg(test)]
 mod tests;
 
 pub struct SqlExecutor {

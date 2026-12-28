@@ -116,16 +116,40 @@ fn validate_indexed_by(
         return Err(no_such_index());
     }
 
-    let metadata = database.get_index(index_name).ok_or_else(no_such_index)?;
+    indexed_by_reference(database, table_name, index_name).map(|_| ()).ok_or_else(no_such_index)
+}
 
-    // The index must be on this specific table (case-insensitive). Accept
-    // both the full FROM name and its unqualified tail so schema-qualified
-    // references like `main.t1 INDEXED BY t1x` canonicalize correctly.
-    let index_table_lower = metadata.table_name.to_lowercase();
-    let unqualified_lower = table_lower.rsplit('.').next().unwrap_or(&table_lower);
-    if index_table_lower != table_lower && index_table_lower != unqualified_lower {
-        return Err(no_such_index());
+/// The index that `FROM <table_name> INDEXED BY <index_name>` names, as a
+/// reference that name lookups resolve to it, or `None` if the table has no
+/// index of that name.
+///
+/// The hint is scoped to its table: name resolution alone can land on a
+/// same-named index of another table in a TEMP or attached schema (issue
+/// #6979).
+pub(crate) fn indexed_by_reference(
+    database: &vibesql_storage::Database,
+    table_name: &str,
+    index_name: &str,
+) -> Option<String> {
+    // Accept both the full FROM name and its unqualified tail so
+    // schema-qualified references like `main.t1 INDEXED BY t1x` canonicalize
+    // correctly.
+    let unqualified = table_name.rsplit('.').next().unwrap_or(table_name);
+    let on_table = |reference: &str| {
+        database.get_index(reference).is_some_and(|index| {
+            index.table_name.eq_ignore_ascii_case(table_name)
+                || index.table_name.eq_ignore_ascii_case(unqualified)
+        })
+    };
+
+    if on_table(index_name) {
+        return Some(index_name.to_string());
     }
 
-    Ok(())
+    database.list_indexes_for_table(unqualified).into_iter().find(|reference| {
+        on_table(reference)
+            && database
+                .get_index(reference)
+                .is_some_and(|index| index.index_name.eq_ignore_ascii_case(index_name))
+    })
 }
