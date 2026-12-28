@@ -1861,31 +1861,58 @@ impl SqlExecutor {
         // is exactly the defect that shipped on the writer side in
         // `save_attached_schema_sql_dump`; filtering on the metadata name
         // costs nothing and removes the latent trap.
-        for index_key in loaded.list_indexes() {
-            let Some(storage_meta) = loaded.get_index(&index_key) else { continue };
+        let regular = loaded.list_indexes().into_iter().filter_map(|index_key| {
+            let storage_meta = loaded.get_index(&index_key)?;
             let lower_name = storage_meta.index_name.to_lowercase();
             if lower_name.starts_with("pk_")
                 || lower_name.starts_with("sqlite_autoindex_")
                 || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             {
-                continue;
+                return None;
             }
-            let Some(catalog_meta) = loaded.catalog.find_index_by_name(&storage_meta.index_name)
-            else {
-                continue;
-            };
-
-            let index_type =
-                ast_index_type_from_catalog(&catalog_meta.index_type, storage_meta.unique);
+            let catalog_meta = loaded.catalog.find_index_by_name(&storage_meta.index_name)?;
             let create_stmt = vibesql_ast::CreateIndexStmt {
                 if_not_exists: false,
                 index_name: storage_meta.index_name.clone(),
                 schema: None,
-                table_name: format!("{}.{}", schema_name, storage_meta.table_name),
-                index_type,
+                table_name: storage_meta.table_name.clone(),
+                index_type: ast_index_type_from_catalog(
+                    &catalog_meta.index_type,
+                    storage_meta.unique,
+                ),
                 columns: storage_meta.columns.clone(),
                 where_clause: catalog_meta.where_clause.clone(),
             };
+            // Carry the loaded index's verbatim CREATE INDEX text (if any) over
+            // to the rebuilt index so `sqlite_master.sql` keeps it (#6734).
+            Some((create_stmt, catalog_meta.sql_source.clone()))
+        });
+        // Spatial indexes live in their own registry, outside `list_indexes()`
+        // (#6908).
+        let spatial = loaded.list_spatial_indexes().into_iter().filter_map(|index_key| {
+            let meta = loaded.get_spatial_index_metadata(&index_key)?;
+            let create_stmt = vibesql_ast::CreateIndexStmt {
+                if_not_exists: false,
+                index_name: meta.index_name.clone(),
+                schema: None,
+                table_name: meta.table_name.clone(),
+                index_type: vibesql_ast::IndexType::Spatial,
+                columns: vec![vibesql_ast::IndexColumn::Column {
+                    column_name: meta.column_name.clone(),
+                    direction: vibesql_ast::OrderDirection::Asc,
+                    prefix_length: None,
+                    collation: None,
+                    is_quoted: false,
+                }],
+                where_clause: None,
+            };
+            Some((create_stmt, None))
+        });
+
+        for (mut create_stmt, index_sql_source) in regular.chain(spatial) {
+            let index_name = create_stmt.index_name.clone();
+            let table_name = create_stmt.table_name.clone();
+            create_stmt.table_name = format!("{}.{}", schema_name, table_name);
 
             // KNOWN LIMITATION (#6487): the index body build binds by BARE
             // table name, so it must be skipped when the bare name does not
@@ -1918,7 +1945,7 @@ impl SqlExecutor {
             let resolves_to_attachment = self
                 .db
                 .catalog
-                .resolve_table_schema_name(&storage_meta.table_name)
+                .resolve_table_schema_name(&table_name)
                 .is_some_and(|resolved| resolved.eq_ignore_ascii_case(schema_name));
             if !resolves_to_attachment {
                 log::warn!(
@@ -1928,16 +1955,13 @@ impl SqlExecutor {
                      (#6487). The attached data is unaffected; only the index is missing.",
                     path,
                     schema_name,
-                    storage_meta.index_name,
+                    index_name,
                     schema_name,
-                    storage_meta.table_name,
-                    storage_meta.table_name,
+                    table_name,
+                    table_name,
                 );
                 continue;
             }
-            // Carry the loaded index's verbatim CREATE INDEX text (if any) over
-            // to the rebuilt index so `sqlite_master.sql` keeps it (#6734).
-            let index_sql_source = catalog_meta.sql_source.clone();
             if let Err(e) = vibesql_executor::CreateIndexExecutor::execute_with_source(
                 &create_stmt,
                 &mut self.db,
@@ -1949,9 +1973,9 @@ impl SqlExecutor {
                      missing.",
                     path,
                     schema_name,
-                    storage_meta.index_name,
+                    index_name,
                     schema_name,
-                    storage_meta.table_name,
+                    table_name,
                     e,
                 );
             }

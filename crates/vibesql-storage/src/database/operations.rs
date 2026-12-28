@@ -1625,6 +1625,15 @@ impl Operations {
         indexes_to_drop
     }
 
+    /// Metadata of every spatial index, one entry per physical index.
+    ///
+    /// Unlike a `list_spatial_indexes` + `get_spatial_index_metadata` round
+    /// trip, this does no name resolution, so same-named indexes in different
+    /// schemas are each reported exactly once.
+    pub fn iter_spatial_index_metadata(&self) -> impl Iterator<Item = &SpatialIndexMetadata> {
+        self.spatial_indexes.values().map(|(metadata, _)| metadata)
+    }
+
     /// List all spatial indexes
     pub fn list_spatial_indexes(&self) -> Vec<String> {
         self.spatial_indexes.keys().cloned().collect()

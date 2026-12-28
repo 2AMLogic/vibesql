@@ -232,6 +232,21 @@ describe('parseColumnValue', () => {
       expect(result.years).toBe(1);
       expect(result.months).toBe(2);
     });
+
+    it('should parse input of exactly 256 characters', () => {
+      const result = parseColumnValue('1 day'.padEnd(256), PgTypeOid.INTERVAL);
+      expect(result).toEqual({ days: 1 });
+    });
+
+    it('should return an empty interval for input over 256 characters', () => {
+      const result = parseColumnValue('1 day'.padEnd(257), PgTypeOid.INTERVAL);
+      expect(result).toEqual({});
+    });
+
+    it('should not stall on a long digit run', () => {
+      const result = parseColumnValue('1'.repeat(100_000), PgTypeOid.INTERVAL);
+      expect(result).toEqual({});
+    });
   });
 
   describe('JSON types', () => {
