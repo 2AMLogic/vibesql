@@ -108,6 +108,22 @@ impl AlterTableExecutor {
             .check_wal_table_image_fits(table_name)
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
 
+        // The ALTER itself can grow the image past that limit, which is only
+        // known once the table has been changed (issue #6912).
+        if database.persistence_enabled() {
+            run_atomically(database, |db| Self::apply(stmt, db, table_name, alter_sql))
+        } else {
+            Self::apply(stmt, database, table_name, alter_sql)
+        }
+    }
+
+    /// Change `table_name` as `stmt` asks, then log its new image.
+    fn apply(
+        stmt: &AlterTableStmt,
+        database: &mut Database,
+        table_name: &str,
+        alter_sql: Option<&str>,
+    ) -> Result<String, ExecutorError> {
         let result = match stmt {
             AlterTableStmt::AddColumn(add_column) => {
                 columns::execute_add_column(add_column, database)
@@ -185,6 +201,42 @@ impl AlterTableExecutor {
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
         }
 
+        result
+    }
+}
+
+/// Run a persisted ALTER as one unit: on any error, including a failure to log
+/// its table image, restore the pre-statement catalog, tables and indexes, and
+/// leave crash recovery to discard the WAL ops the statement already emitted.
+///
+/// Inside a transaction this is a statement savepoint, so earlier work stays
+/// committable and durability waits for COMMIT. In autocommit it is an implicit
+/// transaction, so a crash mid-statement cannot replay half of a RENAME TO.
+fn run_atomically<T>(
+    database: &mut Database,
+    statement: impl FnOnce(&mut Database) -> Result<T, ExecutorError>,
+) -> Result<T, ExecutorError> {
+    if database.in_transaction() {
+        database.arm_statement_savepoint();
+        let result = statement(database);
+        if result.is_ok() {
+            database.release_statement_savepoint();
+        } else {
+            database.rollback_statement_savepoint();
+        }
+        result
+    } else {
+        // Ending a transaction resets this pragma; the implicit one must not.
+        let defer_foreign_keys = database.defer_foreign_keys();
+        database.begin_transaction()?;
+        let result = statement(database);
+        let closed = if result.is_ok() {
+            database.commit_transaction()
+        } else {
+            database.rollback_transaction()
+        };
+        database.set_defer_foreign_keys(defer_foreign_keys);
+        closed?;
         result
     }
 }

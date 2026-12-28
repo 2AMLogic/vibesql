@@ -215,9 +215,17 @@ impl Database {
     ///
     /// Errors (and logs nothing) when the image cannot be logged: it is larger
     /// than a WAL entry can be ([`crate::wal::writer::MAX_WAL_ENTRY_SIZE`]) or
-    /// its schema cannot be encoded. The ALTER executor fails the statement.
+    /// its schema cannot be encoded. The ALTER executor then fails the
+    /// statement and rolls the in-memory change back (#6912).
     pub fn emit_wal_replace_table(&self, table_name: &str) -> Result<(), StorageError> {
-        self.emit_wal_table_image(table_name, true, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
+        self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
+    }
+
+    /// Lower the size limit on ALTER table images, so tests can reach the
+    /// "image too large to log" paths without a 4 GiB table.
+    #[doc(hidden)]
+    pub fn set_wal_image_size_limit_for_testing(&mut self, bytes: usize) {
+        self.wal_image_size_limit = bytes;
     }
 
     /// Check, before an ALTER mutates anything, that `table_name`'s current
@@ -225,7 +233,7 @@ impl Database {
     /// logged fails up front instead of after changing the table.
     pub fn check_wal_table_image_fits(&self, table_name: &str) -> Result<(), StorageError> {
         match self.wal_table_image_entry_len(table_name)? {
-            Some(len) => checked_wal_entry_len(len, crate::wal::writer::MAX_WAL_ENTRY_SIZE),
+            Some(len) => checked_wal_entry_len(len, self.wal_image_size_limit),
             None => Ok(()),
         }
     }
