@@ -64,15 +64,6 @@ pub fn execute_create_view(stmt: &CreateViewStmt, db: &mut Database) -> Result<(
                 Some(cols)
             } else {
                 // Execute the query once to derive column names.
-                //
-                // SQLite-compatible error prefixing: in SQLite the "error in view <name>: "
-                // prefix is exclusively an ALTER-time schema-reparse phenomenon (alter.c);
-                // query-time view expansion errors are bare. VibeSQL compiles views eagerly,
-                // so both error classes surface here at CREATE VIEW time. We allow-list the
-                // prefix to OrderByTermNotInResultSet only — the sole class the TCL suite
-                // expects prefixed (window1.test 32.10, altertab.test). All other variants
-                // (notably SetOperationColumnMismatch, see select7.test 8.2) pass through
-                // bare, matching SQLite's query-time messages.
                 use crate::select::SelectExecutor;
                 // Scope unqualified table-name resolution in the view body to
                 // the view's own schema while deriving columns — and ONLY
@@ -120,12 +111,6 @@ pub fn execute_create_view(stmt: &CreateViewStmt, db: &mut Database) -> Result<(
                 drop(restriction_guard);
                 match result {
                     Ok(result) => Some(result.columns),
-                    Err(e @ ExecutorError::OrderByTermNotInResultSet { .. }) => {
-                        return Err(ExecutorError::SqliteCompatError(format!(
-                            "error in view {}: {}",
-                            stmt.view_name, e
-                        )));
-                    }
                     // Lax view creation (SQLite semantics, issue #5795 /
                     // alterdropcol.test 5.2.1): a view whose SELECT names a column
                     // that does not (yet) resolve is still created — SQLite defers
@@ -137,6 +122,18 @@ pub fn execute_create_view(stmt: &CreateViewStmt, db: &mut Database) -> Result<(
                     // unresolved-column condition (altertab3-19.2.1).
                     Err(
                         ExecutorError::ColumnNotFound { .. } | ExecutorError::NoSuchColumn { .. },
+                    ) => None,
+                    // The same applies to the other checks SQLite makes only when
+                    // it compiles the body: a misused row value, a bad
+                    // `likelihood()` probability, or a compound ORDER BY term
+                    // matching no result column (altertab.test 21.0). Querying
+                    // the view reports them, and so does the next ALTER-time
+                    // schema re-parse for the ORDER BY case (altertab.test 21.3,
+                    // window1.test 32.10).
+                    Err(
+                        ExecutorError::RowValueMisused
+                        | ExecutorError::LikelihoodProbability
+                        | ExecutorError::OrderByTermNotInResultSet { .. },
                     ) => None,
                     // Likewise for a FROM-clause table that does not (yet)
                     // exist: `sqlite3CreateView` (build.c) never resolves the

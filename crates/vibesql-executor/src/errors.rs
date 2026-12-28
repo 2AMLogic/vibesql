@@ -103,6 +103,8 @@ pub enum ExecutorError {
     /// e.g., HAVING (SELECT (a, b)) — a row value where a scalar is expected
     /// Format: "row value misused"
     RowValueMisused,
+    /// `likelihood()` whose probability is not a float literal in [0.0, 1.0]
+    LikelihoodProbability,
     UnsupportedExpression(String),
     UnsupportedFeature(String),
     /// SQLite-compatible error message (output as-is without prefix)
@@ -742,6 +744,9 @@ impl std::fmt::Display for ExecutorError {
             ExecutorError::AggregateInGroupBy => {
                 // SQLite-compatible error message format (parse.c)
                 write!(f, "aggregate functions are not allowed in the GROUP BY clause")
+            }
+            ExecutorError::LikelihoodProbability => {
+                write!(f, "second argument to likelihood() must be a constant between 0.0 and 1.0")
             }
             ExecutorError::RowValueMisused => {
                 // SQLite-compatible error message format

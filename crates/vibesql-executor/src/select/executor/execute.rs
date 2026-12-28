@@ -216,8 +216,12 @@ impl SelectExecutor<'_> {
                 super::validation::validate_collation_names(cond)
             })?;
         }
-        if let Some(order_by) = stmt.order_by.as_deref() {
-            for item in order_by {
+        // A compound SELECT's ORDER BY terms are matched against the result
+        // columns, never resolved as expressions, so SQLite reports an
+        // unmatched term (`1st ORDER BY term does not match ...`) rather than
+        // anything wrong inside it (altertab.test 21.2).
+        if stmt.set_operation.is_none() {
+            for item in stmt.order_by.iter().flatten() {
                 super::validation::validate_row_value_usage(&item.expr)?;
             }
         }

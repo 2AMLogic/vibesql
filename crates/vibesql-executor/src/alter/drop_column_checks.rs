@@ -228,6 +228,16 @@ fn check_schema_objects(
                         view.name, suffix, missing
                     )));
                 }
+                // Reported after the FROM tables, as SQLite resolves every arm
+                // of a compound before matching its ORDER BY terms.
+                if let Some(term_position) = find_unmatched_order_by_term_in_view(view) {
+                    return Err(ExecutorError::Other(format!(
+                        "error in view {}{}: {}",
+                        view.name,
+                        suffix,
+                        ExecutorError::OrderByTermNotInResultSet { term_position }
+                    )));
+                }
                 if let Some(missing) = find_missing_column_in_view(view, &sim) {
                     return Err(ExecutorError::Other(format!(
                         "error in view {}{}: no such column: {}",
@@ -668,6 +678,39 @@ fn find_missing_column_in_view(view: &ViewDefinition, sim: &DropSimulation) -> O
     let reparsed = view.sql_definition.as_deref().and_then(reparse_view_query);
     let query = reparsed.as_ref().unwrap_or(&view.query);
     first_missing_in_select(query, sim).or_else(|| first_missing_in_fromless_view_windows(query))
+}
+
+/// 1-based position of the first ORDER BY term of a compound view body that
+/// matches no result column (window1.test 32.10, altertab.test 21.3).
+/// `CREATE VIEW` accepts such a view, so the schema re-parse has to report it.
+///
+/// A bare column name is judged too, against the aliases and column names of
+/// every arm, unless an arm has a wildcard whose names are unknown here.
+fn find_unmatched_order_by_term_in_view(view: &ViewDefinition) -> Option<usize> {
+    let reparsed = view.sql_definition.as_deref().and_then(reparse_view_query);
+    let query = reparsed.as_ref().unwrap_or(&view.query);
+    if let Some(position) = unmatched_compound_order_by_expression(query) {
+        return Some(position);
+    }
+
+    query.set_operation.as_ref()?;
+    let mut names: Vec<&str> = Vec::new();
+    for item in compound_arms(query).flat_map(|arm| &arm.select_list) {
+        let SelectItem::Expression { expr, alias, .. } = item else {
+            return None;
+        };
+        if let Some(alias) = alias {
+            names.push(alias);
+        }
+        if let Expression::ColumnRef(column) = expr {
+            names.push(column.column_canonical());
+        }
+    }
+    let position = query.order_by.as_ref()?.iter().position(|item| {
+        matches!(strip_collate(&item.expr), Expression::ColumnRef(column)
+            if !names.iter().any(|name| name.eq_ignore_ascii_case(column.column_canonical())))
+    })?;
+    Some(position + 1)
 }
 
 /// Window-frame CTE column check on the view's verbatim definition (see
@@ -1625,6 +1668,35 @@ fn unjoinable_using_in_from(from: &FromClause, sim: &DropSimulation) -> Option<S
     }
 }
 
+/// The SELECTs of a compound, leftmost first.
+fn compound_arms(select: &SelectStmt) -> impl Iterator<Item = &SelectStmt> {
+    std::iter::successors(Some(select), |arm| {
+        arm.set_operation.as_ref().map(|op| op.right.as_ref())
+    })
+}
+
+fn strip_collate(expr: &Expression) -> &Expression {
+    match expr {
+        Expression::Collate { expr, .. } => expr,
+        other => other,
+    }
+}
+
+/// 1-based position of the first ORDER BY term of a compound SELECT that is an
+/// expression other than a column reference or literal and equals no result
+/// expression of any arm.
+fn unmatched_compound_order_by_expression(select: &SelectStmt) -> Option<usize> {
+    select.set_operation.as_ref()?;
+    let position = select.order_by.as_ref()?.iter().position(|item| {
+        let expr = strip_collate(&item.expr);
+        !matches!(expr, Expression::ColumnRef(_) | Expression::Literal(_))
+            && !compound_arms(select).flat_map(|arm| &arm.select_list).any(
+                |item| matches!(item, SelectItem::Expression { expr: result, .. } if result == expr),
+            )
+    })?;
+    Some(position + 1)
+}
+
 // ============================================================================
 // ORDER BY terms of compound SELECTs in trigger bodies
 // ============================================================================
@@ -1641,36 +1713,10 @@ fn unjoinable_using_in_from(from: &FromClause, sim: &DropSimulation) -> Option<S
 /// never judged (they need schema resolution / range checks), so this only
 /// ever under-reports.
 fn find_unmatched_compound_order_by_term(statements: &[Statement]) -> Option<usize> {
-    fn check(select: &SelectStmt) -> Option<usize> {
-        select.set_operation.as_ref()?;
-        let order_by = select.order_by.as_ref()?;
-        // Result expressions of every arm of the compound.
-        let mut arm_exprs: Vec<&Expression> = Vec::new();
-        let mut arm = Some(select);
-        while let Some(current) = arm {
-            for item in &current.select_list {
-                if let SelectItem::Expression { expr, .. } = item {
-                    arm_exprs.push(expr);
-                }
-            }
-            arm = current.set_operation.as_ref().map(|op| op.right.as_ref());
-        }
-        order_by
-            .iter()
-            .position(|item| {
-                let expr = match &item.expr {
-                    Expression::Collate { expr, .. } => expr.as_ref(),
-                    other => other,
-                };
-                !matches!(expr, Expression::ColumnRef(_) | Expression::Literal(_))
-                    && !arm_exprs.iter().any(|e| *e == expr)
-            })
-            .map(|idx| idx + 1)
-    }
     statements.iter().find_map(|stmt| match stmt {
-        Statement::Select(select) => check(select),
+        Statement::Select(select) => unmatched_compound_order_by_expression(select),
         Statement::Insert(insert) => match &insert.source {
-            InsertSource::Select(select) => check(select),
+            InsertSource::Select(select) => unmatched_compound_order_by_expression(select),
             _ => None,
         },
         _ => None,
