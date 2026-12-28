@@ -56,11 +56,13 @@
 // validation properly belongs in the executor layer, not the storage layer.
 
 mod append_mode;
+mod content_stamp;
 mod indexes;
 mod normalization;
 mod wal_hook;
 
 use append_mode::AppendModeTracker;
+use content_stamp::ContentStamp;
 use indexes::IndexManager;
 use normalization::RowNormalizer;
 use vibesql_types::SqlValue;
@@ -252,6 +254,10 @@ pub struct Table {
     /// those four methods are the single chokepoint for UPDATE durability.
     /// See [`wal_hook`].
     wal_hook: Option<TableWalHook>,
+
+    /// Identity of the current row contents, cleared by every mutator that
+    /// changes a row or moves one (#6797). See [`content_stamp`].
+    content_stamp: ContentStamp,
     // Note: Table-level columnar caching was removed in #3892 to eliminate duplicate
     // caching with Database::columnar_cache. All columnar caching now goes through
     // Database::get_columnar() which provides LRU eviction and Arc-based sharing.
@@ -272,6 +278,7 @@ impl Clone for Table {
             modifications_since_stats: self.modifications_since_stats,
             max_assigned_rowid: self.max_assigned_rowid,
             wal_hook: self.wal_hook.clone(),
+            content_stamp: self.content_stamp.clone(),
         }
     }
 }
@@ -328,6 +335,7 @@ impl Table {
             modifications_since_stats: 0,
             max_assigned_rowid: None,
             wal_hook: None,
+            content_stamp: ContentStamp::default(),
         }
     }
 
@@ -437,6 +445,7 @@ impl Table {
     /// For columnar tables, the row is appended to the columnar data incrementally
     /// (O(m) where m = columns, instead of O(n * m) full rebuild).
     pub fn insert(&mut self, row: Row) -> Result<(), StorageError> {
+        self.content_stamp.invalidate();
         // Normalize and validate row (column count, type checking, NULL checking, value
         // normalization)
         let normalizer = RowNormalizer::new(&self.schema);
@@ -548,6 +557,7 @@ impl Table {
     /// assert_eq!(count, 3);
     /// ```
     pub fn insert_batch(&mut self, rows: Vec<Row>) -> Result<usize, StorageError> {
+        self.content_stamp.invalidate();
         if rows.is_empty() {
             return Ok(0);
         }
@@ -685,6 +695,14 @@ impl Table {
     /// which filters deleted rows automatically.
     pub fn scan(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// Value identifying the current row contents and physical positions: two
+    /// reads return the same value only if no row changed or moved in between
+    /// (#6797). See [`content_stamp`].
+    #[inline]
+    pub(crate) fn content_stamp(&self) -> u64 {
+        self.content_stamp.get()
     }
 
     /// Check if a row at the given index is deleted
@@ -1106,6 +1124,7 @@ impl Table {
     /// counter must be cleared here — otherwise a truncated table would keep
     /// allocating past its pre-truncate maximum.
     pub fn clear(&mut self) {
+        self.content_stamp.invalidate();
         self.rows.clear();
         self.deleted.clear();
         self.deleted_count = 0;
@@ -1128,6 +1147,7 @@ impl Table {
 
     /// Update a row at the specified index
     pub fn update_row(&mut self, index: usize, row: Row) -> Result<(), StorageError> {
+        self.content_stamp.invalidate();
         if index >= self.rows.len() {
             return Err(StorageError::ColumnIndexOutOfBounds { index });
         }
@@ -1199,6 +1219,7 @@ impl Table {
         row: Row,
         changed_columns: &std::collections::HashSet<usize>,
     ) -> Result<(), StorageError> {
+        self.content_stamp.invalidate();
         if index >= self.rows.len() {
             return Err(StorageError::ColumnIndexOutOfBounds { index });
         }
@@ -1269,6 +1290,7 @@ impl Table {
         old_row: &Row,
         changed_columns: &std::collections::HashSet<usize>,
     ) {
+        self.content_stamp.invalidate();
         // Determine which indexes are affected by the changed columns
         let affected_indexes = self.indexes.get_affected_indexes(&self.schema, changed_columns);
 
@@ -1322,6 +1344,7 @@ impl Table {
         col_index: usize,
         new_value: vibesql_types::SqlValue,
     ) {
+        self.content_stamp.invalidate();
         // WAL chokepoint (#6892): capture the pre-image only when the update
         // will actually be logged, so the no-persistence path stays clone-free.
         let wal_old_row = self.live_wal_hook().map(|_| self.rows[row_index].clone());
@@ -1396,6 +1419,7 @@ impl Table {
     /// Returns `true` if the row was newly deleted, `false` if the index was
     /// out of bounds or the row was already deleted.
     pub fn mark_deleted_inplace(&mut self, idx: usize) -> bool {
+        self.content_stamp.invalidate();
         if idx >= self.rows.len() || self.deleted[idx] {
             return false;
         }
@@ -1506,6 +1530,7 @@ impl Table {
     /// # Performance
     /// O(d) where d = number of rows to delete, compared to O(d * n) for Vec::remove()
     pub fn delete_by_indices(&mut self, indices: &[usize]) -> DeleteResult {
+        self.content_stamp.invalidate();
         if indices.is_empty() {
             return DeleteResult::new(0, false);
         }
@@ -1571,6 +1596,7 @@ impl Table {
     /// - Uses batch index updates for internal hash indexes
     /// - Best for multi-row deletes; single-row deletes use `delete_by_indices`
     pub fn delete_by_indices_batch(&mut self, indices: &[usize]) -> DeleteResult {
+        self.content_stamp.invalidate();
         if indices.is_empty() {
             return DeleteResult::new(0, false);
         }
@@ -1638,6 +1664,7 @@ impl Table {
     /// This rebuilds the rows vector without deleted entries and rebuilds
     /// all indexes to point to the new positions.
     fn compact(&mut self) {
+        self.content_stamp.invalidate();
         if self.deleted_count == 0 {
             return;
         }
@@ -1765,11 +1792,13 @@ impl Table {
 
     /// Get mutable reference to rows
     pub fn rows_mut(&mut self) -> &mut Vec<Row> {
+        self.content_stamp.invalidate();
         &mut self.rows
     }
 
     /// Get mutable reference to schema
     pub fn schema_mut(&mut self) -> &mut vibesql_catalog::TableSchema {
+        self.content_stamp.invalidate();
         &mut self.schema
     }
 

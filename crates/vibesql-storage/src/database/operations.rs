@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use vibesql_ast::IndexColumn;
 
-use super::indexes::IndexManager;
+use super::{fulltext_ops::FulltextRegistry, indexes::IndexManager};
 use crate::{
     index::{extract_mbr_from_sql_value, SpatialIndex},
     progress::ProgressTracker,
@@ -90,12 +90,19 @@ pub struct Operations {
     ///   `schema.name` for non-`main` schemas — see [`make_spatial_index_key`])
     /// Value: (metadata, spatial index)
     spatial_indexes: HashMap<String, (SpatialIndexMetadata, SpatialIndex)>,
+    /// Full-text definitions (#6797). Kept outside `index_manager` so they
+    /// never serve ordered-key lookups.
+    pub(super) fulltext: FulltextRegistry,
 }
 
 impl Operations {
     /// Create a new operations manager
     pub fn new() -> Self {
-        Operations { index_manager: IndexManager::new(), spatial_indexes: HashMap::new() }
+        Operations {
+            index_manager: IndexManager::new(),
+            spatial_indexes: HashMap::new(),
+            fulltext: FulltextRegistry::default(),
+        }
     }
 
     /// Set the database path for index storage
@@ -293,6 +300,7 @@ impl Operations {
         if tables.remove(&resolved_name).is_none() {
             tables.remove(&qualified_name);
         }
+        self.fulltext.retain_tables(tables);
 
         Ok(())
     }
@@ -469,6 +477,22 @@ impl Operations {
     // Index Management - Delegates to IndexManager
     // ============================================================================
 
+    /// Whether an index of any kind already uses `name` in `schema`.
+    pub(super) fn index_name_taken(&self, schema: &str, name: &str) -> bool {
+        self.fulltext.contains(schema, name)
+            || self.index_manager.index_exists_in_schema(schema, name)
+            || self.spatial_indexes.contains_key(&make_spatial_index_key(schema, name))
+    }
+
+    /// Reject a non-full-text index whose name a full-text index holds in
+    /// `schema`.
+    fn check_fulltext_name(&self, schema: &str, name: &str) -> Result<(), StorageError> {
+        if self.fulltext.contains(schema, name) {
+            return Err(StorageError::IndexAlreadyExists(name.to_string()));
+        }
+        Ok(())
+    }
+
     /// Validate prefix lengths for indexed columns
     ///
     /// Checks:
@@ -633,6 +657,8 @@ impl Operations {
             .resolve_table_schema_name(table_lookup_name)
             .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
 
+        self.check_fulltext_name(&index_schema, &index_name)?;
+
         // Pass table rows directly by reference - avoid cloning all rows
         // This is critical for performance at scale (O(n) clone was causing major slowdown)
         self.index_manager.create_index(
@@ -678,6 +704,7 @@ impl Operations {
         let index_schema = catalog
             .resolve_table_schema_name(table_lookup_name)
             .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
 
         self.index_manager.create_index_with_keys(
             index_name,
@@ -1236,6 +1263,7 @@ impl Operations {
         if self.spatial_indexes.contains_key(&key) {
             return Err(StorageError::IndexAlreadyExists(metadata.index_name.clone()));
         }
+        self.check_fulltext_name(&metadata.schema, &metadata.index_name)?;
 
         self.spatial_indexes.insert(key, (metadata, spatial_index));
         Ok(())
@@ -1316,6 +1344,11 @@ impl Operations {
         } else {
             return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
         };
+
+        let index_schema = catalog
+            .resolve_table_schema_name(table_lookup_name)
+            .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
 
         // Extract vectors from the table
         // Note: SqlValue::Vector stores f32, but IVFFlat uses f64 for precision in clustering
@@ -1461,6 +1494,11 @@ impl Operations {
         } else {
             return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
         };
+
+        let index_schema = catalog
+            .resolve_table_schema_name(table_lookup_name)
+            .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
 
         // Extract vectors from the table
         // Note: SqlValue::Vector stores f32, but HNSW uses f64 for precision
@@ -1897,6 +1935,8 @@ impl Operations {
 
         // Clear all spatial indexes
         self.spatial_indexes.clear();
+
+        self.fulltext.clear();
     }
 }
 

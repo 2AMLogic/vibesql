@@ -441,10 +441,7 @@ fn check_index_exists(
     // also reaches through the `main.i` qualifier. Spatial indexes are
     // schema-aware too (#5558), so scope their check to the same qualifier.
     let qualified = format!("{}.{}", schema_name, index_name);
-    let index_exists =
-        database.get_index(&qualified).is_some() || database.spatial_index_exists(&qualified);
-
-    if index_exists {
+    if index_exists_in_schema(database, schema_name, &qualified) {
         if stmt.if_not_exists {
             // IF NOT EXISTS is handled by returning early with success message
             // The caller should check this case
@@ -482,7 +479,15 @@ pub fn index_already_exists(stmt: &CreateIndexStmt, database: &Database) -> bool
     let index_name = &stmt.index_name;
     let schema_name = resolve_index_target_schema(stmt, database);
     let qualified = format!("{}.{}", schema_name, index_name);
-    database.get_index(&qualified).is_some() || database.spatial_index_exists(&qualified)
+    index_exists_in_schema(database, &schema_name, &qualified)
+}
+
+/// Whether any kind of index already holds `qualified` (`schema.index`).
+fn index_exists_in_schema(database: &Database, schema_name: &str, qualified: &str) -> bool {
+    let index_name = qualified.split_once('.').map_or(qualified, |(_, name)| name);
+    database.get_index(qualified).is_some()
+        || database.spatial_index_exists(qualified)
+        || database.fulltext_index_exists_in_schema(schema_name, index_name)
 }
 
 /// Validate that all column references in an expression exist in the table schema.

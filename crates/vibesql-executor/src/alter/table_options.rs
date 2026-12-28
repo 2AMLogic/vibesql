@@ -362,6 +362,8 @@ pub(super) fn execute_rename_table(
         })
         .collect();
     let mut physical_indexes_on_renamed_table = database.take_indexes_for_table(&stmt.table_name);
+    let fulltext_indexes_on_renamed_table =
+        database.take_fulltext_indexes_for_table(&stmt.table_name);
     // Regenerate implicit `sqlite_autoindex_<table>_<n>` names to match the new
     // table identity, mirroring SQLite's `sqlite_rename_table` (issue #6607,
     // gap 1). Only implicit autoindex names minted for the *old* table name
@@ -403,6 +405,9 @@ pub(super) fn execute_rename_table(
     // metadata) under the new table identity, retargeting each index's
     // `table_name` and restoring its original `sqlite_master` ordinal.
     database.restore_indexes_for_table(physical_indexes_on_renamed_table, &stmt.new_table_name);
+    database
+        .restore_fulltext_indexes(fulltext_indexes_on_renamed_table, &qualified_new_table_name)
+        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     for (mut index_meta, seq) in indexes_on_renamed_table {
         index_meta.table_name = stmt.new_table_name.clone();
         // Splice the new (double-quoted) table name into the index's verbatim

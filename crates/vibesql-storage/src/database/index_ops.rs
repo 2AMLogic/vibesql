@@ -545,7 +545,9 @@ impl Database {
         new_column: &str,
     ) -> usize {
         self.snapshot_operations_for_mutation();
-        self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
+        let fulltext = self.rename_column_in_fulltext_indexes(table_name, old_column, new_column);
+        fulltext
+            + self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
     }
 
     /// Detach and return the physical indexes belonging to `table_name`,

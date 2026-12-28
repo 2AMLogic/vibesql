@@ -390,7 +390,7 @@ impl Database {
 
     /// Resolve `name` to its key in `self.tables` using the write-path lookup
     /// rules of [`Self::get_table_mut`].
-    fn resolve_table_key_for_write(&self, name: &str) -> Option<String> {
+    pub(super) fn resolve_table_key_for_write(&self, name: &str) -> Option<String> {
         // For qualified names with "temp" schema, resolve to session's temp schema
         // This enables `UPDATE temp.t1 SET ...` syntax
         let resolved_name = if let Some((schema_part, table_part)) = name.split_once('.') {
