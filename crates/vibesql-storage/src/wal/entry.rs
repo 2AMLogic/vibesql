@@ -155,6 +155,18 @@ pub enum WalOp {
     /// log-only behavior.
     DropIndex { index_id: u32, index_name: String, owner: Option<WalIndexOwner> },
 
+    /// Create a persistent trigger, or replace the same-named one in its
+    /// schema (WAL format v9, issue #6914).
+    ///
+    /// Logged by `CREATE TRIGGER` and, for every trigger it rewrites or
+    /// carries to a new table name, by `ALTER TABLE`. `definition_data` is
+    /// the binary format version followed by the checkpoint catalog's trigger
+    /// record. Temp / ATTACHed triggers are never logged.
+    PutTrigger { definition_data: Vec<u8> },
+    /// Drop a persistent trigger (WAL format v9, issue #6914). `schema` is
+    /// the dropped trigger's own schema (`None` == main).
+    DropTrigger { schema: Option<String>, name: String },
+
     // Transaction Operations
     /// Begin a transaction
     TxnBegin { txn_id: u64 },
@@ -311,6 +323,8 @@ pub enum WalOpTag {
     CreateIndex = 0x12,
     DropIndex = 0x13,
     ReplaceTable = 0x14,
+    PutTrigger = 0x15,
+    DropTrigger = 0x16,
     TxnBegin = 0x20,
     TxnCommit = 0x21,
     TxnRollback = 0x22,
@@ -333,6 +347,8 @@ impl WalOpTag {
             0x12 => Ok(WalOpTag::CreateIndex),
             0x13 => Ok(WalOpTag::DropIndex),
             0x14 => Ok(WalOpTag::ReplaceTable),
+            0x15 => Ok(WalOpTag::PutTrigger),
+            0x16 => Ok(WalOpTag::DropTrigger),
             0x20 => Ok(WalOpTag::TxnBegin),
             0x21 => Ok(WalOpTag::TxnCommit),
             0x22 => Ok(WalOpTag::TxnRollback),
@@ -519,6 +535,19 @@ impl WalOp {
                     }
                     None => write_bool(writer, false)?,
                 }
+            }
+            WalOp::PutTrigger { definition_data } => {
+                writer
+                    .write_all(&[WalOpTag::PutTrigger as u8])
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                write_bytes(writer, definition_data)?;
+            }
+            WalOp::DropTrigger { schema, name } => {
+                writer
+                    .write_all(&[WalOpTag::DropTrigger as u8])
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                write_optional_string(writer, schema.as_deref())?;
+                write_string(writer, name)?;
             }
             WalOp::TxnBegin { txn_id } => {
                 writer
@@ -734,6 +763,12 @@ impl WalOp {
                     None
                 };
                 Ok(WalOp::DropIndex { index_id, index_name, owner })
+            }
+            WalOpTag::PutTrigger => Ok(WalOp::PutTrigger { definition_data: read_bytes(reader)? }),
+            WalOpTag::DropTrigger => {
+                let schema = read_optional_string(reader)?;
+                let name = read_string(reader)?;
+                Ok(WalOp::DropTrigger { schema, name })
             }
             WalOpTag::TxnBegin => {
                 let txn_id = read_u64(reader)?;

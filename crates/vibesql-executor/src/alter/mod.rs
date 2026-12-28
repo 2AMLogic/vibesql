@@ -108,6 +108,10 @@ impl AlterTableExecutor {
             .check_wal_table_image_fits(table_name)
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
 
+        // RENAME TO / RENAME COLUMN rewrite triggers in the catalog directly;
+        // the changes are logged below by comparing against this (#6914).
+        let triggers_before = database.wal_trigger_snapshot();
+
         let result = match stmt {
             AlterTableStmt::AddColumn(add_column) => {
                 columns::execute_add_column(add_column, database)
@@ -146,6 +150,9 @@ impl AlterTableExecutor {
                     database
                         .emit_wal_replace_table(new_name)
                         .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+                    // After the DropTable above, whose replay removes the
+                    // table's triggers (#6914).
+                    database.emit_wal_trigger_changes(&triggers_before, &[old_name, new_name]);
                 }
                 return result;
             }
@@ -183,6 +190,7 @@ impl AlterTableExecutor {
             database
                 .emit_wal_replace_table(table_name)
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+            database.emit_wal_trigger_changes(&triggers_before, &[]);
         }
 
         result

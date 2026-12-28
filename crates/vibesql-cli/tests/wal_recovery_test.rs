@@ -2130,3 +2130,243 @@ fn test_autocommit_write_after_crash_inside_transaction_survives_second_crash() 
         out.split(['\u{1e}', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect();
     assert_eq!(rows, vec!["1", "2"], "acknowledged autocommit write lost; got:\n{out}");
 }
+
+// ----------------------------------------------------------------------------
+// Trigger DDL in the WAL tail (issue #6914)
+// ----------------------------------------------------------------------------
+
+/// Tables + logging trigger shared by the trigger recovery tests.
+#[cfg(unix)]
+const TRIGGER_TABLES: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY);\nCREATE TABLE lg(x INT);\n";
+#[cfg(unix)]
+const CREATE_TR: &str =
+    "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.a); END;\n";
+
+/// Values of the single-column query `sql`, one string per row.
+#[cfg(unix)]
+fn query_column(binary: &str, db: &Path, home: &Path, sql: &str) -> Vec<String> {
+    // Raw mode separates records with an ASCII record separator.
+    query_raw(binary, db, home, sql)
+        .split(['\u{1e}', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `name|tbl_name|sql` of every trigger in `sqlite_master`, by name.
+#[cfg(unix)]
+const TRIGGER_ROWS: &str = "SELECT name || '|' || tbl_name || '|' || sql FROM sqlite_master \
+                            WHERE type = 'trigger' ORDER BY name";
+
+#[cfg(unix)]
+fn run_statement(binary: &str, db: &Path, home: &Path, sql: &str) {
+    let (ok, out) = run_raw_script(binary, db, home, sql);
+    assert!(ok, "`{sql}` failed:\n{out}");
+}
+
+/// `CREATE TRIGGER` that exists only in the WAL tail is recovered, including a
+/// `WHEN` subquery, `UPDATE OF` columns and an `INSTEAD OF` view trigger.
+#[cfg(unix)]
+#[test]
+fn test_create_trigger_survives_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_create.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let session2 = format!(
+        "{CREATE_TR}\
+         CREATE TRIGGER tru AFTER UPDATE OF a ON t WHEN (SELECT count(*) FROM lg) > 0 \
+         BEGIN INSERT INTO lg VALUES(new.a); END;\n\
+         CREATE TRIGGER trv INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(new.a + 100); END;\n"
+    );
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, &session2) else {
+        return;
+    };
+
+    let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+    assert_eq!(triggers.len(), 3, "got: {triggers:?}");
+    assert!(triggers[0].starts_with("tr|t|CREATE TRIGGER tr AFTER INSERT ON t"), "{triggers:?}");
+
+    let lg = "SELECT x FROM lg ORDER BY rowid";
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(7);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7"], "fires exactly once");
+    run_statement(bin, &db_path, home.path(), "UPDATE t SET a = 8 WHERE a = 7;\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7", "8"]);
+    run_statement(bin, &db_path, home.path(), "INSERT INTO v VALUES(1);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7", "8", "101"]);
+}
+
+/// `DROP TRIGGER` that exists only in the WAL tail stays dropped.
+#[cfg(unix)]
+#[test]
+fn test_drop_trigger_survives_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_drop.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\n");
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, "DROP TRIGGER tr;\n") else {
+        return;
+    };
+
+    assert!(query_column(bin, &db_path, home.path(), TRIGGER_ROWS).is_empty());
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(2);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), "SELECT x FROM lg"), ["1"]);
+}
+
+/// A committed `ALTER TABLE ... RENAME TO` in the WAL tail keeps the renamed
+/// table's triggers (in firing order) and the rewritten bodies of triggers on
+/// other tables. Row writes made by triggers before the crash appear once.
+#[cfg(unix)]
+#[test]
+fn test_rename_table_keeps_triggers_across_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    let session1 = format!(
+        "{TRIGGER_TABLES}CREATE TABLE src(x INT);\n{CREATE_TR}\
+         CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(-new.a); END;\n\
+         CREATE TRIGGER fwd AFTER INSERT ON src BEGIN INSERT INTO t VALUES(new.x); END;\n\
+         INSERT INTO t VALUES(1);\nINSERT INTO src VALUES(2);\n"
+    );
+    let rename = "ALTER TABLE t RENAME TO u;\nINSERT INTO u VALUES(3);\n";
+
+    for (name, session2) in
+        [("auto", rename.to_string()), ("txn", format!("BEGIN;\n{rename}COMMIT;\n"))]
+    {
+        let db_path = home.path().join(format!("trg_rename_{name}.vbsql"));
+        // The live definitions, as printed by the crashing session itself.
+        let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+        run_script(bin, &db_path, home.path(), &session1);
+        let Some(orig_perms) = inject_checkpoint_failure(&checkpoint_dir) else {
+            return;
+        };
+        let live =
+            run_script_output(bin, &db_path, home.path(), &format!("{session2}{TRIGGER_ROWS};\n"));
+        fs::set_permissions(&checkpoint_dir, orig_perms).unwrap();
+        assert!(!live.status.success(), "session 2 must fail its checkpoint");
+        assert!(wal_path.exists());
+        let live = String::from_utf8_lossy(&live.stdout).to_string();
+
+        let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+        assert_eq!(triggers.len(), 3, "{name}: {triggers:?}");
+        assert!(triggers[0].starts_with("fwd|src|") && triggers[0].contains("INTO \"u\""));
+        assert!(triggers[1].starts_with("tr|u|"), "{name}: {triggers:?}");
+        assert!(triggers[2].starts_with("tr2|u|"), "{name}: {triggers:?}");
+        for row in &triggers {
+            let sql = row.splitn(3, '|').nth(2).unwrap();
+            assert!(live.contains(sql), "{name}: live definition differs from `{sql}`:\n{live}");
+        }
+
+        let lg = "SELECT x FROM lg ORDER BY rowid";
+        let mut before = query_column(bin, &db_path, home.path(), lg);
+        assert_eq!(before.len(), 6, "{name}: committed side effects appear once: {before:?}");
+        // Same firing order as before the crash.
+        let pair = before[4..].to_vec();
+        run_statement(bin, &db_path, home.path(), "INSERT INTO src VALUES(4);\n");
+        before.extend(pair.iter().map(|v| v.replace('3', "4")));
+        assert_eq!(query_column(bin, &db_path, home.path(), lg), before, "{name}");
+        let ids = query_column(bin, &db_path, home.path(), "SELECT a FROM u ORDER BY a");
+        assert_eq!(ids, ["1", "2", "3", "4"], "{name}");
+    }
+}
+
+/// `ALTER TABLE ... RENAME COLUMN` rewrites trigger bodies; that rewrite must
+/// survive too.
+#[cfg(unix)]
+#[test]
+fn test_rename_column_rewrites_triggers_across_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_rename_column.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}");
+    let session2 = "ALTER TABLE t RENAME COLUMN a TO b;\n";
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, session2) else {
+        return;
+    };
+
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(5);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), "SELECT x FROM lg"), ["5"]);
+}
+
+/// Trigger DDL undone by ROLLBACK / ROLLBACK TO stays undone after recovery,
+/// and TEMP triggers stay session-local.
+#[cfg(unix)]
+#[test]
+fn test_rolled_back_and_temp_trigger_changes_are_not_replayed() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_rollback.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}");
+    let session2 = "BEGIN;\nDROP TRIGGER tr;\n\
+                    CREATE TRIGGER gone AFTER INSERT ON t BEGIN SELECT 1; END;\nROLLBACK;\n\
+                    BEGIN;\nSAVEPOINT s;\nDROP TRIGGER tr;\n\
+                    CREATE TRIGGER gone2 AFTER INSERT ON t BEGIN SELECT 1; END;\n\
+                    ALTER TABLE t RENAME TO u;\nROLLBACK TO s;\nCOMMIT;\n\
+                    CREATE TEMP TRIGGER tmp AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(0); END;\n\
+                    INSERT INTO t VALUES(1);\n";
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, session2) else {
+        return;
+    };
+
+    let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+    assert_eq!(triggers.len(), 1, "got: {triggers:?}");
+    assert!(triggers[0].starts_with("tr|t|"), "got: {triggers:?}");
+    let temp = "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'";
+    assert!(query_column(bin, &db_path, home.path(), temp).is_empty());
+
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(2);\n");
+    let lg = query_column(bin, &db_path, home.path(), "SELECT x FROM lg ORDER BY x");
+    // 0 and 1 are the crashed session's writes; the temp trigger fires no more.
+    assert_eq!(lg, ["0", "1", "2"]);
+}
+
+/// A v8 WAL (written before the trigger ops) still replays, and is upgraded in
+/// place so later trigger ops can be appended to it.
+#[test]
+fn test_v8_wal_replays_and_accepts_trigger_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v8.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+    {
+        let mut db = Database::new();
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        db.enable_persistence(engine);
+        db.create_table(simple_schema("old")).unwrap();
+        db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
+        db.sync_persistence().unwrap();
+    }
+    // Entries without trigger ops are byte-identical in v8: only the header
+    // version differs.
+    let mut bytes = fs::read(&wal_path).unwrap();
+    assert_eq!(bytes[4..8], vibesql_storage::wal::WAL_VERSION.to_le_bytes());
+    bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
+    fs::write(&wal_path, bytes).unwrap();
+
+    let manager = RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path);
+    let (mut db, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&db, "old"), [1]);
+
+    let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+    db.enable_persistence(engine);
+    let trigger = vibesql_catalog::TriggerDefinition::new(
+        "tr".to_string(),
+        vibesql_ast::TriggerTiming::After,
+        vibesql_ast::TriggerEvent::Insert,
+        "old".to_string(),
+        vibesql_ast::TriggerGranularity::Row,
+        None,
+        vibesql_ast::TriggerAction::RawSql("BEGIN SELECT 1; END".to_string()),
+    );
+    db.catalog.create_trigger(trigger.clone()).unwrap();
+    db.emit_wal_put_trigger(&trigger);
+    db.sync_persistence().unwrap();
+    drop(db);
+
+    let (recovered, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&recovered, "old"), [1]);
+    assert_eq!(recovered.catalog.get_trigger("tr"), Some(&trigger));
+}

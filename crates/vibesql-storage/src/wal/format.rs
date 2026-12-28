@@ -77,7 +77,10 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 ///   image logged for an FK child whose `REFERENCES` clause a parent rename rewrote). v1-v7
 ///   `Update`/`Delete` entries decode without the rowids and replay by physical position, as
 ///   before.
-pub const WAL_VERSION: u32 = 8;
+/// - v9: adds the `PutTrigger` (tag 0x15) and `DropTrigger` (tag 0x16) ops, so `CREATE TRIGGER`,
+///   `DROP TRIGGER` and the trigger rewrites made by `ALTER TABLE` survive a crash (issue #6914).
+///   Older v1-v8 logs contain no such ops and are still readable.
+pub const WAL_VERSION: u32 = 9;
 
 /// Size of the WAL header in bytes
 pub const WAL_HEADER_SIZE: usize = 32;

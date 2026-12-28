@@ -5,8 +5,11 @@
 // This module provides WAL (Write-Ahead Log) persistence methods for the
 // Database struct. Enables durable storage through async persistence.
 
+use vibesql_catalog::TriggerDefinition;
+
 use super::Database;
 use crate::{
+    persistence::binary::catalog::{decode_trigger_image, encode_trigger_image},
     wal::{PersistenceEngine, WalIndexDefinition, WalIndexOwner, WalOp},
     StorageError,
 };
@@ -407,6 +410,97 @@ impl Database {
             });
         }
         images
+    }
+
+    /// Whether triggers in `schema` are session-scoped (temp, or an ATTACHed
+    /// database, #6310) and so never written to a checkpoint or the WAL.
+    pub(crate) fn is_session_trigger_schema(&self, schema: Option<&str>) -> bool {
+        schema.is_some_and(|s| {
+            s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                || self.catalog.is_attached_schema(s)
+        })
+    }
+
+    /// The `PutTrigger` op for `trigger`, or `None` when it is not logged.
+    /// Errors when the definition could not be read back by recovery.
+    fn build_wal_put_trigger(
+        &self,
+        trigger: &TriggerDefinition,
+    ) -> Result<Option<WalOp>, StorageError> {
+        if !self.persistence_enabled() || self.is_session_trigger_schema(trigger.schema.as_deref())
+        {
+            return Ok(None);
+        }
+        let definition_data = encode_trigger_image(trigger)?;
+        decode_trigger_image(&definition_data)?;
+        let op = WalOp::PutTrigger { definition_data };
+        wal_op_fits(&op, crate::wal::writer::MAX_WAL_ENTRY_SIZE)?;
+        Ok(Some(op))
+    }
+
+    /// Check, before `CREATE TRIGGER` mutates anything, that `trigger` can be
+    /// logged for crash recovery.
+    pub fn check_wal_trigger(&self, trigger: &TriggerDefinition) -> Result<(), StorageError> {
+        self.build_wal_put_trigger(trigger).map(|_| ())
+    }
+
+    /// Log the creation or replacement of `trigger` (WAL format v9, #6914).
+    pub fn emit_wal_put_trigger(&self, trigger: &TriggerDefinition) {
+        match self.build_wal_put_trigger(trigger) {
+            Ok(Some(op)) => self.emit_wal_op(op),
+            Ok(None) => {}
+            // Loud, non-log-level surfacing: the CLI installs no `log` backend.
+            Err(e) => eprintln!(
+                "warning: trigger '{}' cannot be logged for crash recovery: {}",
+                trigger.name, e
+            ),
+        }
+    }
+
+    /// Log the drop of a trigger (WAL format v9, #6914).
+    pub fn emit_wal_drop_trigger(&self, schema: Option<&str>, name: &str) {
+        if !self.is_session_trigger_schema(schema) {
+            self.emit_wal_op(WalOp::DropTrigger {
+                schema: schema.map(str::to_string),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    /// The persistent trigger definitions in creation order, to hand to
+    /// [`Database::emit_wal_trigger_changes`] after an `ALTER TABLE`. Empty
+    /// without persistence.
+    pub fn wal_trigger_snapshot(&self) -> Vec<TriggerDefinition> {
+        if !self.persistence_enabled() {
+            return Vec::new();
+        }
+        let mut triggers: Vec<TriggerDefinition> = self
+            .catalog
+            .iter_triggers()
+            .filter(|t| !self.is_session_trigger_schema(t.schema.as_deref()))
+            .cloned()
+            .collect();
+        triggers.sort_by_key(|t| {
+            let schema = t.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA);
+            self.catalog.creation_seq(schema, &t.name).unwrap_or(u64::MAX)
+        });
+        triggers
+    }
+
+    /// Log every persistent trigger that differs from the `before` snapshot.
+    ///
+    /// Triggers on any of `replaced_tables` are logged even when unchanged:
+    /// `RENAME TO` logs a `DropTable`, whose replay removes the table's
+    /// triggers. Creation order is preserved among the logged triggers, which
+    /// fixes their relative firing order after recovery.
+    pub fn emit_wal_trigger_changes(&self, before: &[TriggerDefinition], replaced_tables: &[&str]) {
+        let bare = |name: &str| name.rsplit_once('.').map_or(name, |(_, n)| n).to_lowercase();
+        for trigger in self.wal_trigger_snapshot() {
+            let on_replaced = replaced_tables.iter().any(|t| bare(t) == bare(&trigger.table_name));
+            if on_replaced || !before.contains(&trigger) {
+                self.emit_wal_put_trigger(&trigger);
+            }
+        }
     }
 
     /// Emit a WAL create index entry for persistence

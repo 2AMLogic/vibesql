@@ -414,124 +414,12 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     let triggers: Vec<&vibesql_catalog::TriggerDefinition> = db
         .catalog
         .iter_triggers()
-        .filter(|t| {
-            !t.is_temp() && !t.schema.as_deref().is_some_and(|s| db.catalog.is_attached_schema(s))
-        })
+        .filter(|t| !db.is_session_trigger_schema(t.schema.as_deref()))
         .collect();
     write_u32(writer, triggers.len() as u32)?;
 
     for trigger in triggers {
-        {
-            write_string(writer, &trigger.name)?;
-            write_string(writer, &trigger.table_name)?;
-
-            // Write timing as u8 (0 = Before, 1 = After, 2 = InsteadOf)
-            let timing = match trigger.timing {
-                vibesql_ast::TriggerTiming::Before => 0u8,
-                vibesql_ast::TriggerTiming::After => 1u8,
-                vibesql_ast::TriggerTiming::InsteadOf => 2u8,
-            };
-            writer
-                .write_all(&[timing])
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-
-            // Write event as u8 (0 = Insert, 1 = Update, 2 = Delete)
-            // For Update with columns, write 3 followed by column list
-            match &trigger.event {
-                vibesql_ast::TriggerEvent::Insert => {
-                    writer
-                        .write_all(&[0u8])
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-                vibesql_ast::TriggerEvent::Update(None) => {
-                    writer
-                        .write_all(&[1u8])
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-                vibesql_ast::TriggerEvent::Update(Some(cols)) => {
-                    writer
-                        .write_all(&[3u8])
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                    write_u32(writer, cols.len() as u32)?;
-                    for col in cols {
-                        write_string(writer, col)?;
-                    }
-                }
-                vibesql_ast::TriggerEvent::Delete => {
-                    writer
-                        .write_all(&[2u8])
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-            }
-
-            // Write granularity as u8 (0 = Row, 1 = Statement)
-            let granularity = match trigger.granularity {
-                vibesql_ast::TriggerGranularity::Row => 0u8,
-                vibesql_ast::TriggerGranularity::Statement => 1u8,
-            };
-            writer
-                .write_all(&[granularity])
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-
-            // Write when_condition (optional)
-            match &trigger.when_condition {
-                Some(expr) => {
-                    write_bool(writer, true)?;
-                    super::expression::write_expression(writer, expr)?;
-                }
-                None => {
-                    write_bool(writer, false)?;
-                }
-            }
-
-            // Write triggered_action
-            match &trigger.triggered_action {
-                vibesql_ast::TriggerAction::RawSql(sql) => {
-                    writer
-                        .write_all(&[0u8])
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                    write_string(writer, sql)?;
-                }
-            }
-
-            // Write the trigger's schema (v14+, issue #5940). `TriggerDefinition`
-            // carries a `schema` field (`None` == main; `Some("temp")` == temp)
-            // that SQLite name resolution depends on — a trigger on a temp-table
-            // namesake must bind to the temp table. Earlier binary versions never
-            // wrote it, so every reloaded trigger silently became a main-schema
-            // trigger. Temp triggers are already filtered out above, so this in
-            // practice persists an explicit non-temp schema (e.g. `Some("main")`);
-            // it is encoded as a present-flag bool + string. Written last in the
-            // per-trigger record so v13-and-earlier readers, which stop after the
-            // triggered_action, are unaffected; the read path gates on
-            // `version >= 14`.
-            match &trigger.schema {
-                Some(schema) => {
-                    write_bool(writer, true)?;
-                    write_string(writer, schema)?;
-                }
-                None => {
-                    write_bool(writer, false)?;
-                }
-            }
-
-            // Write the trigger's verbatim `CREATE TRIGGER` text (v16+, issue
-            // #6174). Written last in the per-trigger record so v15-and-earlier
-            // readers, which stop after the schema field, are unaffected; the
-            // read path gates on `version >= 16`. Encoded as a present-flag bool
-            // + optional string, mirroring the view `sql_definition` field.
-            // Without it, a reloaded trigger loses its verbatim text and
-            // `sqlite_master.sql` renders an AST-reconstructed form.
-            match &trigger.sql_definition {
-                Some(def) => {
-                    write_bool(writer, true)?;
-                    write_string(writer, def)?;
-                }
-                None => {
-                    write_bool(writer, false)?;
-                }
-            }
-        }
+        write_trigger_record(writer, trigger)?;
     }
 
     // Write the schema-object creation-order section (v17+, issue #6175).
@@ -1081,124 +969,7 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
     let trigger_count = read_u32(reader)?;
 
     for _ in 0..trigger_count {
-        let name = read_string(reader)?;
-        let table_name = read_string(reader)?;
-
-        // Read timing
-        let timing_byte = read_u8(reader)?;
-        let timing = match timing_byte {
-            0 => vibesql_ast::TriggerTiming::Before,
-            1 => vibesql_ast::TriggerTiming::After,
-            2 => vibesql_ast::TriggerTiming::InsteadOf,
-            _ => {
-                return Err(StorageError::NotImplemented(format!(
-                    "Invalid trigger timing: {}",
-                    timing_byte
-                )))
-            }
-        };
-
-        // Read event
-        let event_byte = read_u8(reader)?;
-        let event = match event_byte {
-            0 => vibesql_ast::TriggerEvent::Insert,
-            1 => vibesql_ast::TriggerEvent::Update(None),
-            2 => vibesql_ast::TriggerEvent::Delete,
-            3 => {
-                // Update with column list
-                let col_count = read_u32(reader)?;
-                let mut cols = Vec::new();
-                for _ in 0..col_count {
-                    cols.push(read_string(reader)?);
-                }
-                vibesql_ast::TriggerEvent::Update(Some(cols))
-            }
-            _ => {
-                return Err(StorageError::NotImplemented(format!(
-                    "Invalid trigger event: {}",
-                    event_byte
-                )))
-            }
-        };
-
-        // Read granularity
-        let granularity_byte = read_u8(reader)?;
-        let granularity = match granularity_byte {
-            0 => vibesql_ast::TriggerGranularity::Row,
-            1 => vibesql_ast::TriggerGranularity::Statement,
-            _ => {
-                return Err(StorageError::NotImplemented(format!(
-                    "Invalid trigger granularity: {}",
-                    granularity_byte
-                )))
-            }
-        };
-
-        // Read when_condition
-        let has_when = read_bool(reader)?;
-        let when_condition = if has_when {
-            Some(Box::new(super::expression::read_expression(reader)?))
-        } else {
-            None
-        };
-
-        // Read triggered_action
-        let action_type = read_u8(reader)?;
-        let triggered_action = match action_type {
-            0 => {
-                let sql = read_string(reader)?;
-                vibesql_ast::TriggerAction::RawSql(sql)
-            }
-            _ => {
-                return Err(StorageError::NotImplemented(format!(
-                    "Invalid trigger action type: {}",
-                    action_type
-                )))
-            }
-        };
-
-        // Read the trigger's schema (v14+, issue #5940). v13-and-earlier files
-        // do not include this field; absence is treated as `None` (main schema),
-        // matching prior behavior where every reloaded trigger was a main-schema
-        // trigger. Written as present-flag bool + string.
-        let schema = if version >= 14 {
-            let has_schema = read_bool(reader)?;
-            if has_schema {
-                Some(read_string(reader)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Read the trigger's verbatim `CREATE TRIGGER` text (v16+, issue #6174).
-        // v15-and-earlier files do not include this field; absence is treated as
-        // `None`, so the renderer falls back to AST reconstruction (prior
-        // behavior). Written as present-flag bool + optional string.
-        let sql_definition = if version >= 16 {
-            let has_sql_def = read_bool(reader)?;
-            if has_sql_def {
-                Some(read_string(reader)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Create trigger definition
-        let trigger = vibesql_catalog::TriggerDefinition::new(
-            name,
-            timing,
-            event,
-            table_name,
-            granularity,
-            when_condition,
-            triggered_action,
-        )
-        .with_schema(schema)
-        .with_sql_definition(sql_definition);
+        let trigger = read_trigger_record(reader, version)?;
 
         // Add to catalog
         db.catalog.create_trigger(trigger).map_err(|e| {
@@ -1577,6 +1348,277 @@ pub(super) fn parse_data_type(type_str: &str) -> Result<vibesql_types::DataType,
         // the error-swallow itself is tracked in #5855).
         _ => Ok(DataType::UserDefined { type_name: type_str.to_string() }),
     }
+}
+
+/// Write one trigger record, as stored in the checkpoint catalog and (behind a
+/// version byte, see [`encode_trigger_image`]) in the WAL.
+fn write_trigger_record<W: Write>(
+    writer: &mut W,
+    trigger: &vibesql_catalog::TriggerDefinition,
+) -> Result<(), StorageError> {
+    write_string(writer, &trigger.name)?;
+    write_string(writer, &trigger.table_name)?;
+
+    // Write timing as u8 (0 = Before, 1 = After, 2 = InsteadOf)
+    let timing = match trigger.timing {
+        vibesql_ast::TriggerTiming::Before => 0u8,
+        vibesql_ast::TriggerTiming::After => 1u8,
+        vibesql_ast::TriggerTiming::InsteadOf => 2u8,
+    };
+    writer
+        .write_all(&[timing])
+        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+
+    // Write event as u8 (0 = Insert, 1 = Update, 2 = Delete)
+    // For Update with columns, write 3 followed by column list
+    match &trigger.event {
+        vibesql_ast::TriggerEvent::Insert => {
+            writer
+                .write_all(&[0u8])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+        vibesql_ast::TriggerEvent::Update(None) => {
+            writer
+                .write_all(&[1u8])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+        vibesql_ast::TriggerEvent::Update(Some(cols)) => {
+            writer
+                .write_all(&[3u8])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_u32(writer, cols.len() as u32)?;
+            for col in cols {
+                write_string(writer, col)?;
+            }
+        }
+        vibesql_ast::TriggerEvent::Delete => {
+            writer
+                .write_all(&[2u8])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+    }
+
+    // Write granularity as u8 (0 = Row, 1 = Statement)
+    let granularity = match trigger.granularity {
+        vibesql_ast::TriggerGranularity::Row => 0u8,
+        vibesql_ast::TriggerGranularity::Statement => 1u8,
+    };
+    writer
+        .write_all(&[granularity])
+        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+
+    // Write when_condition (optional)
+    match &trigger.when_condition {
+        Some(expr) => {
+            write_bool(writer, true)?;
+            super::expression::write_expression(writer, expr)?;
+        }
+        None => {
+            write_bool(writer, false)?;
+        }
+    }
+
+    // Write triggered_action
+    match &trigger.triggered_action {
+        vibesql_ast::TriggerAction::RawSql(sql) => {
+            writer
+                .write_all(&[0u8])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_string(writer, sql)?;
+        }
+    }
+
+    // Write the trigger's schema (v14+, issue #5940). `TriggerDefinition`
+    // carries a `schema` field (`None` == main; `Some("temp")` == temp)
+    // that SQLite name resolution depends on — a trigger on a temp-table
+    // namesake must bind to the temp table. Earlier binary versions never
+    // wrote it, so every reloaded trigger silently became a main-schema
+    // trigger. Temp triggers are already filtered out above, so this in
+    // practice persists an explicit non-temp schema (e.g. `Some("main")`);
+    // it is encoded as a present-flag bool + string. Written last in the
+    // per-trigger record so v13-and-earlier readers, which stop after the
+    // triggered_action, are unaffected; the read path gates on
+    // `version >= 14`.
+    match &trigger.schema {
+        Some(schema) => {
+            write_bool(writer, true)?;
+            write_string(writer, schema)?;
+        }
+        None => {
+            write_bool(writer, false)?;
+        }
+    }
+
+    // Write the trigger's verbatim `CREATE TRIGGER` text (v16+, issue
+    // #6174). Written last in the per-trigger record so v15-and-earlier
+    // readers, which stop after the schema field, are unaffected; the
+    // read path gates on `version >= 16`. Encoded as a present-flag bool
+    // + optional string, mirroring the view `sql_definition` field.
+    // Without it, a reloaded trigger loses its verbatim text and
+    // `sqlite_master.sql` renders an AST-reconstructed form.
+    match &trigger.sql_definition {
+        Some(def) => {
+            write_bool(writer, true)?;
+            write_string(writer, def)?;
+        }
+        None => {
+            write_bool(writer, false)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Read one trigger record written by [`write_trigger_record`] under binary
+/// format `version`.
+fn read_trigger_record<R: Read>(
+    reader: &mut R,
+    version: u8,
+) -> Result<vibesql_catalog::TriggerDefinition, StorageError> {
+    let name = read_string(reader)?;
+    let table_name = read_string(reader)?;
+
+    // Read timing
+    let timing_byte = read_u8(reader)?;
+    let timing = match timing_byte {
+        0 => vibesql_ast::TriggerTiming::Before,
+        1 => vibesql_ast::TriggerTiming::After,
+        2 => vibesql_ast::TriggerTiming::InsteadOf,
+        _ => {
+            return Err(StorageError::NotImplemented(format!(
+                "Invalid trigger timing: {}",
+                timing_byte
+            )))
+        }
+    };
+
+    // Read event
+    let event_byte = read_u8(reader)?;
+    let event = match event_byte {
+        0 => vibesql_ast::TriggerEvent::Insert,
+        1 => vibesql_ast::TriggerEvent::Update(None),
+        2 => vibesql_ast::TriggerEvent::Delete,
+        3 => {
+            // Update with column list
+            let col_count = read_u32(reader)?;
+            let mut cols = Vec::new();
+            for _ in 0..col_count {
+                cols.push(read_string(reader)?);
+            }
+            vibesql_ast::TriggerEvent::Update(Some(cols))
+        }
+        _ => {
+            return Err(StorageError::NotImplemented(format!(
+                "Invalid trigger event: {}",
+                event_byte
+            )))
+        }
+    };
+
+    // Read granularity
+    let granularity_byte = read_u8(reader)?;
+    let granularity = match granularity_byte {
+        0 => vibesql_ast::TriggerGranularity::Row,
+        1 => vibesql_ast::TriggerGranularity::Statement,
+        _ => {
+            return Err(StorageError::NotImplemented(format!(
+                "Invalid trigger granularity: {}",
+                granularity_byte
+            )))
+        }
+    };
+
+    // Read when_condition
+    let has_when = read_bool(reader)?;
+    let when_condition =
+        if has_when { Some(Box::new(super::expression::read_expression(reader)?)) } else { None };
+
+    // Read triggered_action
+    let action_type = read_u8(reader)?;
+    let triggered_action = match action_type {
+        0 => {
+            let sql = read_string(reader)?;
+            vibesql_ast::TriggerAction::RawSql(sql)
+        }
+        _ => {
+            return Err(StorageError::NotImplemented(format!(
+                "Invalid trigger action type: {}",
+                action_type
+            )))
+        }
+    };
+
+    // Read the trigger's schema (v14+, issue #5940). v13-and-earlier files
+    // do not include this field; absence is treated as `None` (main schema),
+    // matching prior behavior where every reloaded trigger was a main-schema
+    // trigger. Written as present-flag bool + string.
+    let schema = if version >= 14 {
+        let has_schema = read_bool(reader)?;
+        if has_schema {
+            Some(read_string(reader)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Read the trigger's verbatim `CREATE TRIGGER` text (v16+, issue #6174).
+    // v15-and-earlier files do not include this field; absence is treated as
+    // `None`, so the renderer falls back to AST reconstruction (prior
+    // behavior). Written as present-flag bool + optional string.
+    let sql_definition = if version >= 16 {
+        let has_sql_def = read_bool(reader)?;
+        if has_sql_def {
+            Some(read_string(reader)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(vibesql_catalog::TriggerDefinition::new(
+        name,
+        timing,
+        event,
+        table_name,
+        granularity,
+        when_condition,
+        triggered_action,
+    )
+    .with_schema(schema)
+    .with_sql_definition(sql_definition))
+}
+
+/// First binary format version whose trigger record carries every field the
+/// current writer emits.
+const MIN_TRIGGER_IMAGE_VERSION: u8 = 16;
+
+/// Encode a trigger definition for a WAL `PutTrigger` entry: the binary format
+/// version followed by the checkpoint catalog's trigger record.
+pub(crate) fn encode_trigger_image(
+    trigger: &vibesql_catalog::TriggerDefinition,
+) -> Result<Vec<u8>, StorageError> {
+    let mut data = vec![super::format::VERSION];
+    write_trigger_record(&mut data, trigger)?;
+    Ok(data)
+}
+
+/// Decode a [`encode_trigger_image`] blob.
+pub(crate) fn decode_trigger_image(
+    data: &[u8],
+) -> Result<vibesql_catalog::TriggerDefinition, StorageError> {
+    let Some((&version, mut record)) = data.split_first() else {
+        return Err(StorageError::IoError("empty trigger image".to_string()));
+    };
+    if !(MIN_TRIGGER_IMAGE_VERSION..=super::format::VERSION).contains(&version) {
+        return Err(StorageError::IoError(format!(
+            "unsupported trigger image version: {}",
+            version
+        )));
+    }
+    read_trigger_record(&mut record, version)
 }
 
 #[cfg(test)]

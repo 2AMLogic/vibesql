@@ -1113,6 +1113,12 @@ impl RecoveryManager {
                     );
                 }
             },
+            WalOp::PutTrigger { definition_data } => replay_put_trigger(db, &definition_data)?,
+            WalOp::DropTrigger { schema, name } => {
+                if let Err(e) = db.catalog.drop_trigger_in_schema(&name, schema.as_deref()) {
+                    log::warn!("Failed to drop trigger {} during recovery: {}", name, e);
+                }
+            }
             WalOp::TxnBegin { .. } | WalOp::TxnCommit { .. } | WalOp::TxnRollback { .. } => {
                 // These are handled by the transaction tracker
             }
@@ -1133,6 +1139,39 @@ impl RecoveryManager {
         }
         Ok(())
     }
+}
+
+/// Replay a `PutTrigger` (issue #6914): create the trigger, or replace the
+/// same-named one in its schema (which keeps its creation order). An
+/// unreadable definition is a hard error: opening without it would silently
+/// stop enforcing whatever the trigger does.
+fn replay_put_trigger(db: &mut Database, definition_data: &[u8]) -> Result<(), StorageError> {
+    let trigger = crate::persistence::binary::catalog::decode_trigger_image(definition_data)
+        .map_err(|e| {
+            StorageError::IoError(format!("WAL recovery: unreadable trigger definition: {}", e))
+        })?;
+    // Views are not logged yet, so a view created after the checkpoint is gone
+    // here. Its INSTEAD OF trigger goes with it, rather than dangling and
+    // blocking a later CREATE TRIGGER of the same name.
+    if trigger.timing == vibesql_ast::TriggerTiming::InsteadOf
+        && db.catalog.get_view(&trigger.table_name).is_none()
+    {
+        eprintln!(
+            "warning: WAL recovery skipped trigger '{}': its view '{}' was not recovered.",
+            trigger.name, trigger.table_name
+        );
+        return Ok(());
+    }
+    let name = trigger.name.clone();
+    let result = if db.catalog.trigger_exists_in_schema(&name, trigger.schema.as_deref()) {
+        db.catalog.update_trigger(trigger)
+    } else {
+        db.catalog.create_trigger(trigger)
+    };
+    if let Err(e) = result {
+        log::warn!("Failed to restore trigger {} during recovery: {}", name, e);
+    }
+    Ok(())
 }
 
 /// Record the table a replayed row mutation targets (issue #6787).

@@ -3,7 +3,7 @@
 use vibesql_ast::{TriggerAction, TriggerEvent, TriggerGranularity, TriggerTiming};
 
 /// Trigger definition stored in the catalog
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TriggerDefinition {
     /// Name of the trigger
     pub name: String,

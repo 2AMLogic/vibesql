@@ -267,8 +267,10 @@ impl TriggerExecutor {
         }
         .with_schema(effective_schema);
 
-        // Store in catalog
-        db.catalog.create_trigger(trigger)?;
+        // Store in catalog, and log it for crash recovery (#6914).
+        db.check_wal_trigger(&trigger).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+        db.catalog.create_trigger(trigger.clone())?;
+        db.emit_wal_put_trigger(&trigger);
 
         Ok(format!("Trigger '{}' created successfully", stmt.trigger_name))
     }
@@ -329,21 +331,26 @@ impl TriggerExecutor {
                 return Err(ExecutorError::TriggerNotFound(qualified_display));
             }
             db.catalog.drop_trigger_in_schema(&stmt.trigger_name, Some(schema))?;
+            db.emit_wal_drop_trigger(Some(schema), &stmt.trigger_name);
             return Ok(format!("Trigger '{}' dropped successfully", qualified_display));
         }
 
-        // Check if trigger exists
-        if db.catalog.get_trigger(&stmt.trigger_name).is_none() {
+        // Resolve which schema's trigger the unqualified name denotes (temp,
+        // then main, then attached), so exactly that one is dropped and logged.
+        let Some((name, schema)) =
+            db.catalog.get_trigger(&stmt.trigger_name).map(|t| (t.name.clone(), t.schema.clone()))
+        else {
             // `DROP TRIGGER IF EXISTS` on a missing trigger is a no-op
             // (SQLite / SQL:2008 semantics); a bare DROP TRIGGER still errors.
             if stmt.if_exists {
                 return Ok(format!("Trigger '{}' does not exist, skipping", stmt.trigger_name));
             }
             return Err(ExecutorError::TriggerNotFound(stmt.trigger_name.clone()));
-        }
+        };
 
-        // Remove from catalog
-        db.catalog.drop_trigger(&stmt.trigger_name)?;
+        // Remove from catalog, and log the drop for crash recovery (#6914).
+        db.catalog.drop_trigger_in_schema(&name, schema.as_deref())?;
+        db.emit_wal_drop_trigger(schema.as_deref(), &name);
 
         // Note: CASCADE is not yet implemented
         // When CASCADE is implemented, we would need to also drop any
