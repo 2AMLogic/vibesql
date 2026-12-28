@@ -770,17 +770,48 @@ impl CreateTableExecutor {
                 .map_err(|e| ExecutorError::StorageError(format!("Schema error: {:?}", e)))?;
         }
 
-        // Create table using Database API with TableIdentifier (handles both catalog and storage)
-        // Note: identifier was created at the start of this function with proper quoted semantics
-        let result = database
-            .create_table_with_identifier(table_schema.clone(), identifier.clone())
-            .map_err(|e| ExecutorError::StorageError(e.to_string()));
+        // Every fallible step runs inside `create_in_current_schema` so that the
+        // original schema is restored on failure too. Leaving the session
+        // switched made the next checkpoint resolve `main` tables against the
+        // other schema, writing a file that could not be opened again.
+        let created = Self::create_in_current_schema(
+            database,
+            &table_schema,
+            identifier,
+            &table_name,
+            &schema_name,
+        );
 
-        // Check if table creation succeeded before creating indexes
-        result?;
+        // Restore original schema if we switched
+        if needs_schema_switch {
+            database
+                .catalog
+                .set_current_schema(&original_schema)
+                .map_err(|e| ExecutorError::StorageError(format!("Schema error: {:?}", e)))?;
+        }
+        created?;
+
+        // Return success message
+        Ok(format!("Table '{}' created successfully in schema '{}'", table_name, schema_name))
+    }
+
+    /// Create the table and its implicit objects in the current schema, which
+    /// the caller has already switched to `schema_name`.
+    fn create_in_current_schema(
+        database: &mut Database,
+        table_schema: &TableSchema,
+        identifier: TableIdentifier,
+        table_name: &str,
+        schema_name: &str,
+    ) -> Result<(), ExecutorError> {
+        // Create table using Database API with TableIdentifier (handles both catalog and storage)
+        // Note: identifier was created by the caller with proper quoted semantics
+        database
+            .create_table_with_identifier(table_schema.clone(), identifier)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
 
         // Auto-create indexes for PRIMARY KEY and UNIQUE constraints
-        Self::create_implicit_indexes(database, &table_name, &table_schema)?;
+        Self::create_implicit_indexes(database, table_name, table_schema)?;
 
         // Lazily create the real `sqlite_sequence` table (issue #6173) the
         // first time an AUTOINCREMENT table exists in this schema. Runs AFTER
@@ -796,19 +827,10 @@ impl CreateTableExecutor {
             // when a same-named table exists in the other schema
             // (autoinc-4.x, issues #6173/#6350). The `sqlite_sequence` table
             // is created there, not always in `main`.
-            crate::autoincrement::ensure_sqlite_sequence_table(database, &schema_name)?;
+            crate::autoincrement::ensure_sqlite_sequence_table(database, schema_name)?;
         }
 
-        // Restore original schema if we switched
-        if needs_schema_switch {
-            database
-                .catalog
-                .set_current_schema(&original_schema)
-                .map_err(|e| ExecutorError::StorageError(format!("Schema error: {:?}", e)))?;
-        }
-
-        // Return success message
-        Ok(format!("Table '{}' created successfully in schema '{}'", table_name, schema_name))
+        Ok(())
     }
 
     /// Create implicit indexes for PRIMARY KEY and UNIQUE constraints

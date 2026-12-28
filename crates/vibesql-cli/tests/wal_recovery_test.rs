@@ -2130,3 +2130,37 @@ fn test_autocommit_write_after_crash_inside_transaction_survives_second_crash() 
         out.split(['\u{1e}', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect();
     assert_eq!(rows, vec!["1", "2"], "acknowledged autocommit write lost; got:\n{out}");
 }
+
+/// A `CREATE TABLE aux.<t>` that fails part-way must not leave the session
+/// switched to `aux` (part of #6174). The next checkpoint then resolved `main`
+/// tables against `aux` and wrote a file that could not be opened again.
+///
+/// The failure used here is the implicit-index name collision between a `main`
+/// and an attached table that both have a PRIMARY KEY.
+#[test]
+fn test_failed_attached_create_table_keeps_database_openable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("main.vbsql");
+    let aux_path = dir.path().join("aux.vbsql");
+    let run = |sql: &str| {
+        Command::new(vibesql_binary())
+            .args(["--database", db_path.to_str().unwrap(), "-c", sql])
+            .env("HOME", dir.path())
+            .output()
+            .expect("run vibesql")
+    };
+
+    run("CREATE TABLE t1(a, b); CREATE INDEX t1i1 ON t1(b); INSERT INTO t1 VALUES(1, 2)");
+    run(&format!(
+        "ATTACH '{}' AS aux; CREATE TABLE t4(a PRIMARY KEY); CREATE TABLE aux.t4(a PRIMARY KEY)",
+        aux_path.display()
+    ));
+
+    let output = run("SELECT b FROM t1");
+    assert!(
+        output.status.success(),
+        "database no longer opens: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains('2'));
+}
