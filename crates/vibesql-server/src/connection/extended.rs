@@ -26,6 +26,7 @@ use tracing::{debug, warn};
 use vibesql_ast::{SelectItem, Statement};
 use vibesql_parser::Parser;
 
+use super::io::flush_write_buffer;
 use crate::{
     protocol::{BackendMessage, FieldDescription, TransactionStatus},
     session::{ExecutionResult, Session},
@@ -632,8 +633,7 @@ async fn send_message(
 ) -> anyhow::Result<()> {
     write_buf.clear();
     msg.encode(write_buf);
-    write_half.write_all(write_buf).await?;
-    Ok(())
+    flush_write_buffer(write_half, write_buf).await
 }
 
 /// Send an error response

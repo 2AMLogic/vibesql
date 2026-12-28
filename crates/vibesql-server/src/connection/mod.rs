@@ -582,7 +582,7 @@ impl ConnectionHandler {
         );
         warn!("Connection from {}: {message}", self.peer_addr);
 
-        // A partially written message is still buffered: nothing can follow it.
+        // A failed or cancelled write may have left a partial frame on the stream.
         if !self.write_buf.is_empty() {
             return;
         }

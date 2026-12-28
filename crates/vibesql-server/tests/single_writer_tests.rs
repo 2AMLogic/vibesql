@@ -278,6 +278,29 @@ async fn idle_in_transaction_timeout_rolls_back_and_frees_the_writer() {
     reader.simple_query("COMMIT").await.unwrap();
 }
 
+/// The extended-query Sync response must leave the stream ready for the idle error.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_in_transaction_timeout_after_prepared_insert() {
+    let server = idle_timeout_server(500).await;
+    let observer = connect(&server).await;
+    observer.simple_query("CREATE TABLE t (id INT)").await.unwrap();
+
+    let (client, connection) = connect_watched(&server).await;
+    client.simple_query("BEGIN").await.unwrap();
+    let insert = client.prepare("INSERT INTO t VALUES (99)").await.unwrap();
+    client.execute(&insert, &[]).await.unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(3), connection)
+        .await
+        .expect("the server must close the idle connection")
+        .unwrap()
+        .expect_err("the client must receive the timeout error");
+    assert_eq!(sqlstate(&err), Some("25P03"), "{err:?}");
+    assert_eq!(err.as_db_error().unwrap().severity(), "FATAL");
+    assert!(client.is_closed());
+    assert_eq!(column(&observer, "SELECT COUNT(*) FROM t").await, ["0"]);
+}
+
 /// #6920: each request restarts the idle interval, so a transaction that
 /// stays busy outlives the timeout.
 #[tokio::test(flavor = "multi_thread")]
