@@ -2802,8 +2802,8 @@ fn test_attach_reattach_view_on_view_binds_to_the_attached_schema() {
 #[test]
 fn test_attach_reattach_round_trips_spatial_and_vector_indexes() {
     // Each file must preserve its own index definitions on re-ATTACH (#6908, #6962).
-    // Both schemas have a spatial index named sp. The main_iv index is IVFFlat
-    // in main and a B-tree in the attachment.
+    // All three schemas reuse the spatial index name. The main and attached
+    // vector indexes each share their name with a B-tree in another schema.
     use vibesql_catalog::{IndexType, VectorDistanceMetric};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2833,6 +2833,9 @@ fn test_attach_reattach_round_trips_spatial_and_vector_indexes() {
              WITH (m = 8, ef_construction = 32)",
         )
         .unwrap();
+        ex.execute("CREATE TEMP TABLE temp_t (g TEXT, x INTEGER)").unwrap();
+        ex.execute("CREATE SPATIAL INDEX sp ON temp_t(g)").unwrap();
+        ex.execute("CREATE INDEX iv ON temp_t(x)").unwrap();
         ex.save_database(&main_path_str).unwrap();
     }
 
@@ -4170,6 +4173,9 @@ fn test_attached_namesake_index_survives_alter_table_wal_replay() {
     {
         let mut ex = wal_executor(&main_path);
         create_namesake_indexes(&mut ex, &aux_path, false);
+        // A vector index has main-tagged storage even when its table is attached.
+        ex.execute("CREATE TABLE aux.m_t(x VECTOR(3))").unwrap();
+        ex.execute("CREATE INDEX aux_iv ON aux.m_t USING ivfflat (x vector_l2_ops)").unwrap();
         // Checkpoint, then leave the ALTER in the WAL only.
         ex.save_database(&main_path_str).unwrap();
         ex.execute("ALTER TABLE m_t ADD COLUMN z INTEGER").unwrap();
@@ -4178,6 +4184,8 @@ fn test_attached_namesake_index_survives_alter_table_wal_replay() {
 
     let ex = wal_executor(&main_path);
     assert_main_namesake_index(&ex.db);
+    assert!(ex.db.get_table("main.m_t").unwrap().schema.get_column_index("z").is_some());
+    assert!(ex.db.get_index("main.aux_iv").is_none(), "ALTER copied aux.m_t's index to main.m_t");
 }
 
 #[test]
@@ -4192,33 +4200,33 @@ fn test_temp_namesake_index_does_not_displace_main_index() {
     {
         let mut ex = wal_executor(&main_path);
         ex.execute("CREATE TABLE m_t(x INTEGER)").unwrap();
-        ex.execute("CREATE INDEX same ON m_t(x) WHERE x > 0").unwrap();
-        // Checkpoint before the TEMP objects exist: a checkpoint that
-        // includes a TEMP index cannot be reopened (#6967).
-        ex.save_database(&main_path_str).unwrap();
+        ex.execute("CREATE INDEX SaMe ON m_t(x) WHERE x > 0").unwrap();
         ex.execute("CREATE TEMP TABLE tt(y INTEGER)").unwrap();
         ex.execute("CREATE UNIQUE INDEX same ON tt(y)").unwrap();
 
+        // Checkpoint with both namesakes live, then replay the ALTER on reopen.
+        ex.save_database(&main_path_str).unwrap();
         assert!(ex.db.has_index_on_column("m_t", "x"));
 
         ex.db.save_sql_dump(&dump_path).unwrap();
         let dump = std::fs::read_to_string(&dump_path).unwrap();
-        assert!(dump.contains("CREATE INDEX same ON m_t(x) WHERE x > 0;"), "{dump}");
+        assert!(dump.contains("CREATE INDEX SaMe ON m_t(x) WHERE x > 0;"), "{dump}");
 
         ex.db.save_json(&json_path).unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
-        let on_main: Vec<_> =
-            json["indexes"].as_array().unwrap().iter().filter(|i| i["table"] == "m_t").collect();
-        assert_eq!(on_main.len(), 1, "{json}");
-        assert_eq!(on_main[0]["name"], "same");
-        assert_eq!(on_main[0]["unique"], false);
+        let indexes = json["indexes"].as_array().unwrap();
+        assert_eq!(indexes.len(), 1, "{json}");
+        assert_eq!(indexes[0]["name"], "SaMe");
+        assert_eq!(indexes[0]["table"], "m_t");
+        assert_eq!(indexes[0]["unique"], false);
 
-        crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+        let result = crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         let exported: String = rusqlite::Connection::open(&sqlite_path)
             .unwrap()
             .query_row(
-                "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='same'",
+                "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='SaMe'",
                 [],
                 |row| row.get(0),
             )
@@ -4231,6 +4239,7 @@ fn test_temp_namesake_index_does_not_displace_main_index() {
 
     let ex = wal_executor(&main_path);
     assert_main_namesake_index(&ex.db);
+    assert_eq!(ex.db.get_index("main.same").unwrap().index_name, "SaMe");
 }
 
 #[test]

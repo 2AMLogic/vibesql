@@ -278,9 +278,10 @@ impl Database {
         }
 
         // Indexes (skip auto-generated indexes which are recreated by constraints)
+        // Indexes of TEMP and attached tables are session-scoped (#6310, #6967).
         let indexes = self
-            .iter_index_metadata()
-            .filter(|metadata| {
+            .persistable_indexes()
+            .filter(|(_, metadata)| {
                 // Skip auto-generated indexes - these are automatically created by constraints:
                 // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
                 // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
@@ -292,13 +293,7 @@ impl Database {
                     && !lower_name.starts_with("sqlite_autoindex_")
                     && !lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             })
-            // Skip indexes on tables in ATTACHed schemas — session-scoped
-            // (#6310). Filter on `metadata.schema` (the owning schema resolved
-            // at CREATE INDEX time): an unqualified `CREATE INDEX i1 ON t(z)`
-            // that resolves to an attached table stores the bare `"t"` as
-            // table_name, so only the schema tag identifies it reliably.
-            .filter(|metadata| !self.catalog.is_attached_schema(&metadata.schema))
-            .map(|metadata| JsonIndex {
+            .map(|(_, metadata)| JsonIndex {
                 name: metadata.index_name.clone(),
                 table: metadata.table_name.clone(),
                 columns: metadata

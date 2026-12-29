@@ -2141,6 +2141,59 @@ async fn http_blob_put_replicates_and_reads_on_follower() {
     }
 }
 
+/// `STORAGE_SIZE(blob_id)` on a replicated server reads the replicated blob
+/// table (#6916): NULL before that table exists, the uploaded byte length
+/// afterwards, and NULL again for an unknown or deleted id.
+#[tokio::test]
+async fn http_storage_size_reads_replicated_blobs() {
+    let (handles, _dir) = boot_cluster(1).await;
+    wait_for_leader(&handles).await;
+    let (base, _tx) = start_http(Some(Arc::clone(&handles[0]))).await;
+    let client = reqwest::Client::new();
+
+    let storage_size = |id: String| {
+        let request = client
+            .post(format!("{base}/api/query"))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({ "sql": format!("SELECT STORAGE_SIZE('{id}')") }).to_string());
+        async move {
+            let resp = request.send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let result: serde_json::Value =
+                serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+            result["rows"][0][0].clone()
+        }
+    };
+
+    let unknown = "550e8400-e29b-41d4-a716-446655440000".to_string();
+    assert!(storage_size(unknown.clone()).await.is_null(), "no blob table yet");
+
+    let mut ids = Vec::new();
+    for payload in ["first blob", "the second, longer blob", "3rd"] {
+        let resp = client
+            .post(format!("{base}/api/storage/upload"))
+            .header("content-type", "text/plain")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+        let upload: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        ids.push((upload["id"].as_str().expect("blob id").to_string(), payload.len()));
+    }
+    for (id, len) in &ids {
+        assert_eq!(storage_size(id.clone()).await, serde_json::json!(len));
+    }
+    assert!(storage_size(unknown).await.is_null(), "unknown blob id");
+
+    let resp = client.delete(format!("{base}/api/storage/{}", ids[0].0)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(storage_size(ids[0].0.clone()).await.is_null(), "deleted blob");
+    for (id, len) in &ids[1..] {
+        assert_eq!(storage_size(id.clone()).await, serde_json::json!(len));
+    }
+}
+
 /// A blob upload on a **follower** is refused with a 421 + leader hint and is
 /// never stored locally (#5455 — the split-brain invariant): the blob write
 /// proposes through consensus, which a follower cannot accept, so it surfaces

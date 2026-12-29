@@ -714,14 +714,25 @@ impl IndexManager {
     /// Metadata of every index, one entry per physical index, in creation
     /// order, with no name resolution.
     ///
-    /// Use this to enumerate the whole database (persistence, listings, WAL
-    /// replay). A `list_indexes` + `get_index` round trip is not equivalent: a
-    /// `main` index's storage key is its bare name, which `get_index` resolves
-    /// to a same-named TEMP or attached-schema index, so the `main` index is
-    /// never seen (issue #6962). For one table's indexes, where a name is
-    /// needed for further lookups, use [`Self::list_indexes_for_table`].
+    /// Use this for database-wide listings and WAL replay. Looking up a bare
+    /// storage key again can substitute a TEMP or attached index for a main
+    /// index with the same name (#6962). Use [`Self::list_indexes_for_table`]
+    /// when a caller needs resolvable references for one table.
     pub fn iter_index_metadata(&self) -> impl Iterator<Item = &IndexMetadata> {
         self.indexes.values()
+    }
+
+    /// Every index as `(storage key, metadata, data)`, in creation order.
+    ///
+    /// Unlike a `list_indexes` + `get_index` round trip, this does no name
+    /// resolution, so a `main` index is never swapped for a same-named index
+    /// of another schema.
+    pub(crate) fn iter_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&IndexData>)> {
+        self.indexes
+            .iter()
+            .map(|(key, metadata)| (key.as_str(), metadata, self.index_data.get(key)))
     }
 
     /// List references to the indexes of a specific table (case-insensitive
@@ -764,10 +775,10 @@ impl IndexManager {
     }
 
     /// Attach (or clear) a partial-index WHERE clause on an existing
-    /// storage-side index. Used by persistence/recovery paths that
-    /// recreate indexes through the no-WHERE-clause path and then need to
-    /// graft the partial predicate on afterwards. Returns `true` if a
-    /// matching index was found and updated.
+    /// storage-side index. Returns `true` if a matching index was found and
+    /// updated. Persistence/recovery paths must not use this to recreate a
+    /// partial index; they register it with its predicate through
+    /// `Database::create_index_partial_deferred_for_table` (issue #6915).
     ///
     /// Note: this does NOT re-evaluate the predicate against existing rows
     /// — the index body is left untouched. Callers that need to ensure the

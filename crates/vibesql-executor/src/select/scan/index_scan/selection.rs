@@ -2457,6 +2457,12 @@ pub(crate) fn select_index_scan_method(
             ) {
                 return Err(ExecutorError::Other("no query solution".to_string()));
             }
+            // A pending-rebuild index has no trustworthy body (reloaded from
+            // a snapshot and not rebuilt, or its rebuild failed). Forcing it
+            // would silently drop rows, so scan the table instead (#6915).
+            if database.is_index_pending_rebuild(&index_name) {
+                return Ok(None);
+            }
             if crate::profiling::is_scan_debug_enabled() {
                 eprintln!(
                     "[SCAN_PATH] Forcing INDEXED BY index: table={}, index={}",

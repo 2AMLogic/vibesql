@@ -162,14 +162,12 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
 
     // Write indexes
     //
-    // Indexes on tables in ATTACHed database schemas are session-scoped
-    // (#6310) and are filtered out. Filter on `metadata.schema` — the owning
-    // schema resolved at CREATE INDEX time — NOT on a qualifier embedded in
-    // `metadata.table_name`: an unqualified `CREATE INDEX i1 ON t(z)` that
-    // resolves to an attached table stores the bare `"t"` as table_name, so a
-    // name-prefix check would leak the index into the checkpoint and brick the
-    // main database on reload (the index's table doesn't exist there). The
-    // count and the write loop iterate the same filtered list so they stay in
+    // Indexes of TEMP and ATTACHed tables are session-scoped (#6310, #6967):
+    // their tables are not in the checkpoint, so writing them would brick the
+    // database on reload. `persistable_btree_indexes` filters on the owning schema
+    // resolved at CREATE INDEX time, NOT on a qualifier embedded in
+    // `metadata.table_name`, which is bare even for those tables. The count
+    // and the write loop iterate the same filtered list so they stay in
     // lockstep.
     //
     // IVFFlat / HNSW bodies also live in the `IndexManager`, but this record
@@ -177,25 +175,11 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // here and reloaded as plain B-tree indexes (issue #6786). They are now
     // excluded from this section and written to the v20 spatial/vector index
     // section below instead.
-    let indexes: Vec<&crate::database::IndexMetadata> = db
-        .iter_index_metadata()
-        .filter(|metadata| {
-            !db.catalog.is_attached_schema(&metadata.schema)
-                && !is_vector_index(db, &metadata.schema, &metadata.index_name)
-        })
-        .collect();
+    let indexes: Vec<_> = db.persistable_btree_indexes().collect();
     write_u32(writer, indexes.len() as u32)?;
 
     for metadata in indexes {
-        // Emit the index name with its original case, mirroring the SQL-dump
-        // persistence path's `quote_identifier(&metadata.index_name)` (issue
-        // #5579). `IndexManager`'s *storage key* is normalized to lowercase for
-        // a main-schema index (issue #5540), so writing it would silently
-        // lowercase every index name (including a table's implicit
-        // `sqlite_autoindex_*` names retargeted by `ALTER TABLE ... RENAME TO
-        // ...`, issue #6607) across a binary save/reload cycle.
-        // `metadata.index_name` is the exact-case name `create_index` stored,
-        // so it survives the round trip.
+        // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
         write_string(writer, &metadata.table_name)?;
         write_bool(writer, metadata.unique)?;
@@ -260,13 +244,14 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
 
         // v8+: persist partial-index WHERE clause (if any). Catalog-side
         // metadata carries the predicate; the storage-side struct does
-        // not, so look up by index name. Serialised as SQL text and
-        // re-parsed on load.
+        // not. Looked up by the index's owning schema + exact name (not
+        // the bare storage key), so a same-named index in another schema
+        // can never lend this one its predicate or text. Serialised as
+        // SQL text and re-parsed on load.
         use vibesql_ast::pretty_print::ToSql;
-        let where_sql = db
-            .index_catalog_entry(metadata)
-            .and_then(|m| m.where_clause.as_deref())
-            .map(|expr| expr.to_sql());
+        let catalog_meta = db.index_catalog_entry(metadata);
+        let where_sql =
+            catalog_meta.and_then(|m| m.where_clause.as_deref()).map(|expr| expr.to_sql());
         match where_sql {
             Some(sql) => {
                 write_bool(writer, true)?;
@@ -282,7 +267,7 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
         // cross-process reload. Like the WHERE clause, it lives on the
         // catalog-side metadata only. Written last in the per-index
         // record, after the WHERE clause.
-        let sql_source = db.index_catalog_entry(metadata).and_then(|m| m.sql_source.as_deref());
+        let sql_source = catalog_meta.and_then(|m| m.sql_source.as_deref());
         match sql_source {
             Some(src) => {
                 write_bool(writer, true)?;
@@ -935,8 +920,28 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
     for (index_name, table_name, unique, columns, where_clause, sql_source) in index_specs {
         // Create the storage-side index first (it manages the index body but
         // does not touch the catalog at all).
-        db.create_index(index_name.clone(), table_name.clone(), unique, columns.clone())
-            .map_err(|e| StorageError::NotImplemented(format!("Failed to create index: {}", e)))?;
+        //
+        // A partial index must be registered with its predicate from the
+        // start: storage cannot evaluate the predicate, so this marks the
+        // index pending-rebuild and the executor's
+        // `rebuild_pending_expression_indexes` fills the body once the rows are
+        // loaded. Creating it as a full index and attaching the predicate
+        // afterwards left the body empty, because the post-load storage rebuild
+        // skips partial indexes (issue #6915).
+        match &where_clause {
+            Some(predicate) => db.create_index_partial_deferred_for_table(
+                index_name.clone(),
+                table_name.clone(),
+                &table_name,
+                unique,
+                columns.clone(),
+                Box::new(predicate.clone()),
+            ),
+            None => {
+                db.create_index(index_name.clone(), table_name.clone(), unique, columns.clone())
+            }
+        }
+        .map_err(|e| StorageError::NotImplemented(format!("Failed to create index: {}", e)))?;
 
         // Now populate the catalog-side `IndexMetadata` for this index. The
         // executor's `CreateIndexExecutor::execute` normally does this at
@@ -945,20 +950,6 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // returns `None` for every persisted index after a cold load — which
         // also silently swallows partial-index WHERE clauses, expression-index
         // metadata, and breaks any planner/FK check that consults the catalog.
-        //
-        // For partial indexes we additionally patch the storage-side
-        // `where_clause` so subsequent insert/update/delete maintenance
-        // routes through the partial-index code paths.
-        //
-        // SAFETY / KNOWN LIMITATION: the index body created above includes
-        // every table row (since binary persistence dumped the unfiltered
-        // index body). Query correctness today is preserved because the
-        // planner's `is_partial()` skip prevents partial indexes from being
-        // consulted for reads. A subsequent REINDEX through the executor
-        // (which can evaluate the WHERE predicate) is needed to rebuild the
-        // body with only matching rows. For the SQL-dump load path, the
-        // dump replays the CREATE INDEX statement through the executor which
-        // already applies the predicate at build time.
         let catalog_columns = convert_ast_columns_to_catalog(&columns);
         let catalog_meta = vibesql_catalog::IndexMetadata::new(
             index_name.clone(),
@@ -967,7 +958,7 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
             catalog_columns,
             unique,
         )
-        .with_where_clause(where_clause.clone())
+        .with_where_clause(where_clause)
         .with_sql_source(sql_source);
         db.catalog.add_index(catalog_meta).map_err(|e| {
             StorageError::NotImplemented(format!(
@@ -975,9 +966,6 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
                 index_name, e
             ))
         })?;
-        if let Some(expr) = where_clause {
-            db.set_index_where_clause(&index_name, Some(Box::new(expr)));
-        }
     }
 
     // Read views (v10+, issue #5771). v9-and-earlier files do not include a
@@ -1246,25 +1234,6 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
 pub fn read_catalog<R: Read>(reader: &mut R) -> Result<Database, StorageError> {
     // Default to v1 for backward compatibility with tests that don't pass version
     read_catalog_v(reader, 1)
-}
-
-/// Whether the catalog records `schema.index_name` as an IVFFlat / HNSW index.
-///
-/// Those index bodies live in the B-tree `IndexManager`, so the B-tree index
-/// section must skip them explicitly (they are persisted, with their kind and
-/// parameters, by [`write_spatial_and_vector_indexes`]).
-fn is_vector_index(db: &Database, schema: &str, index_name: &str) -> bool {
-    db.catalog
-        .get_schema_indexes(schema)
-        .into_iter()
-        .find(|m| m.name.eq_ignore_ascii_case(index_name))
-        .is_some_and(|m| {
-            matches!(
-                m.index_type,
-                vibesql_catalog::IndexType::IVFFlat { .. }
-                    | vibesql_catalog::IndexType::Hnsw { .. }
-            )
-        })
 }
 
 /// Index-kind tags of the v20 spatial/vector index section (issue #6786).
