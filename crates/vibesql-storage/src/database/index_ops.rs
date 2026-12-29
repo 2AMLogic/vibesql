@@ -561,7 +561,7 @@ impl Database {
         table_name: &str,
     ) -> Vec<(super::indexes::IndexMetadata, super::indexes::IndexData)> {
         self.snapshot_operations_for_mutation();
-        self.operations.take_indexes_for_table(table_name)
+        self.operations.take_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Reattach indexes previously detached by [`Self::take_indexes_for_table`]
@@ -1016,7 +1016,7 @@ impl Database {
     /// Drop all spatial indexes associated with a table (CASCADE behavior)
     pub fn drop_spatial_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
         self.snapshot_operations_for_mutation();
-        self.operations.drop_spatial_indexes_for_table(table_name)
+        self.operations.drop_spatial_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Metadata of every spatial index, one entry per physical index, with no
