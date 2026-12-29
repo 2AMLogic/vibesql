@@ -4,9 +4,12 @@
 //! secondary indexes:
 //! - Secondary index point/prefix lookup
 //! - Secondary index prefix with ORDER BY + LIMIT
-//! - Covering index scans (index-only scans)
+//!
+//! There is deliberately no index-only (covering) path: index keys are
+//! normalized (numerics become `Double`), so they cannot reproduce stored values
+//! (issue #6984). Every index path fetches rows from the table.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use vibesql_ast::{Expression, SelectItem, SelectStmt};
 use vibesql_storage::{database::indexes::point_probe_needs_exact_reverification, Row};
@@ -18,10 +21,7 @@ use crate::{
     schema::CombinedSchema,
     select::{
         executor::builder::SelectExecutor,
-        scan::index_scan::{
-            covering::{check_covering_index, try_covering_index_scan},
-            predicate::coerce_lookup_keys_for_affinity,
-        },
+        scan::index_scan::predicate::coerce_lookup_keys_for_affinity,
     },
 };
 
@@ -514,107 +514,6 @@ impl SelectExecutor<'_> {
         }
 
         // No suitable index found
-        Ok(None)
-    }
-
-    /// Try covering index scan (index-only scan) for queries where all needed columns
-    /// are in the index key.
-    ///
-    /// Returns Some(rows) if covering scan was successful, None if standard path needed.
-    ///
-    /// This optimization is critical for queries like TPC-C Stock-Level:
-    /// `SELECT s_i_id FROM stock WHERE s_w_id = 1 AND s_quantity < 10`
-    /// with index `idx_stock_quantity(s_w_id, s_quantity, s_i_id)`
-    ///
-    /// # Performance
-    /// - Without covering scan: O(log n + k) index lookup + k table fetches
-    /// - With covering scan: O(log n + k) index lookup only (no table access)
-    ///
-    /// For Stock-Level with ~300 matching rows, this eliminates 300 random table fetches.
-    pub(crate) fn try_covering_index_scan_fast(
-        &self,
-        table_name: &str,
-        alias: Option<&String>,
-        stmt: &SelectStmt,
-    ) -> Result<Option<Vec<Row>>, ExecutorError> {
-        // Need a WHERE clause (covering scans use index predicates)
-        let where_clause = match &stmt.where_clause {
-            Some(w) => w,
-            None => return Ok(None),
-        };
-
-        // Get table to verify it exists
-        let table = match self.database.get_table(table_name) {
-            Some(t) => t,
-            None => return Ok(None),
-        };
-
-        // Extract needed columns from SELECT list
-        let needed_columns = match self.extract_select_columns(&stmt.select_list, &table.schema) {
-            Some(cols) => cols,
-            None => return Ok(None), // Complex SELECT (*, expressions, etc.) - can't use covering
-        };
-
-        // Get all secondary indexes for this table
-        let index_names = self.database.list_indexes_for_table(table_name);
-        if index_names.is_empty() {
-            return Ok(None);
-        }
-
-        // Try each index to find one that covers all needed columns
-        for index_name in &index_names {
-            // Get index metadata
-            let metadata = match self.database.get_index(index_name) {
-                Some(m) => m,
-                None => continue,
-            };
-
-            // Skip expression indexes - they require expression evaluation, not column lookup
-            if metadata.columns.iter().any(|c| c.is_expression()) {
-                continue;
-            }
-
-            // Get index column names
-            let index_column_names: Vec<&str> =
-                metadata.columns.iter().map(|c| c.expect_column_name()).collect();
-
-            // Issue #5823: skip indexes covering a non-BINARY-collated column;
-            // a raw covering probe would silently lose rows. The standard scan
-            // path applies the collation-aware WHERE filter.
-            if index_covers_nonbinary_collation(&table.schema, &index_column_names) {
-                continue;
-            }
-
-            // Check if this index covers all needed columns
-            if check_covering_index(&index_column_names, &needed_columns).is_none() {
-                continue; // Index doesn't cover all needed columns
-            }
-
-            // Try to use covering scan
-            let from_result = try_covering_index_scan(
-                table_name,
-                index_name,
-                alias,
-                Some(where_clause),
-                &needed_columns,
-                self.database,
-                &HashMap::new(), // No CTEs in fast path
-            )?;
-
-            if let Some(result) = from_result {
-                // Covering scan succeeded - extract rows
-                let rows = result.into_rows();
-
-                // Apply LIMIT/OFFSET
-                let limit = crate::select::helpers::evaluate_limit(&stmt.limit, self.database)?;
-                let offset = crate::select::helpers::evaluate_offset(&stmt.offset, self.database)?;
-                let limited_rows = crate::select::helpers::apply_limit_offset(rows, limit, offset);
-
-                return Ok(Some(limited_rows));
-            }
-        }
-
-        // No suitable covering index found
         Ok(None)
     }
 }

@@ -7,10 +7,9 @@
 use std::{collections::HashMap, sync::Arc};
 
 use bytes::BytesMut;
-use tokio::net::tcp::OwnedWriteHalf;
 use tracing::debug;
 
-use super::protocol::send_subscription_partial_data;
+use super::protocol::encode_subscription_partial_data;
 use crate::{
     config::Config,
     observability::ObservabilityProvider,
@@ -25,9 +24,9 @@ pub fn rows_to_wire_format(rows: &[Row]) -> Vec<Vec<Option<Vec<u8>>>> {
         .collect()
 }
 
-/// Try to send selective column updates (0xF7) for row updates
+/// Try to encode selective column updates (0xF7) for row updates
 ///
-/// Returns `true` if selective updates were sent, `false` if caller should
+/// Returns `true` if selective updates were encoded, `false` if caller should
 /// fall back to regular updates.
 ///
 /// Selective updates are used when:
@@ -36,11 +35,10 @@ pub fn rows_to_wire_format(rows: &[Row]) -> Vec<Vec<Option<Vec<u8>>>> {
 /// - Rows can be matched by primary key
 /// - Changed columns ratio is within threshold
 #[allow(clippy::too_many_arguments)]
-pub async fn try_send_selective_updates(
+pub fn try_encode_selective_updates(
     subscription_manager: &Arc<SubscriptionManager>,
     config: &Arc<Config>,
     observability: &Arc<ObservabilityProvider>,
-    write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
     subscription_id: &[u8; 16],
     old_rows: &[Row],
@@ -223,25 +221,7 @@ pub async fn try_send_selective_updates(
         }
     }
 
-    // Send the partial updates
-    if let Err(e) = send_subscription_partial_data(
-        write_half,
-        write_buf,
-        observability,
-        subscription_id,
-        partial_updates,
-    )
-    .await
-    {
-        tracing::warn!("Failed to send selective updates: {}", e);
-        return false;
-    }
-
-    // Record successful partial update sent
-    if let Some(metrics) = observability.metrics() {
-        metrics.record_partial_update_sent();
-    }
-
-    debug!("Sent selective column update (0xF7) for subscription {:?}", subscription_id);
+    encode_subscription_partial_data(write_buf, observability, subscription_id, partial_updates);
+    debug!("Encoded selective column update (0xF7) for subscription {:?}", subscription_id);
     true
 }

@@ -106,7 +106,6 @@ impl SchemaExecutor {
         }
 
         database
-            .catalog
             .drop_schema(&stmt.schema_name, stmt.cascade)
             .map_err(|e| ExecutorError::StorageError(format!("Catalog error: {:?}", e)))?;
         Ok(format!("Schema '{}' dropped", stmt.schema_name))

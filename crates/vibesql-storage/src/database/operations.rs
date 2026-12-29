@@ -2,16 +2,36 @@
 // Table and Index Operations
 // ============================================================================
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use vibesql_ast::IndexColumn;
 
-use super::indexes::IndexManager;
+use super::{fulltext_ops::FulltextRegistry, indexes::IndexManager};
 use crate::{
     index::{extract_mbr_from_sql_value, SpatialIndex},
     progress::ProgressTracker,
     Row, StorageError, Table,
 };
+
+/// Rewrite a table name as a statement spelled it (`t`, `temp.t`, `aux.t`)
+/// into `<owning schema>.<table>`, the form index lookup and maintenance match
+/// against (issue #6978).
+///
+/// The `temp` alias becomes the session's temp schema, and a bare name gets the
+/// schema it resolves to (temp shadows main), so same-named tables in other
+/// schemas keep their indexes to themselves. A name that resolves to no table
+/// is returned unchanged.
+pub(super) fn owning_table_name<'a>(
+    catalog: &vibesql_catalog::Catalog,
+    name: &'a str,
+) -> Cow<'a, str> {
+    let Some(schema) = catalog.resolve_table_schema_name(name) else {
+        return Cow::Borrowed(name);
+    };
+    // A qualified name only resolves as `schema.table`, so split it the same way.
+    let table = name.split_once('.').map_or(name, |(_, table)| table);
+    Cow::Owned(format!("{}.{}", schema.to_lowercase(), table))
+}
 
 /// Metadata for a spatial index
 #[derive(Debug, Clone)]
@@ -26,6 +46,14 @@ pub struct SpatialIndexMetadata {
     /// See issue #5558.
     pub schema: String,
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl SpatialIndexMetadata {
+    /// Whether this index is defined on `table_name`, by the same rule as
+    /// B-tree indexes ([`super::indexes::table_identity_matches`]).
+    fn is_on_table(&self, table_name: &str) -> bool {
+        super::indexes::table_identity_matches(&self.table_name, &self.schema, table_name)
+    }
 }
 
 /// Build the storage key used to key spatial indexes in the `spatial_indexes`
@@ -90,12 +118,19 @@ pub struct Operations {
     ///   `schema.name` for non-`main` schemas — see [`make_spatial_index_key`])
     /// Value: (metadata, spatial index)
     spatial_indexes: HashMap<String, (SpatialIndexMetadata, SpatialIndex)>,
+    /// Full-text definitions (#6797). Kept outside `index_manager` so they
+    /// never serve ordered-key lookups.
+    pub(super) fulltext: FulltextRegistry,
 }
 
 impl Operations {
     /// Create a new operations manager
     pub fn new() -> Self {
-        Operations { index_manager: IndexManager::new(), spatial_indexes: HashMap::new() }
+        Operations {
+            index_manager: IndexManager::new(),
+            spatial_indexes: HashMap::new(),
+            fulltext: FulltextRegistry::default(),
+        }
     }
 
     /// Set the database path for index storage
@@ -301,23 +336,28 @@ impl Operations {
             format!("{}.{}", owning_schema, resolved_name)
         };
 
-        // Drop associated indexes BEFORE dropping table (CASCADE behavior),
-        // leaving a same-named table's indexes in other schemas alone (#6974).
-        let (owning_schema, bare_name) = Self::owning_table(catalog, &qualified_name);
-        self.index_manager.drop_indexes_for_table(&owning_schema, bare_name);
-
-        // Drop associated spatial indexes too
-        self.drop_spatial_indexes_for_table(catalog, &qualified_name);
-
-        // Remove from catalog
         catalog.drop_table(name).map_err(|e| StorageError::CatalogError(e.to_string()))?;
-
-        // Remove table data - try resolved name first, then try qualified name
-        if tables.remove(&resolved_name).is_none() {
-            tables.remove(&qualified_name);
-        }
-
+        let table_key =
+            if tables.contains_key(&resolved_name) { &resolved_name } else { &qualified_name };
+        self.remove_dropped_table(catalog, tables, &qualified_name, table_key);
         Ok(())
+    }
+
+    /// Release storage and index registrations after a successful catalog
+    /// drop, whether the table was dropped directly or through a cascade.
+    pub(super) fn remove_dropped_table(
+        &mut self,
+        catalog: &mut vibesql_catalog::Catalog,
+        tables: &mut HashMap<String, Table>,
+        qualified_name: &str,
+        table_key: &str,
+    ) {
+        catalog.drop_table_indexes(qualified_name);
+        let (schema, table) = Self::owning_table(catalog, qualified_name);
+        self.index_manager.drop_indexes_for_table(&schema, table);
+        self.drop_spatial_indexes_for_table(catalog, qualified_name);
+        self.fulltext.drop_table(table_key);
+        tables.remove(table_key);
     }
 
     /// Insert a row into a table
@@ -334,11 +374,12 @@ impl Operations {
         // The row is appended at the physical end. The live count is smaller
         // whenever tombstones await compaction (#6963).
         let row_index = table.physical_row_count();
+        let index_table = owning_table_name(catalog, table_name);
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
             self.index_manager.check_unique_constraints_for_insert(
-                table_name,
+                &index_table,
                 table_schema,
                 &row,
             )?;
@@ -349,11 +390,16 @@ impl Operations {
 
         // Update user-defined indexes
         if let Some(table_schema) = catalog.get_table(table_name) {
-            self.index_manager.add_to_indexes_for_insert(table_name, table_schema, &row, row_index);
+            self.index_manager.add_to_indexes_for_insert(
+                &index_table,
+                table_schema,
+                &row,
+                row_index,
+            );
         }
 
         // Update spatial indexes
-        self.update_spatial_indexes_for_insert(catalog, table_name, &row, row_index);
+        self.update_spatial_indexes_for_insert(catalog, &index_table, &row, row_index);
 
         Ok(row_index)
     }
@@ -387,6 +433,7 @@ impl Operations {
 
         // Get table schema once for all rows
         let table_schema = catalog.get_table(table_name);
+        let index_table = owning_table_name(catalog, table_name);
 
         // Check user-defined unique indexes BEFORE inserting any rows
         // This is separate from the table-level constraint checks in Table::insert_batch.
@@ -395,8 +442,11 @@ impl Operations {
         // the bulk append, so without in-batch tracking two colliding rows
         // in one batch would both pass and both be written.
         if let Some(schema) = table_schema {
-            self.index_manager
-                .check_unique_constraints_for_insert_batch(table_name, schema, &rows)?;
+            self.index_manager.check_unique_constraints_for_insert_batch(
+                &index_table,
+                schema,
+                &rows,
+            )?;
         }
 
         // Physical position of the first appended row (not the live count,
@@ -405,8 +455,8 @@ impl Operations {
 
         // Check if we have any user-defined or spatial indexes for this table
         // Only clone rows if we actually need them for index updates
-        let has_btree_indexes = self.index_manager.has_indexes_for_table(table_name);
-        let has_spatial_indexes = self.has_spatial_indexes_for_table(table_name);
+        let has_btree_indexes = self.index_manager.has_indexes_for_table(&index_table);
+        let has_spatial_indexes = self.has_spatial_indexes_for_table(&index_table);
         let needs_index_updates = has_btree_indexes || has_spatial_indexes;
 
         // Conditionally clone rows only if index updates are needed
@@ -424,7 +474,7 @@ impl Operations {
         if let Some(rows_ref) = rows_for_indexes {
             let rows_to_insert: Vec<(usize, &Row)> =
                 rows_ref.iter().enumerate().map(|(i, row)| (start_index + i, row)).collect();
-            self.batch_add_to_indexes_for_insert(catalog, table_name, &rows_to_insert);
+            self.batch_add_to_indexes_for_insert(catalog, &index_table, &rows_to_insert);
         }
 
         Ok(row_indices)
@@ -494,6 +544,22 @@ impl Operations {
     // ============================================================================
     // Index Management - Delegates to IndexManager
     // ============================================================================
+
+    /// Whether an index of any kind already uses `name` in `schema`.
+    pub(super) fn index_name_taken(&self, schema: &str, name: &str) -> bool {
+        self.fulltext.contains(schema, name)
+            || self.index_manager.index_exists_in_schema(schema, name)
+            || self.spatial_indexes.contains_key(&make_spatial_index_key(schema, name))
+    }
+
+    /// Reject a non-full-text index whose name a full-text index holds in
+    /// `schema`.
+    pub(super) fn check_fulltext_name(&self, schema: &str, name: &str) -> Result<(), StorageError> {
+        if self.fulltext.contains(schema, name) {
+            return Err(StorageError::IndexAlreadyExists(name.to_string()));
+        }
+        Ok(())
+    }
 
     /// Validate prefix lengths for indexed columns
     ///
@@ -659,6 +725,8 @@ impl Operations {
             .resolve_table_schema_name(table_lookup_name)
             .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
 
+        self.check_fulltext_name(&index_schema, &index_name)?;
+
         // Pass table rows directly by reference - avoid cloning all rows
         // This is critical for performance at scale (O(n) clone was causing major slowdown)
         self.index_manager.create_index(
@@ -704,6 +772,7 @@ impl Operations {
         let index_schema = catalog
             .resolve_table_schema_name(table_lookup_name)
             .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
 
         self.index_manager.create_index_with_keys(
             index_name,
@@ -1050,20 +1119,21 @@ impl Operations {
         };
 
         // First try direct lookup, then try with schema prefix if needed
-        let table = if let Some(table) = tables.get(&normalized_name) {
-            table
-        } else if !table_name.contains('.') {
-            // Try with schema prefix
-            let current_schema = catalog.get_current_schema();
-            let qualified_name = format!("{}.{}", current_schema, normalized_name);
-            if let Some(table) = tables.get(&qualified_name) {
+        let table =
+            if let Some(table) = tables.get(&normalized_name).or_else(|| tables.get(table_name)) {
                 table
+            } else if !table_name.contains('.') {
+                // Try with schema prefix
+                let current_schema = catalog.get_current_schema();
+                let qualified_name = format!("{}.{}", current_schema, normalized_name);
+                if let Some(table) = tables.get(&qualified_name) {
+                    table
+                } else {
+                    return Vec::new();
+                }
             } else {
                 return Vec::new();
-            }
-        } else {
-            return Vec::new();
-        };
+            };
         let table_rows: Vec<Row> = table.scan().to_vec();
         // Bitmap-deleted (not yet compacted) rows keep their physical slot but
         // must not get index entries — the live DELETE path removes theirs.
@@ -1167,11 +1237,8 @@ impl Operations {
 
     /// List all indexes for a specific table
     ///
-    /// Delegates to [`IndexManager::list_indexes_for_table`], which filters
-    /// `self.indexes` directly in a single pass (issue #6665) instead of the
-    /// previous `list_indexes()` + per-name `get_index()` double indirection
-    /// that made this O(N) in the *total* number of indexes in the database
-    /// for every call.
+    /// [`IndexManager::list_indexes_for_table`] uses the reverse lookup by
+    /// table name and returns references that resolve back to the listed indexes.
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         self.index_manager.list_indexes_for_table(table_name)
     }
@@ -1242,6 +1309,7 @@ impl Operations {
         if self.spatial_indexes.contains_key(&key) {
             return Err(StorageError::IndexAlreadyExists(metadata.index_name.clone()));
         }
+        self.check_fulltext_name(&metadata.schema, &metadata.index_name)?;
 
         self.spatial_indexes.insert(key, (metadata, spatial_index));
         Ok(())
@@ -1323,6 +1391,11 @@ impl Operations {
             return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
         };
 
+        let index_schema = catalog
+            .resolve_table_schema_name(table_lookup_name)
+            .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
+
         // Extract vectors from the table
         // Note: SqlValue::Vector stores f32, but IVFFlat uses f64 for precision in clustering
         let rows = table.scan();
@@ -1347,9 +1420,10 @@ impl Operations {
         progress.finish();
 
         // Create the IVFFlat index with the extracted vectors
-        self.index_manager.create_ivfflat_index_with_vectors(
+        self.index_manager.create_ivfflat_index_with_vectors_in_schema(
             index_name,
             table_name,
+            &index_schema,
             column_name,
             dimensions,
             lists,
@@ -1468,6 +1542,11 @@ impl Operations {
             return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
         };
 
+        let index_schema = catalog
+            .resolve_table_schema_name(table_lookup_name)
+            .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+        self.check_fulltext_name(&index_schema, &index_name)?;
+
         // Extract vectors from the table
         // Note: SqlValue::Vector stores f32, but HNSW uses f64 for precision
         let rows = table.scan();
@@ -1490,9 +1569,10 @@ impl Operations {
         progress.finish();
 
         // Create the HNSW index with the extracted vectors
-        self.index_manager.create_hnsw_index_with_vectors(
+        self.index_manager.create_hnsw_index_with_vectors_in_schema(
             index_name,
             table_name,
+            &index_schema,
             column_name,
             dimensions,
             m,
@@ -1648,7 +1728,7 @@ impl Operations {
     /// This is an O(n) operation over all spatial indexes but is useful for
     /// optimizing bulk insert operations when no indexes need updating.
     fn has_spatial_indexes_for_table(&self, table_name: &str) -> bool {
-        self.spatial_indexes.values().any(|(metadata, _)| metadata.table_name == table_name)
+        self.spatial_indexes.values().any(|(metadata, _)| metadata.is_on_table(table_name))
     }
 
     /// Update spatial indexes for insert operation
@@ -1667,7 +1747,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1714,7 +1794,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1752,7 +1832,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1793,7 +1873,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1836,7 +1916,7 @@ impl Operations {
         let indexes_to_update: Vec<(String, usize)> = self
             .spatial_indexes
             .iter()
-            .filter(|(_, (metadata, _))| metadata.table_name == table_name)
+            .filter(|(_, (metadata, _))| metadata.is_on_table(table_name))
             .filter_map(|(index_name, (metadata, _))| {
                 table_schema
                     .get_column_index(&metadata.column_name)
@@ -1910,6 +1990,8 @@ impl Operations {
 
         // Clear all spatial indexes
         self.spatial_indexes.clear();
+
+        self.fulltext.clear();
     }
 }
 

@@ -2,7 +2,7 @@ use vibesql::{
     ast::Statement,
     executor::{CreateTableExecutor, PreparedExecutionResult, Session, SessionMut},
     parser::Parser,
-    storage::{Database, Row},
+    storage::Database,
     types::SqlValue,
 };
 
@@ -20,33 +20,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     CreateTableExecutor::execute(&create, &mut db)?;
 
-    // Store vectors with the storage API. SQL INSERT cannot store them.
+    let mut writer = SessionMut::new(&mut db);
+    let insert = writer.prepare(
+        "INSERT INTO documents (id, content, category, embedding) VALUES (?, ?, 'technology', ?)",
+    )?;
     for (id, content, embedding) in
         [(1, "Hello world", vec![0.1, 0.2, 0.3, 0.4]), (2, "Goodbye", vec![0.9, 0.1, 0.0, 0.0])]
     {
-        db.insert_row(
-            "documents",
-            Row::new(vec![
+        writer.execute_prepared_mut(
+            &insert,
+            &[
                 SqlValue::Integer(id),
                 SqlValue::Varchar(content.into()),
-                SqlValue::Varchar("technology".into()),
                 SqlValue::Vector(embedding),
-            ]),
+            ],
         )?;
     }
 
-    // Replace a vector by deleting the row, then inserting it again.
-    let mut writer = SessionMut::new(&mut db);
-    let delete = writer.prepare("DELETE FROM documents WHERE id = ?")?;
-    writer.execute_prepared_mut(&delete, &[SqlValue::Integer(2)])?;
-    db.insert_row(
-        "documents",
-        Row::new(vec![
-            SqlValue::Integer(2),
-            SqlValue::Varchar("Goodbye".into()),
-            SqlValue::Varchar("technology".into()),
-            SqlValue::Vector(vec![0.4, 0.3, 0.2, 0.1]),
-        ]),
+    let update = writer.prepare("UPDATE documents SET embedding = ? WHERE id = ?")?;
+    writer.execute_prepared_mut(
+        &update,
+        &[SqlValue::Vector(vec![0.15, 0.25, 0.35, 0.45]), SqlValue::Integer(2)],
     )?;
 
     // Search by binding the query vector to `?`.
@@ -66,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{:?}", row.values);
     }
     assert_eq!(found.rows.len(), 2);
-    assert_eq!(found.rows[0].values[0], SqlValue::Integer(1));
+    assert_eq!(found.rows[0].values[0], SqlValue::Integer(2));
 
     Ok(())
 }

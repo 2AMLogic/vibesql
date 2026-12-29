@@ -1459,16 +1459,24 @@ pub(super) fn sql_value_to_literal(value: &vibesql_types::SqlValue) -> String {
         SqlValue::Timestamp(ts) => format!("TIMESTAMP '{}'", ts),
         SqlValue::Interval(i) => format!("INTERVAL '{}'", i),
         SqlValue::Vector(v) => {
-            // Format vector as space-separated values: [v1, v2, ...]
-            let formatted: Vec<String> = v.iter().map(|f| f.to_string()).collect();
-            format!("'{}'", formatted.join(","))
+            // Tag the little-endian f32 bytes so dump replay can recover the exact
+            // components (including signed zero and NaN payloads).
+            let blob = sql_blob_literal(v.iter().flat_map(|f| f.to_le_bytes()));
+            format!("vibesql_dump_vector({blob})")
         }
-        SqlValue::Blob(b) => {
-            // Format blob as hex literal
-            let hex: String = b.iter().map(|byte| format!("{:02X}", byte)).collect();
-            format!("x'{}'", hex)
-        }
+        SqlValue::Blob(b) => sql_blob_literal(b.iter().copied()),
     }
+}
+
+fn sql_blob_literal(bytes: impl Iterator<Item = u8>) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::from("x'");
+    for byte in bytes {
+        write!(literal, "{byte:02X}").expect("writing to a String cannot fail");
+    }
+    literal.push('\'');
+    literal
 }
 
 /// Format f64 for SQL literal with proper type preservation.

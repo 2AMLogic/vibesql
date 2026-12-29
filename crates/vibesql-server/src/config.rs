@@ -236,6 +236,16 @@ pub struct ServerConfig {
     /// fails at once. A session can override it with
     /// `PRAGMA busy_timeout = <ms>`.
     pub busy_timeout_ms: u64,
+    /// Idle-in-transaction timeout in milliseconds (default: 0, disabled;
+    /// standalone mode, #6920).
+    ///
+    /// Applies to a pgwire session that holds its database's writer lock in
+    /// an open transaction. If it sends nothing for this long, the server
+    /// rolls the transaction back, releases the lock and ends the session
+    /// with SQLSTATE `25P03`. Unlike `busy_timeout_ms`, which bounds how
+    /// long another writer *waits* for the lock, this bounds how long an
+    /// idle holder can *keep* it.
+    pub idle_in_transaction_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +379,7 @@ impl Default for ServerConfig {
             ssl_key: None,
             graphql_allow_raw_where: false,
             busy_timeout_ms: vibesql_executor::DEFAULT_BUSY_TIMEOUT_MS,
+            idle_in_transaction_timeout_ms: 0,
         }
     }
 }
@@ -488,6 +499,7 @@ impl Config {
     /// | `VIBESQL_SERVER_SSL_KEY` | `server.ssl_key` |
     /// | `VIBESQL_SERVER_GRAPHQL_ALLOW_RAW_WHERE` | `server.graphql_allow_raw_where` |
     /// | `VIBESQL_SERVER_BUSY_TIMEOUT_MS` | `server.busy_timeout_ms` |
+    /// | `VIBESQL_SERVER_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `server.idle_in_transaction_timeout_ms` |
     /// | `VIBESQL_AUTH_METHOD` | `auth.method` |
     /// | `VIBESQL_AUTH_PASSWORD_FILE` | `auth.password_file` |
     /// | `VIBESQL_LOG_LEVEL` | `logging.level` |
@@ -545,6 +557,11 @@ impl Config {
         if let Ok(val) = env::var("VIBESQL_SERVER_BUSY_TIMEOUT_MS") {
             if let Ok(ms) = val.parse() {
                 self.server.busy_timeout_ms = ms;
+            }
+        }
+        if let Ok(val) = env::var("VIBESQL_SERVER_IDLE_IN_TRANSACTION_TIMEOUT_MS") {
+            if let Ok(ms) = val.parse() {
+                self.server.idle_in_transaction_timeout_ms = ms;
             }
         }
 
@@ -1165,6 +1182,30 @@ enabled = false
         config.apply_env_overrides();
         assert_eq!(config.server.busy_timeout_ms, 1500, "an invalid value is ignored");
         env::remove_var("VIBESQL_SERVER_BUSY_TIMEOUT_MS");
+    }
+
+    #[test]
+    fn test_idle_in_transaction_timeout_default_file_and_env_override() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap();
+        const VAR: &str = "VIBESQL_SERVER_IDLE_IN_TRANSACTION_TIMEOUT_MS";
+        assert_eq!(Config::default().server.idle_in_transaction_timeout_ms, 0);
+        let omitted: Config = toml::from_str("[server]\nport = 5433\n").unwrap();
+        assert_eq!(omitted.server.idle_in_transaction_timeout_ms, 0);
+
+        let mut config: Config =
+            toml::from_str("[server]\nidle_in_transaction_timeout_ms = 250\n").unwrap();
+        assert_eq!(config.server.idle_in_transaction_timeout_ms, 250);
+
+        env::set_var(VAR, "1500");
+        config.apply_env_overrides();
+        assert_eq!(config.server.idle_in_transaction_timeout_ms, 1500);
+        env::set_var(VAR, "soon");
+        config.apply_env_overrides();
+        assert_eq!(config.server.idle_in_transaction_timeout_ms, 1500, "invalid is ignored");
+        env::set_var(VAR, "0");
+        config.apply_env_overrides();
+        assert_eq!(config.server.idle_in_transaction_timeout_ms, 0, "0 disables a file value");
+        env::remove_var(VAR);
     }
 
     #[test]

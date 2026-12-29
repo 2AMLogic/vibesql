@@ -12,8 +12,9 @@ use tracing::debug;
 use vibesql_executor::cache::table_extractor;
 
 use super::{
-    protocol::{send_subscription_data, send_subscription_error},
-    updates::send_subscription_update,
+    io::flush_write_buffer,
+    protocol::{encode_subscription_data, encode_subscription_error},
+    updates::encode_subscription_update,
     TableMutationNotification,
 };
 use crate::{
@@ -61,14 +62,8 @@ pub async fn handle_subscribe(
             // Send subscription error with a dummy subscription ID (query failed before
             // registration)
             let error_id = [0u8; 16];
-            send_subscription_error(
-                write_half,
-                write_buf,
-                &error_id,
-                &format!("Parse error: {}", e),
-            )
-            .await?;
-            return Ok(());
+            encode_subscription_error(write_buf, &error_id, &format!("Parse error: {}", e));
+            return flush_write_buffer(write_half, write_buf).await;
         }
     };
 
@@ -76,14 +71,8 @@ pub async fn handle_subscribe(
     if let Some(ref filter_str) = filter {
         if let Err(e) = vibesql_parser::arena_parser::parse_expression_to_owned(filter_str) {
             let error_id = [0u8; 16];
-            send_subscription_error(
-                write_half,
-                write_buf,
-                &error_id,
-                &format!("Filter parse error: {}", e),
-            )
-            .await?;
-            return Ok(());
+            encode_subscription_error(write_buf, &error_id, &format!("Filter parse error: {}", e));
+            return flush_write_buffer(write_half, write_buf).await;
         }
     }
 
@@ -150,8 +139,8 @@ pub async fn handle_subscribe(
         // Send subscription error with a dummy subscription ID (subscription failed before
         // registration)
         let error_id = [0u8; 16];
-        send_subscription_error(write_half, write_buf, &error_id, &format!("{}", e)).await?;
-        return Ok(());
+        encode_subscription_error(write_buf, &error_id, &format!("{}", e));
+        return flush_write_buffer(write_half, write_buf).await;
     }
 
     // Track the new subscription in metrics
@@ -230,15 +219,13 @@ pub async fn handle_subscribe(
                 .collect();
 
             // Send initial subscription data
-            send_subscription_data(
-                write_half,
+            encode_subscription_data(
                 write_buf,
                 observability,
                 &wire_subscription_id,
                 SubscriptionUpdateType::Full,
                 wire_rows,
-            )
-            .await?;
+            );
         }
         Ok(_) => {
             // Non-SELECT query - send error and remove subscription
@@ -249,13 +236,11 @@ pub async fn handle_subscribe(
                     metrics.decrement_selective_eligible();
                 }
             }
-            send_subscription_error(
-                write_half,
+            encode_subscription_error(
                 write_buf,
                 &wire_subscription_id,
                 "Only SELECT queries can be subscribed to",
-            )
-            .await?;
+            );
         }
         Err(e) => {
             // Query execution failed - remove subscription and send error
@@ -266,17 +251,15 @@ pub async fn handle_subscribe(
                     metrics.decrement_selective_eligible();
                 }
             }
-            send_subscription_error(
-                write_half,
+            encode_subscription_error(
                 write_buf,
                 &wire_subscription_id,
                 &format!("Execution error: {}", e),
-            )
-            .await?;
+            );
         }
     }
 
-    Ok(())
+    flush_write_buffer(write_half, write_buf).await
 }
 
 /// Notify affected subscriptions after a mutation (INSERT/UPDATE/DELETE)
@@ -296,129 +279,91 @@ pub async fn notify_affected_subscriptions(
     write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
     mutation_query: &str,
-) {
+) -> Result<()> {
     // Parse the mutation query to extract affected tables
     let affected_tables = match vibesql_parser::Parser::parse_sql(mutation_query) {
         Ok(stmt) => extract_table_refs(&stmt),
         Err(e) => {
             debug!("Failed to parse mutation query for subscription update: {}", e);
-            return;
+            return Ok(());
         }
     };
 
-    if affected_tables.is_empty() {
-        return;
-    }
+    refresh_subscriptions(
+        session,
+        config,
+        observability,
+        subscription_manager,
+        connection_id,
+        write_buf,
+        &affected_tables,
+        write_half,
+        &mut RefreshProgress::default(),
+    )
+    .await
+}
 
-    // Collect subscriptions for THIS connection that need updating
-    let subscriptions_to_update: Vec<([u8; 16], String, u64, Option<Vec<Row>>, Option<String>)> =
-        affected_tables
-            .iter()
-            .flat_map(|table| {
-                subscription_manager.get_affected_subscriptions_for_connection(table, connection_id)
-            })
-            .collect();
+#[derive(Default)]
+pub(super) struct RefreshProgress {
+    prepared: HashSet<[u8; 16]>,
+    selective_pending: bool,
+}
 
-    if subscriptions_to_update.is_empty() {
-        return;
-    }
-
-    // De-duplicate subscriptions (a subscription may depend on multiple affected tables)
-    let mut seen = std::collections::HashSet::new();
-    let unique_subscriptions: Vec<_> =
-        subscriptions_to_update.into_iter().filter(|(id, _, _, _, _)| seen.insert(*id)).collect();
-
-    debug!(
-        "Notifying {} subscriptions after mutation affecting tables: {:?}",
-        unique_subscriptions.len(),
-        affected_tables
-    );
-
-    // Re-execute each subscription query and send updates
-    for (subscription_id, query, last_hash, last_result, filter) in unique_subscriptions {
-        send_subscription_update(
-            session,
-            config,
-            observability,
-            subscription_manager,
-            write_half,
-            write_buf,
-            &subscription_id,
-            &query,
-            last_hash,
-            last_result,
-            filter,
-            "Same-connection",
-        )
-        .await;
+impl RefreshProgress {
+    /// A frontend response can finish the pending frame during an interruption.
+    pub(super) fn record_delivery(&mut self, observability: &ObservabilityProvider) {
+        if std::mem::take(&mut self.selective_pending) {
+            if let Some(metrics) = observability.metrics() {
+                metrics.record_partial_update_sent();
+            }
+        }
     }
 }
 
-/// Handle a cross-connection notification about table mutations
-///
-/// When another connection mutates tables, this method is called to
-/// check if any of our subscriptions are affected and send updates.
-/// This method supports delta updates to reduce network bandwidth when
-/// only a small portion of the result set has changed.
-/// Supports optional filtering expressions to send only matching rows.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn handle_cross_connection_notification(
-    session: &mut Option<Session>,
+/// Record each encoded update before awaiting delivery. The query loop can
+/// interrupt a timed writer, then resume at the unsent byte and skip updates
+/// already prepared for this broadcast.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn refresh_subscriptions(
+    session: &mut Session,
     config: &Arc<Config>,
     observability: &Arc<ObservabilityProvider>,
     subscription_manager: &Arc<SubscriptionManager>,
     connection_id: &str,
-    write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
     affected_tables: &HashSet<String>,
-) {
-    let session = match session.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
-
-    // Collect subscriptions for THIS connection that need updating
-    let subscriptions_to_update: Vec<([u8; 16], String, u64, Option<Vec<Row>>, Option<String>)> =
-        affected_tables
-            .iter()
-            .flat_map(|table| {
-                subscription_manager.get_affected_subscriptions_for_connection(table, connection_id)
-            })
-            .collect();
-
-    if subscriptions_to_update.is_empty() {
-        return;
+    write_half: &mut OwnedWriteHalf,
+    progress: &mut RefreshProgress,
+) -> Result<()> {
+    if !write_buf.is_empty() {
+        flush_write_buffer(write_half, write_buf).await?;
     }
-
-    // De-duplicate subscriptions (a subscription may depend on multiple affected tables)
-    let mut seen = std::collections::HashSet::new();
-    let unique_subscriptions: Vec<_> =
-        subscriptions_to_update.into_iter().filter(|(id, _, _, _, _)| seen.insert(*id)).collect();
-
-    debug!(
-        "Cross-connection notification: notifying {} subscriptions for tables: {:?}",
-        unique_subscriptions.len(),
-        affected_tables
-    );
-
-    // Re-execute each subscription query and send updates
-    for (subscription_id, query, last_hash, last_result, filter) in unique_subscriptions {
-        send_subscription_update(
-            session,
-            config,
-            observability,
-            subscription_manager,
-            write_half,
-            write_buf,
-            &subscription_id,
-            &query,
-            last_hash,
-            last_result,
-            filter,
-            "Cross-connection",
-        )
-        .await;
+    progress.record_delivery(observability);
+    for table in affected_tables {
+        for (id, query, last_hash, last_result, filter) in
+            subscription_manager.get_affected_subscriptions_for_connection(table, connection_id)
+        {
+            if !progress.prepared.contains(&id) {
+                progress.selective_pending = encode_subscription_update(
+                    session,
+                    config,
+                    observability,
+                    subscription_manager,
+                    write_buf,
+                    &id,
+                    &query,
+                    last_hash,
+                    last_result,
+                    filter,
+                )
+                .await;
+                progress.prepared.insert(id);
+                flush_write_buffer(write_half, write_buf).await?;
+                progress.record_delivery(observability);
+            }
+        }
     }
+    Ok(())
 }
 
 /// Broadcast a mutation event to all connections

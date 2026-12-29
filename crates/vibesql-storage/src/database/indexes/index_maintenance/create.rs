@@ -13,8 +13,8 @@ use crate::{
         hnsw::HnswIndex,
         index_manager::IndexManager,
         index_metadata::{
-            make_index_key, normalize_index_name, split_schema_qualifier, IndexData, IndexMetadata,
-            DEFAULT_INDEX_SCHEMA, DISK_BACKED_THRESHOLD,
+            make_index_key, split_schema_qualifier, IndexData, IndexMetadata, DEFAULT_INDEX_SCHEMA,
+            DISK_BACKED_THRESHOLD,
         },
         ivfflat::IVFFlatIndex,
     },
@@ -416,17 +416,6 @@ impl IndexManager {
         lists: usize,
         metric: vibesql_ast::VectorDistanceMetric,
     ) -> Result<(), StorageError> {
-        // Normalize index name for case-insensitive comparison
-        let normalized_name = normalize_index_name(&index_name);
-
-        // Check if index already exists
-        if self.indexes.contains_key(&normalized_name) {
-            return Err(StorageError::IndexAlreadyExists(index_name));
-        }
-
-        // Create IVFFlat index
-        let mut ivfflat = IVFFlatIndex::new(dimensions, lists as u32, metric);
-
         // Extract vectors from table rows
         let mut vectors: Vec<(usize, Vec<f64>)> = Vec::new();
         for (row_idx, row) in self.get_table_rows_for_ivfflat(&table_name)?.iter().enumerate() {
@@ -437,45 +426,15 @@ impl IndexManager {
             }
         }
 
-        // Save count before moving
-        let vector_count = vectors.len();
-
-        // Build the index using k-means clustering
-        ivfflat
-            .build(vectors)
-            .map_err(|e| StorageError::IoError(format!("Failed to build IVFFlat index: {}", e)))?;
-
-        // Store index metadata
-        let metadata = IndexMetadata {
-            index_name: index_name.clone(),
-            table_name: table_name.clone(),
-            schema: DEFAULT_INDEX_SCHEMA.to_string(),
-            unique: false, // IVFFlat indexes are never unique
-            columns: vec![vibesql_ast::IndexColumn::Column {
-                column_name,
-                direction: vibesql_ast::OrderDirection::Asc,
-                prefix_length: None,
-                collation: None,
-                is_quoted: false,
-            }],
-            where_clause: None,
-        };
-
-        self.insert_index(normalized_name.clone(), metadata);
-
-        // Store index data
-        self.index_data.insert(normalized_name.clone(), IndexData::IVFFlat { index: ivfflat });
-
-        // Register with resource tracker (estimate memory based on vector count and dimensions)
-        let estimated_memory = vector_count * dimensions * std::mem::size_of::<f64>() * 2; // vectors + centroids
-        self.resource_tracker.register_index(
-            normalized_name,
-            estimated_memory,
-            0,
-            crate::database::IndexBackend::InMemory,
-        );
-
-        Ok(())
+        self.create_ivfflat_index_with_vectors(
+            index_name,
+            table_name,
+            column_name,
+            dimensions,
+            lists,
+            metric,
+            vectors,
+        )
     }
 
     /// Helper method to get table rows for IVFFlat index building
@@ -501,8 +460,35 @@ impl IndexManager {
         metric: vibesql_ast::VectorDistanceMetric,
         vectors: Vec<(usize, Vec<f64>)>,
     ) -> Result<(), StorageError> {
+        let schema = split_schema_qualifier(&table_name)
+            .map_or(DEFAULT_INDEX_SCHEMA, |(schema, _)| schema)
+            .to_string();
+        self.create_ivfflat_index_with_vectors_in_schema(
+            index_name,
+            table_name,
+            &schema,
+            column_name,
+            dimensions,
+            lists,
+            metric,
+            vectors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_ivfflat_index_with_vectors_in_schema(
+        &mut self,
+        index_name: String,
+        table_name: String,
+        schema: &str,
+        column_name: String,
+        dimensions: usize,
+        lists: usize,
+        metric: vibesql_ast::VectorDistanceMetric,
+        vectors: Vec<(usize, Vec<f64>)>,
+    ) -> Result<(), StorageError> {
         // Normalize index name for case-insensitive comparison
-        let normalized_name = normalize_index_name(&index_name);
+        let normalized_name = make_index_key(schema, &index_name);
 
         // Check if index already exists
         if self.indexes.contains_key(&normalized_name) {
@@ -523,7 +509,7 @@ impl IndexManager {
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
             table_name: table_name.clone(),
-            schema: DEFAULT_INDEX_SCHEMA.to_string(),
+            schema: schema.to_string(),
             unique: false, // IVFFlat indexes are never unique
             columns: vec![vibesql_ast::IndexColumn::Column {
                 column_name,
@@ -609,11 +595,8 @@ impl IndexManager {
         query_vector: &[f64],
         k: usize,
     ) -> Result<Vec<(usize, f64)>, StorageError> {
-        let normalized_name = normalize_index_name(index_name);
-
         let index_data = self
-            .index_data
-            .get(&normalized_name)
+            .get_index_data(index_name)
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         match index_data {
@@ -633,17 +616,10 @@ impl IndexManager {
         &self,
         table_name: &str,
     ) -> Vec<(&IndexMetadata, &IVFFlatIndex)> {
-        let search_name_lower = table_name.to_lowercase();
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
         self.indexes
             .iter()
             .filter_map(|(normalized_name, metadata)| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                // Check if table matches
-                if stored_lower != search_name_lower && stored_table_only != search_table_only {
+                if !metadata.matches_table_lookup(table_name) {
                     return None;
                 }
 
@@ -666,7 +642,9 @@ impl IndexManager {
         index_name: &str,
         probes: usize,
     ) -> Result<(), StorageError> {
-        let normalized_name = normalize_index_name(index_name);
+        let normalized_name = self
+            .resolve_index_key(index_name)
+            .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_data = self
             .index_data
@@ -704,8 +682,37 @@ impl IndexManager {
         metric: vibesql_ast::VectorDistanceMetric,
         vectors: Vec<(usize, Vec<f64>)>,
     ) -> Result<(), StorageError> {
+        let schema = split_schema_qualifier(&table_name)
+            .map_or(DEFAULT_INDEX_SCHEMA, |(schema, _)| schema)
+            .to_string();
+        self.create_hnsw_index_with_vectors_in_schema(
+            index_name,
+            table_name,
+            &schema,
+            column_name,
+            dimensions,
+            m,
+            ef_construction,
+            metric,
+            vectors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_hnsw_index_with_vectors_in_schema(
+        &mut self,
+        index_name: String,
+        table_name: String,
+        schema: &str,
+        column_name: String,
+        dimensions: usize,
+        m: u32,
+        ef_construction: u32,
+        metric: vibesql_ast::VectorDistanceMetric,
+        vectors: Vec<(usize, Vec<f64>)>,
+    ) -> Result<(), StorageError> {
         // Normalize index name for case-insensitive comparison
-        let normalized_name = normalize_index_name(&index_name);
+        let normalized_name = make_index_key(schema, &index_name);
 
         // Check if index already exists
         if self.indexes.contains_key(&normalized_name) {
@@ -725,7 +732,7 @@ impl IndexManager {
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
             table_name: table_name.clone(),
-            schema: DEFAULT_INDEX_SCHEMA.to_string(),
+            schema: schema.to_string(),
             unique: false, // HNSW indexes are never unique
             columns: vec![vibesql_ast::IndexColumn::Column {
                 column_name,
@@ -773,11 +780,8 @@ impl IndexManager {
         query_vector: &[f64],
         k: usize,
     ) -> Result<Vec<(usize, f64)>, StorageError> {
-        let normalized_name = normalize_index_name(index_name);
-
         let index_data = self
-            .index_data
-            .get(&normalized_name)
+            .get_index_data(index_name)
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         match index_data {
@@ -795,17 +799,10 @@ impl IndexManager {
         &self,
         table_name: &str,
     ) -> Vec<(&IndexMetadata, &HnswIndex)> {
-        let search_name_lower = table_name.to_lowercase();
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
         self.indexes
             .iter()
             .filter_map(|(normalized_name, metadata)| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                // Check if table matches
-                if stored_lower != search_name_lower && stored_table_only != search_table_only {
+                if !metadata.matches_table_lookup(table_name) {
                     return None;
                 }
 
@@ -828,7 +825,9 @@ impl IndexManager {
         index_name: &str,
         ef_search: usize,
     ) -> Result<(), StorageError> {
-        let normalized_name = normalize_index_name(index_name);
+        let normalized_name = self
+            .resolve_index_key(index_name)
+            .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_data = self
             .index_data

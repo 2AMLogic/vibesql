@@ -612,19 +612,29 @@ async fn restarted_node_rebinds_reconnects_and_catches_up() {
 ///
 /// - the majority elects a new leader and keeps committing writes;
 /// - a write proposed on the partitioned old leader can never commit, and surfaces as the **typed**
-///   [`ConsensusError::NotLeader`] (with the new leader as hint) once the heal lets the old leader
-///   learn it was deposed — openraft fails the pending proposal when the new leader's log truncates
-///   the uncommitted entry;
+///   [`ConsensusError::NotLeader`] once the heal lets the old leader learn it was deposed —
+///   openraft fails the pending proposal when the new leader's log truncates the uncommitted entry;
 /// - after the heal, everyone converges on the majority history and the rejected write appears
 ///   nowhere.
+///
+/// **Leader-hint invariant** (#6999): elections can happen at any time, including between the
+/// majority write and the heal, and the old leader may win leadership back afterwards. A hint names
+/// whoever the rejecting node saw leading *at the moment of rejection*, so it is never compared
+/// with a leader observed at some other time. The pending rejection's hint is best-effort (absent
+/// or any cluster member). The known-leader hint is checked after convergence, on an attempt whose
+/// leader was observed immediately before proposing.
 #[tokio::test]
 async fn minority_partition_rejects_writes_while_the_majority_continues() {
     let cluster = TcpTestCluster::boot_partitionable(3).await;
 
-    let (old_leader, idx) = cluster.propose_on_leader("before-partition").await;
+    let (_, idx) = cluster.propose_on_leader("before-partition").await;
     for id in 1..=3 {
         cluster.wait_for_apply(id, idx).await;
     }
+
+    // Re-observe the leader with no await before the partition, so the node
+    // being isolated is the one leading right now.
+    let old_leader = cluster.wait_for_leader().await;
 
     // 2-1 split: the leader alone on the minority side, both directions
     // severed.
@@ -638,7 +648,7 @@ async fn minority_partition_rejects_writes_while_the_majority_continues() {
 
     // Majority side: a new leader emerges and writes keep committing.
     let majority: Vec<u64> = (1..=3).filter(|id| *id != old_leader).collect();
-    let (new_leader, idx2) = cluster.propose_on_leader_among(&majority, "majority-write").await;
+    let (_, idx2) = cluster.propose_on_leader_among(&majority, "majority-write").await;
     assert_eq!(idx2, 2, "the minority write must not have consumed an index");
     for id in &majority {
         cluster.wait_for_apply(*id, idx2).await;
@@ -648,43 +658,65 @@ async fn minority_partition_rejects_writes_while_the_majority_continues() {
     cluster.heal();
 
     // The deposed leader truncates its uncommitted entry when the new
-    // leader's log reaches it; the pending write surfaces NotLeader with
-    // the new leader as hint.
+    // leader's log reaches it; the pending write surfaces NotLeader. See the
+    // leader-hint invariant above for why the hint is not pinned to one node.
     let result = tokio::time::timeout(*WAIT_TIMEOUT, pending)
         .await
         .expect("the minority write should resolve after the partition heals")
         .expect("the propose task must not panic");
     match result {
-        Err(ConsensusError::NotLeader { leader_hint }) => assert_eq!(
-            leader_hint,
-            Some(new_leader),
-            "the rejection should point at the leader that deposed the entry"
-        ),
+        Err(ConsensusError::NotLeader { leader_hint }) => assert_member_hint(leader_hint),
         other => panic!("minority write must surface NotLeader, got: {other:?}"),
     }
 
     // Everyone converges on the majority history; the rejected write
-    // appears nowhere.
-    cluster.wait_for_apply(old_leader, idx2).await;
+    // appears nowhere, not even as an extra entry.
     for id in 1..=3 {
+        cluster.wait_for_apply(id, idx2).await;
+        assert_eq!(cluster.node(id).last_index(), idx2, "node {id} committed an extra entry");
         assert_eq!(cluster.node(id).read_committed(idx).await.unwrap(), "before-partition");
         assert_eq!(cluster.node(id).read_committed(idx2).await.unwrap(), "majority-write");
     }
 
-    // And the stepped-down old leader now rejects writes outright, hinting
-    // at the new leader.
-    cluster
-        .wait_until("the old leader to step down and learn who leads", || {
-            (cluster.node(old_leader).role() == Role::Follower
-                && cluster.node(old_leader).current_leader() == Some(new_leader))
-            .then_some(())
-        })
-        .await;
-    let err = cluster.node(old_leader).propose("still rejected".to_string()).await.unwrap_err();
-    match err {
-        ConsensusError::NotLeader { leader_hint } => assert_eq!(leader_hint, Some(new_leader)),
-        other => panic!("expected NotLeader from the deposed leader, got: {other:?}"),
+    // And a follower — the old leader, unless it has won leadership back —
+    // rejects writes outright, hinting at the leader. An election during an
+    // attempt (other or no hint, or the follower itself got elected and
+    // accepted the write) retries under the usual deadline.
+    let deadline = tokio::time::Instant::now() + *WAIT_TIMEOUT;
+    loop {
+        let leader = cluster.wait_for_leader().await;
+        let follower =
+            if leader == old_leader { follower_of(&cluster, leader) } else { old_leader };
+        let outcome = tokio::time::timeout_at(
+            deadline,
+            cluster.node(follower).propose("still rejected".to_string()),
+        )
+        .await
+        .expect("the follower write should resolve");
+        match &outcome {
+            Err(ConsensusError::NotLeader { leader_hint }) => {
+                assert_member_hint(*leader_hint);
+                if *leader_hint == Some(leader) {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(other) => panic!("expected NotLeader from a follower, got: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out after {:?}: no follower rejection hinted at the leader (last: node \
+             {follower} under leader {leader} returned {outcome:?})",
+            *WAIT_TIMEOUT
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// A leader hint is best-effort: it may be absent, but if present it names a
+/// member of the 3-voter cluster.
+fn assert_member_hint(hint: Option<u64>) {
+    assert!(hint.iter().all(|id| (1..=3).contains(id)), "hint names no cluster node: {hint:?}");
 }
 
 /// Read until the server hangs up; panics if it answers or stays open.

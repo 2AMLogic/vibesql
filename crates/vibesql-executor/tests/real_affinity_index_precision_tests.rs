@@ -44,14 +44,10 @@
 //! pre-existing issues discovered while writing this regression test (both
 //! out of scope for #6588):
 //!
-//! 1. `SelectExecutor::execute_fast_path`'s OLTP shortcut chain
-//!    (`crates/vibesql-executor/src/select/executor/fast_path/mod.rs`) tries
-//!    `try_secondary_index_lookup_fast` *before* `try_covering_index_scan_fast`, and the former
-//!    matches (and unconditionally returns) for any WHERE clause with an equality predicate on a
-//!    leading index column — exactly the shape a covering-index range scan needs to apply at all —
-//!    so `try_covering_index_scan_fast` (and therefore `prefix_range_scan_covering` /
-//!    `prefix_bounded_scan_covering`) is not reachable today from a plain top-level `SELECT` when a
-//!    matching index exists.
+//! 1. The executor does not call `prefix_range_scan_covering` / `prefix_bounded_scan_covering` at
+//!    all: the fast path's covering-index scan was removed in issue #6984 because normalized index
+//!    keys cannot reproduce stored values. They remain public `IndexData` methods, so they are
+//!    tested directly here.
 //! 2. Both `try_secondary_index_lookup_fast`'s and `execute_skip_scan`'s post-filters re-evaluate
 //!    the *entire* WHERE clause (including the out-of-precision comparison) via
 //!    `crate::evaluator::compiled::CompiledPredicate`, whose own `compare_range`
@@ -453,10 +449,8 @@ fn prefix_bounded_scan_covering_exclusive_upper_bound_matches_out_of_precision_l
 /// Confirms the query optimizer genuinely selects a covering-index plan
 /// (`SEARCH ... USING COVERING INDEX ...`) for a query answerable entirely
 /// from an index whose trailing column carries a bounded range predicate on
-/// a REAL-affinity column, so `prefix_range_scan_covering` /
-/// `prefix_bounded_scan_covering` are reachable plan choices for this query
-/// shape (see the module-level doc comment for why the fast-path runtime
-/// currently routes an equivalent top-level `SELECT` elsewhere instead).
+/// a REAL-affinity column. This is a statement about the `EXPLAIN` output
+/// only: the runtime always fetches rows from the table (issue #6984).
 #[test]
 fn covering_index_plan_is_selected_for_out_of_precision_range_predicate() {
     let mut db = Database::new();

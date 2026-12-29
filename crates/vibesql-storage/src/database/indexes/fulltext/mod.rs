@@ -2,12 +2,12 @@
 //! (issue #6796, part of the ranked full-text search epic #6775).
 //!
 //! This module is a **standalone, in-memory** building block. It knows nothing
-//! about tables, schemas, transactions, the WAL or SQL; later phases layer on
+//! about tables, schemas, transactions, the WAL or SQL; other phases layer on
 //! top of it:
 //!
-//! - #6797 registers a [`FulltextIndex`] per `FULLTEXT` definition and keeps it in sync with row
-//!   mutations via [`FulltextIndex::insert_or_replace`] / [`FulltextIndex::remove`] (keyed by a
-//!   stable row identity, [`DocId`]).
+//! - #6797 binds a [`FulltextIndex`] to a table's text columns (`Database::create_fulltext_index` /
+//!   `lookup_fulltext_index`), using the physical row position as the [`DocId`] and rebuilding the
+//!   body from live rows after the table changes.
 //! - #6798 persists the *definition* and rebuilds postings from recovered rows (the index is a pure
 //!   function of its live `(DocId, fields)` set, so a rebuild is always a correct recovery
 //!   strategy; see [`FulltextIndex::from_documents`] and the logical [`PartialEq`]).

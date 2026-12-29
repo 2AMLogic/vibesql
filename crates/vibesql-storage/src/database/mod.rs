@@ -10,6 +10,7 @@ mod config;
 mod constructors;
 mod core;
 mod debug;
+mod fulltext_ops;
 mod index_ops;
 mod lifecycle;
 mod metadata;
@@ -34,6 +35,7 @@ pub use columnar_policy::{
     columnar_hotness, should_use_columnar, MIN_COLUMNAR_ROWS, SCAN_DOMINANCE_FACTOR,
 };
 pub use config::{DatabaseConfig, SpillPolicy, DEFAULT_COLUMNAR_CACHE_BUDGET};
+pub use fulltext_ops::{DetachedFulltextIndexes, FulltextIndexMetadata, FulltextLookup};
 pub use index_ops::{
     print_delete_profile_summary, reset_delete_profile_stats, DeleteProfileStats,
     DELETE_PROFILE_STATS,

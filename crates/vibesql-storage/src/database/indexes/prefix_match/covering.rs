@@ -4,6 +4,10 @@
 //
 // These methods return both key values AND row indices, enabling index-only
 // queries where all SELECT columns are part of the index key.
+//
+// The returned keys are *normalized* (numerics become `Double`), so they do not
+// preserve a stored value's type or precision. Do not build query results from
+// them; the SQL executor fetches rows from the table instead (issue #6984).
 
 use std::ops::Bound;
 

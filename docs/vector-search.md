@@ -1,39 +1,37 @@
 # Vector Search
 
 VibeSQL has a `VECTOR(n)` data type, distance functions and distance operators for
-similarity search over embeddings. Today the vectors themselves can only be written
-and supplied through the Rust API.
+similarity search over embeddings. In the local Rust executor, you can bind vector
+values to prepared statements for both writes and searches.
 
 ## Current Support
 
 | Task | How |
 |------|-----|
 | Create `VECTOR(n)` columns and IVFFlat indexes | SQL |
-| Store a vector | Rust: `Database::insert_row` with `SqlValue::Vector` |
+| Insert or update a vector | Local Rust executor: bind a dimension-matching `SqlValue::Vector` to `?` in an `INSERT` or `UPDATE` |
 | Search with a query vector | Rust: bind `SqlValue::Vector` to a `?` placeholder in a `SELECT` |
 
 The following are **not supported**:
 
 - Writing a vector in SQL text. Strings such as `'[0.1, 0.2]'`, `CAST` to
   `VECTOR` and bracket literals such as `[0.1, 0.2]` all fail.
-- Storing a vector with SQL `INSERT` or `UPDATE`, even when a `SqlValue::Vector`
-  is bound to `?`.
 - `$1`-style placeholders in `PreparedStatement`. Use `?`.
 - Sending a vector from the `vibesql` CLI, the HTTP API, the PostgreSQL wire
   protocol, the Python bindings or the TypeScript client.
 
 ## Quick Start
 
-This program creates a table, stores two vectors and searches them. It is also
-available as [`examples/vector_search.rs`](../examples/vector_search.rs)
-(`cargo run -p vibesql --example vector_search`).
+This program inserts two vectors into a `VECTOR(4)` column, updates the second
+vector and searches for the closest match. Run [the example](../examples/vector_search.rs)
+with `cargo run -p vibesql --example vector_search`.
 
 ```rust
 use vibesql::{
     ast::Statement,
     executor::{CreateTableExecutor, PreparedExecutionResult, Session, SessionMut},
     parser::Parser,
-    storage::{Database, Row},
+    storage::Database,
     types::SqlValue,
 };
 
@@ -51,33 +49,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     CreateTableExecutor::execute(&create, &mut db)?;
 
-    // Store vectors with the storage API. SQL INSERT cannot store them.
+    let mut writer = SessionMut::new(&mut db);
+    let insert = writer.prepare(
+        "INSERT INTO documents (id, content, category, embedding) VALUES (?, ?, 'technology', ?)",
+    )?;
     for (id, content, embedding) in
         [(1, "Hello world", vec![0.1, 0.2, 0.3, 0.4]), (2, "Goodbye", vec![0.9, 0.1, 0.0, 0.0])]
     {
-        db.insert_row(
-            "documents",
-            Row::new(vec![
+        writer.execute_prepared_mut(
+            &insert,
+            &[
                 SqlValue::Integer(id),
                 SqlValue::Varchar(content.into()),
-                SqlValue::Varchar("technology".into()),
                 SqlValue::Vector(embedding),
-            ]),
+            ],
         )?;
     }
 
-    // Replace a vector by deleting the row, then inserting it again.
-    let mut writer = SessionMut::new(&mut db);
-    let delete = writer.prepare("DELETE FROM documents WHERE id = ?")?;
-    writer.execute_prepared_mut(&delete, &[SqlValue::Integer(2)])?;
-    db.insert_row(
-        "documents",
-        Row::new(vec![
-            SqlValue::Integer(2),
-            SqlValue::Varchar("Goodbye".into()),
-            SqlValue::Varchar("technology".into()),
-            SqlValue::Vector(vec![0.4, 0.3, 0.2, 0.1]),
-        ]),
+    let update = writer.prepare("UPDATE documents SET embedding = ? WHERE id = ?")?;
+    writer.execute_prepared_mut(
+        &update,
+        &[SqlValue::Vector(vec![0.15, 0.25, 0.35, 0.45]), SqlValue::Integer(2)],
     )?;
 
     // Search by binding the query vector to `?`.
@@ -97,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{:?}", row.values);
     }
     assert_eq!(found.rows.len(), 2);
-    assert_eq!(found.rows[0].values[0], SqlValue::Integer(1));
+    assert_eq!(found.rows[0].values[0], SqlValue::Integer(2));
 
     Ok(())
 }
@@ -137,16 +129,22 @@ CREATE TABLE items (
 
 ### Storing Vectors
 
-Use `Database::insert_row`, with one value per column in table order. It checks
-the number of values, `NOT NULL` and the vector dimension. A 2-dimensional vector
-in the `VECTOR(4)` column is rejected with:
+In the local Rust executor, prepare an `INSERT` or `UPDATE` with `SessionMut` and
+bind a `SqlValue::Vector` to the embedding's `?` placeholder. For a `VECTOR(n)`
+column, the vector must contain exactly `n` values. The [Quick Start](#quick-start)
+shows both writes.
+
+You can also insert a row through the Rust storage API with `Database::insert_row`.
+Supply one value per column in table order. This method checks the number of values,
+`NOT NULL` and the vector dimension. For example, inserting a 2-dimensional vector
+in the `VECTOR(4)` column produces this error.
 
 ```text
 Type mismatch in column 'embedding': expected VECTOR(4), got VECTOR(2)
 ```
 
 `insert_row` does **not** reject a duplicate `PRIMARY KEY`, so keep IDs unique in
-your application. To change a stored vector, delete the row and insert it again.
+your application when using this method.
 
 ## Distance Functions
 
@@ -278,7 +276,7 @@ rows present at creation, so load your data first.
 ## Normalization
 
 VibeSQL does not normalize vectors. If you want unit vectors, normalize them in
-your application before `insert_row`, and normalize the query vector too. For unit
+your application before storing them, and normalize the query vector too. For unit
 vectors, `<#>` ranks rows in the same order as cosine distance and is cheaper to
 compute.
 
@@ -304,8 +302,9 @@ then store and search them from a Rust process as in [Quick Start](#quick-start)
 
 ## Limitations
 
-- Vectors can only be stored, and query vectors supplied, through the Rust API (see
-  [Current Support](#current-support))
+- Vector parameters for `INSERT`, `UPDATE` and `SELECT` are supported only in the
+  local Rust executor. SQL text and client SDKs cannot supply vector values
+  (see [Current Support](#current-support)).
 - `n` in `VECTOR(n)` must be at least 1. The only upper bound enforced is that `n` fits
   in 32 bits
 - Vectors are stored as 32-bit floats (not 64-bit)

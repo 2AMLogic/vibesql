@@ -49,8 +49,9 @@ pub use columnar_cache::{CacheStats, ColumnarCache};
 pub use database::{
     index_display_name, print_delete_profile_summary, reset_delete_profile_stats,
     AccessSignalSnapshot, Database, DatabaseConfig, DeferredFkViolation, DeferredFkViolationKind,
-    DeleteProfileStats, IndexData, IndexManager, IndexMetadata, OwnedStreamingRangeScan,
-    SpatialIndexMetadata, SpillPolicy, TransactionState, DELETE_PROFILE_STATS,
+    DeleteProfileStats, DetachedFulltextIndexes, FulltextIndexMetadata, FulltextLookup, IndexData,
+    IndexManager, IndexMetadata, OwnedStreamingRangeScan, SpatialIndexMetadata, SpillPolicy,
+    TransactionState, DELETE_PROFILE_STATS,
 };
 pub use error::{StorageError, StorageResult};
 pub use index::{extract_mbr_from_sql_value, SpatialIndex, SpatialIndexEntry};
