@@ -216,16 +216,11 @@ impl Database {
         // reach the loop (#6310, #6967).
         for (_, metadata, vector) in self.persistable_indexes_with_vector_metadata() {
             // Skip auto-generated indexes - these are automatically created by constraints:
-            // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
-            let lower_name = metadata.index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if metadata.is_constraint_generated() {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
@@ -848,18 +843,13 @@ impl Database {
                 continue;
             }
             // Skip auto-generated indexes - these are automatically created by constraints:
-            // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
             // Use the unqualified name. The storage key includes the schema
             // prefix (e.g. `aux.sqlite_autoindex_t_1`).
-            let lower_name = metadata.index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if metadata.is_constraint_generated() {
                 continue;
             }
 

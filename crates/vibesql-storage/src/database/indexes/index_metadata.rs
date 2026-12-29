@@ -154,6 +154,15 @@ pub struct IndexMetadata {
 }
 
 impl IndexMetadata {
+    /// Whether a table constraint generated this index, so reloading the
+    /// `CREATE TABLE` recreates it and writers must not dump it. Only the
+    /// reserved internal names count: `pk_...` is an ordinary user name.
+    pub fn is_constraint_generated(&self) -> bool {
+        let lower = self.index_name.to_lowercase();
+        lower.starts_with("sqlite_autoindex_")
+            || lower.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
+    }
+
     /// Returns `true` when this index is partial (has a WHERE predicate).
     #[inline]
     pub fn is_partial(&self) -> bool {

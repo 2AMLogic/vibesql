@@ -79,7 +79,7 @@ impl SqlExecutor {
     }
 
     pub fn list_indexes(&self) -> anyhow::Result<()> {
-        let mut indexes = self.db.iter_index_metadata().peekable();
+        let mut indexes = self.db.indexes_with_catalog_entries().peekable();
 
         if indexes.peek().is_none() && self.db.list_spatial_indexes().is_empty() {
             println!("No indexes found");
@@ -88,7 +88,7 @@ impl SqlExecutor {
             println!("{:<20} {:<20} {:<15} {:<10}", "Name", "Table", "Columns", "Type");
             println!("{}", "-".repeat(70));
 
-            for index_meta in indexes {
+            for (index_meta, entry) in indexes {
                 let columns_str = index_meta
                     .columns
                     .iter()
@@ -100,15 +100,7 @@ impl SqlExecutor {
                 let index_type = if index_meta.unique {
                     "UNIQUE"
                 } else {
-                    self.db
-                        .index_catalog_entry(index_meta)
-                        // Vector bodies are always tagged `main` in storage.
-                        .or_else(|| {
-                            self.db
-                                .catalog
-                                .get_index(&index_meta.table_name, &index_meta.index_name)
-                        })
-                        .map_or("BTREE", |meta| meta.index_type.kind_name())
+                    entry.map_or("BTREE", |meta| meta.index_type.kind_name())
                 };
 
                 println!(

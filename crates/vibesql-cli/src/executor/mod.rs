@@ -1534,11 +1534,22 @@ impl SqlExecutor {
     fn execute_show_index(&self, stmt: &vibesql_ast::ShowIndexStmt) -> anyhow::Result<QueryResult> {
         let normalized_name = stmt.table_name.to_lowercase();
 
-        // Verify table exists
-        let _ = self
+        // Resolve the owning table once: indexes are matched on its schema and
+        // name together, since other schemas may hold a same-named table.
+        let reference = match &stmt.database {
+            Some(database) => format!("{}.{}", database.to_lowercase(), normalized_name),
+            None => normalized_name.clone(),
+        };
+        let owner = self
             .db
-            .get_table(&normalized_name)
+            .catalog
+            .resolve_table_schema_name(&reference)
             .ok_or_else(|| anyhow::anyhow!("Table '{}' does not exist", stmt.table_name))?;
+        let bare_name = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
+        let table_name = bare_name(&reference);
+        let is_owned = |schema: &str, table: &str| {
+            schema.eq_ignore_ascii_case(&owner) && bare_name(table) == table_name
+        };
 
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
 
@@ -1580,13 +1591,9 @@ impl SqlExecutor {
             ]);
         };
 
-        for index_meta in self.db.iter_index_metadata() {
-            if index_meta.table_name == normalized_name {
-                // Vector bodies are always tagged `main` in storage, hence the
-                // unscoped fallback.
-                let entry = self.db.index_catalog_entry(index_meta).or_else(|| {
-                    self.db.catalog.get_index(&normalized_name, &index_meta.index_name)
-                });
+        for (index_meta, entry) in self.db.indexes_with_catalog_entries() {
+            let schema = entry.map_or(&index_meta.schema, |entry| &entry.schema);
+            if is_owned(schema, &index_meta.table_name) {
                 // Add one row per column in the index
                 for (seq, col) in index_meta.columns.iter().enumerate() {
                     push_row(
@@ -1602,9 +1609,16 @@ impl SqlExecutor {
 
         // Spatial indexes live outside the B-tree index manager, so they were
         // missing from this listing altogether.
-        for (meta, _) in self.db.get_spatial_indexes_for_table(&normalized_name) {
-            let entry = self.db.catalog.get_index(&normalized_name, &meta.index_name);
-            push_row(&meta.index_name, kind_of(entry), false, 0, &meta.column_name);
+        for meta in self.db.iter_spatial_index_metadata() {
+            if is_owned(&meta.schema, &meta.table_name) {
+                let entry = self
+                    .db
+                    .catalog
+                    .get_schema_indexes(&meta.schema)
+                    .into_iter()
+                    .find(|entry| entry.name.eq_ignore_ascii_case(&meta.index_name));
+                push_row(&meta.index_name, kind_of(entry), false, 0, &meta.column_name);
+            }
         }
 
         let row_count = rows.len();
@@ -1876,11 +1890,7 @@ impl SqlExecutor {
         // costs nothing and removes the latent trap.
         let regular = loaded.list_indexes().into_iter().filter_map(|index_key| {
             let storage_meta = loaded.get_index(&index_key)?;
-            let lower_name = storage_meta.index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if storage_meta.is_constraint_generated() {
                 return None;
             }
             let catalog_meta = loaded.catalog.find_index_by_name(&storage_meta.index_name)?;

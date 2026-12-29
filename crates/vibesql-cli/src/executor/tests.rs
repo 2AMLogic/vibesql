@@ -4271,3 +4271,141 @@ fn test_distinct_not_eliminated_by_unique_index_of_same_named_attached_table() {
     let result = ex.execute("SELECT DISTINCT x FROM m").unwrap();
     assert_eq!(result.rows, vec![vec![Some("1".to_string())]]);
 }
+
+fn execute_all(ex: &mut SqlExecutor, statements: &[&str]) {
+    for sql in statements {
+        ex.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// The export targets have one index namespace, so same-named indexes of two
+/// persistent schemas need distinct names there, in either creation order.
+#[test]
+fn test_exports_keep_same_named_indexes_of_persistent_schemas() {
+    // Returns an executor holding a `proj` index and a `main` namesake.
+    let setup = |proj_table: &str, proj_first: bool| {
+        let mut ex = SqlExecutor::new(None).unwrap();
+        ex.db.catalog.create_schema("proj".to_string()).unwrap();
+        let tables = [
+            format!("CREATE TABLE proj.{proj_table}(x INTEGER)"),
+            "CREATE TABLE t(x INTEGER)".to_string(),
+        ];
+        let mut indexes = [
+            format!("CREATE UNIQUE INDEX SaMe ON proj.{proj_table}(x)"),
+            "CREATE INDEX same ON t(x)".to_string(),
+        ];
+        if !proj_first {
+            indexes.reverse();
+        }
+        for sql in tables.iter().chain(&indexes) {
+            ex.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        ex
+    };
+
+    for proj_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+
+        // JSON: the file must reload, both entries intact.
+        let json_path = dir.path().join("dump.json");
+        setup("t", proj_first).db.save_json(&json_path).unwrap();
+        let loaded = vibesql_storage::Database::load_json(&json_path).unwrap();
+        let mut names: Vec<String> =
+            loaded.iter_index_metadata().map(|m| m.index_name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["proj.SaMe", "same"]);
+
+        // SQLite: tables share one namespace too, so theirs must differ.
+        let sqlite_path = dir.path().join("dump.db");
+        let ex = setup("pt", proj_first);
+        let result = crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let count: i64 = rusqlite::Connection::open(&sqlite_path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('same', 'proj.SaMe')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+}
+
+/// `pk_` is not a reserved prefix: a user's index under it must be written.
+#[test]
+fn test_user_index_with_pk_prefix_is_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.db.catalog.create_schema("proj".to_string()).unwrap();
+    execute_all(
+        &mut ex,
+        &["CREATE TABLE proj.pt(y INTEGER)", "CREATE UNIQUE INDEX pk_customer ON proj.pt(y)"],
+    );
+
+    let dump_path = dir.path().join("dump.sql");
+    ex.db.save_sql_dump(&dump_path).unwrap();
+    let dump = std::fs::read_to_string(&dump_path).unwrap();
+    assert!(dump.contains("pk_customer"), "{dump}");
+
+    let json_path = dir.path().join("dump.json");
+    ex.db.save_json(&json_path).unwrap();
+    let json = std::fs::read_to_string(&json_path).unwrap();
+    assert!(json.contains("pk_customer"), "{json}");
+
+    let sqlite_path = dir.path().join("dump.db");
+    crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+    let count: i64 = rusqlite::Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='pk_customer'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+/// A main spatial index must not lend its kind to an attached vector index of
+/// the same name, whose storage body is tagged `main`.
+#[test]
+fn test_show_index_attached_vector_index_with_spatial_namesake() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            &format!("ATTACH DATABASE '{}' AS aux", dir.path().join("aux.vbsql").display()),
+            "CREATE TABLE m(g GEOMETRY)",
+            "CREATE TABLE aux.a(v VECTOR(3))",
+            "CREATE SPATIAL INDEX same ON m(g)",
+            "CREATE INDEX same ON aux.a USING ivfflat (v) WITH (lists = 7)",
+        ],
+    );
+
+    let result = ex.execute("SHOW INDEX FROM a").unwrap();
+    assert_eq!(result.row_count, 1);
+    assert_eq!(result.rows[0][10].as_deref(), Some("IVFFLAT"));
+    assert!(result.rows[0][11].as_deref().unwrap().contains("lists=7"));
+}
+
+/// `SHOW INDEX` lists the indexes of one table, not of every same-named one.
+#[test]
+fn test_show_index_is_scoped_to_the_owning_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            &format!("ATTACH DATABASE '{}' AS aux", dir.path().join("aux.vbsql").display()),
+            "CREATE TABLE t(x INTEGER)",
+            "CREATE TABLE aux.t(y INTEGER)",
+            "CREATE INDEX same ON t(x)",
+            "CREATE UNIQUE INDEX aux.same ON t(y)",
+        ],
+    );
+
+    for (sql, column) in [("SHOW INDEX FROM t", "x"), ("SHOW INDEX FROM t FROM aux", "y")] {
+        let result = ex.execute(sql).unwrap();
+        assert_eq!(result.row_count, 1, "{sql}: {:?}", result.rows);
+        assert_eq!(result.rows[0][4].as_deref(), Some(column), "{sql}");
+    }
+}

@@ -536,6 +536,54 @@ impl Database {
         })
     }
 
+    /// The persistent user indexes under names that stay distinct in a flat
+    /// namespace (JSON and SQLite export). A `main` index keeps its declared
+    /// name; an index of another schema does too unless that name is taken,
+    /// in which case it is prefixed with its schema.
+    pub fn persistable_indexes_with_export_names(&self) -> Vec<(String, &IndexMetadata)> {
+        let indexes: Vec<&IndexMetadata> = self
+            .persistable_indexes()
+            .map(|(_, metadata)| metadata)
+            .filter(|metadata| !metadata.is_constraint_generated())
+            .collect();
+        let is_main = |metadata: &IndexMetadata| {
+            metadata.schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
+        };
+        let mut taken: std::collections::HashSet<String> = indexes
+            .iter()
+            .filter(|metadata| is_main(metadata))
+            .map(|metadata| metadata.index_name.to_lowercase())
+            .collect();
+        indexes
+            .into_iter()
+            .map(|metadata| {
+                let mut name = metadata.index_name.clone();
+                if !is_main(metadata) && !taken.insert(name.to_lowercase()) {
+                    let qualified = format!("{}.{}", metadata.schema, metadata.index_name);
+                    name = qualified.clone();
+                    let mut suffix = 1;
+                    while !taken.insert(name.to_lowercase()) {
+                        suffix += 1;
+                        name = format!("{qualified}_{suffix}");
+                    }
+                }
+                (name, metadata)
+            })
+            .collect()
+    }
+
+    /// Every index with its catalog definition. A vector body's storage tag is
+    /// always `main`, so its definition (and owning schema) is found by vector
+    /// ownership; a schema-scoped lookup could hit a same-named index of
+    /// another kind first.
+    pub fn indexes_with_catalog_entries(
+        &self,
+    ) -> impl Iterator<Item = (&IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
+        self.indexes_with_vector_metadata().map(|(_, metadata, vector)| {
+            (metadata, vector.or_else(|| self.index_catalog_entry(metadata)))
+        })
+    }
+
     /// The spatial counterpart of [`Self::persistable_indexes`].
     pub fn persistable_spatial_indexes(
         &self,
