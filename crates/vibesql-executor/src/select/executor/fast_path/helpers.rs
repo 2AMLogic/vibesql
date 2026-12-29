@@ -659,34 +659,29 @@ impl SelectExecutor<'_> {
             .collect()
     }
 
-    /// Extract BETWEEN bounds from a WHERE clause for a target column
+    /// Extract bounds from a WHERE clause that is *only* `column BETWEEN low AND high`
     ///
-    /// Returns Some((low, high)) if the expression contains `column BETWEEN low AND high`,
-    /// None otherwise. Handles nested ANDs to find the BETWEEN clause.
+    /// The range-scan callers never re-evaluate the WHERE clause on the rows they
+    /// read, so the BETWEEN must be the whole clause: with `tag = 'a' AND pk
+    /// BETWEEN 1 AND 2` the other conjunct would be silently dropped (#6984).
+    /// `NOT BETWEEN` and `BETWEEN SYMMETRIC` are not plain ranges either.
     pub(crate) fn extract_between_bounds(
         &self,
         expr: &Expression,
         target_column: &str,
     ) -> Option<(SqlValue, SqlValue)> {
-        match expr {
-            Expression::Between { expr: col_expr, low, high, negated, .. } => {
-                if *negated {
-                    return None;
-                }
-                if let Expression::ColumnRef(col_id) = col_expr.as_ref() {
-                    if col_id.column_canonical().eq_ignore_ascii_case(target_column) {
-                        let low_val = self.literal_to_value(low)?;
-                        let high_val = self.literal_to_value(high)?;
-                        return Some((low_val, high_val));
-                    }
-                }
-                None
-            }
-            Expression::BinaryOp { left, op: vibesql_ast::BinaryOperator::And, right } => self
-                .extract_between_bounds(left, target_column)
-                .or_else(|| self.extract_between_bounds(right, target_column)),
-            _ => None,
+        let Expression::Between { expr: col_expr, low, high, negated: false, symmetric: false } =
+            expr
+        else {
+            return None;
+        };
+        let Expression::ColumnRef(col_id) = col_expr.as_ref() else {
+            return None;
+        };
+        if !col_id.column_canonical().eq_ignore_ascii_case(target_column) {
+            return None;
         }
+        Some((self.literal_to_value(low)?, self.literal_to_value(high)?))
     }
 }
 

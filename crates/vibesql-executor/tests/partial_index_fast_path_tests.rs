@@ -173,3 +173,41 @@ fn limit_and_offset_apply_after_filtering_and_ordering() {
         &[&[2], &[3]],
     );
 }
+
+/// A query the secondary-index lookup declines reaches the primary-key range
+/// shortcut, which must not drop the conjuncts other than the `BETWEEN`.
+#[test]
+fn primary_key_range_does_not_drop_other_where_terms() {
+    for query in [
+        "SELECT id FROM t WHERE tag = 'a' AND id BETWEEN 1 AND 2",
+        "SELECT id FROM t WHERE id BETWEEN 1 AND 2 AND tag = 'a'",
+    ] {
+        assert_rows(
+            "CREATE TABLE t(id INT PRIMARY KEY, tag TEXT)",
+            "CREATE INDEX i ON t(tag) WHERE id >= 1 AND id <= 2",
+            "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'a')",
+            query,
+            &[&[1]],
+        );
+    }
+}
+
+/// The streaming-aggregate shortcut shares the range extraction. It is only
+/// reachable through `execute`, so this does not use `assert_rows`.
+#[test]
+fn streaming_aggregate_does_not_drop_other_where_terms() {
+    let db = build(
+        "CREATE TABLE t(id INT PRIMARY KEY, tag TEXT)",
+        "CREATE INDEX i ON t(tag)",
+        "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'a')",
+        IndexTiming::Absent,
+    );
+    let vibesql_ast::Statement::Select(select) =
+        Parser::parse_sql("SELECT COUNT(id) FROM t WHERE tag = 'a' AND id BETWEEN 1 AND 2")
+            .expect("parse")
+    else {
+        panic!("not a SELECT");
+    };
+    let rows = SelectExecutor::new(&db).execute(&select).expect("select");
+    assert_eq!(format!("{:?}", rows[0].values.to_vec()), format!("{:?}", [SqlValue::Integer(1)]));
+}
