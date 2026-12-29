@@ -39,7 +39,8 @@ pub struct ValidationResult {
 ///   INDEX temp.i1` behaves like `CREATE INDEX i1` on a table already known to live in temp). See
 ///   issue #6366.
 /// - Otherwise, `stmt.table_name` may still itself carry a legacy embedded `schema.table` spelling
-///   from the pre-#6366 (non-parser) construction path some direct-executor tests use.
+///   from the pre-#6366 (non-parser) construction path some direct-executor tests use. The parser
+///   also accepts `ON temp.t` (which SQLite rejects), so `temp` is mapped here too (issue #6978).
 /// - With neither, fall back to the pre-existing unqualified resolution (temp shadows main).
 ///
 /// Callers that must reject an unrecognized `stmt.schema` qualifier with
@@ -48,19 +49,19 @@ pub struct ValidationResult {
 /// index with this name already exist" checks, which must not error out
 /// early for an IF NOT EXISTS-style probe.
 fn resolve_index_target_schema(stmt: &CreateIndexStmt, database: &Database) -> String {
-    if let Some(explicit_schema) = &stmt.schema {
-        if explicit_schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) {
+    let qualifier = stmt
+        .schema
+        .as_deref()
+        .or_else(|| stmt.table_name.split_once('.').map(|(schema_part, _)| schema_part));
+    match qualifier {
+        Some(schema) if schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) => {
             database.catalog.temp_schema_name().to_string()
-        } else {
-            explicit_schema.clone()
         }
-    } else if let Some((schema_part, _)) = stmt.table_name.split_once('.') {
-        schema_part.to_string()
-    } else {
-        database
+        Some(schema) => schema.to_string(),
+        None => database
             .catalog
             .resolve_table_schema_name(&stmt.table_name)
-            .unwrap_or_else(|| database.catalog.get_current_schema().to_string())
+            .unwrap_or_else(|| database.catalog.get_current_schema().to_string()),
     }
 }
 

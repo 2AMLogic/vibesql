@@ -131,25 +131,9 @@ pub(crate) fn indexed_by_reference(
     table_name: &str,
     index_name: &str,
 ) -> Option<String> {
-    // Accept both the full FROM name and its unqualified tail so
-    // schema-qualified references like `main.t1 INDEXED BY t1x` canonicalize
-    // correctly.
-    let unqualified = table_name.rsplit('.').next().unwrap_or(table_name);
-    let on_table = |reference: &str| {
-        database.get_index(reference).is_some_and(|index| {
-            index.table_name.eq_ignore_ascii_case(table_name)
-                || index.table_name.eq_ignore_ascii_case(unqualified)
-        })
-    };
-
-    if on_table(index_name) {
-        return Some(index_name.to_string());
-    }
-
-    database.list_indexes_for_table(unqualified).into_iter().find(|reference| {
-        on_table(reference)
-            && database
-                .get_index(reference)
-                .is_some_and(|index| index.index_name.eq_ignore_ascii_case(index_name))
+    database.list_indexes_for_table(table_name).into_iter().find(|reference| {
+        database
+            .get_index(reference)
+            .is_some_and(|index| index.index_name.eq_ignore_ascii_case(index_name))
     })
 }

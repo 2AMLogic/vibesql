@@ -662,27 +662,13 @@ impl IndexManager {
         &self,
         table_name: &str,
     ) -> Vec<(String, &IndexMetadata)> {
-        let search_name_lower = table_name.to_lowercase();
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
         self.indexes
             .iter()
-            .filter_map(|(normalized_name, metadata)| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                // Check if table matches
-                if stored_lower != search_name_lower && stored_table_only != search_table_only {
-                    return None;
-                }
-
-                // Check if it's an expression index
-                if metadata.columns.iter().any(|col| col.is_expression()) {
-                    Some((normalized_name.clone(), metadata))
-                } else {
-                    None
-                }
+            .filter(|(_, metadata)| {
+                metadata.matches_table(table_name)
+                    && metadata.columns.iter().any(|col| col.is_expression())
             })
+            .map(|(normalized_name, metadata)| (normalized_name.clone(), metadata))
             .collect()
     }
 
@@ -691,14 +677,8 @@ impl IndexManager {
     /// This is a fast check used to determine whether DML operations need to
     /// evaluate expressions for index maintenance.
     pub fn has_expression_indexes(&self, table_name: &str) -> bool {
-        let search_name_lower = table_name.to_lowercase();
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
-        self.indexes.iter().any(|(_, metadata)| {
-            let stored_lower = metadata.table_name.to_lowercase();
-            let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-            (stored_lower == search_name_lower || stored_table_only == search_table_only)
+        self.indexes.values().any(|metadata| {
+            metadata.matches_table(table_name)
                 && metadata.columns.iter().any(|col| col.is_expression())
         })
     }
@@ -708,25 +688,11 @@ impl IndexManager {
     /// This clears the index data (but keeps metadata) for all expression indexes
     /// on the given table. Used before rebuilding expression indexes.
     pub fn clear_expression_index_data(&mut self, table_name: &str) {
-        let search_name_lower = table_name.to_lowercase();
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
         // Find expression indexes for this table
         let indexes_to_clear: Vec<String> = self
-            .indexes
-            .iter()
-            .filter_map(|(name, metadata)| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                if (stored_lower == search_name_lower || stored_table_only == search_table_only)
-                    && metadata.columns.iter().any(|col| col.is_expression())
-                {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
+            .get_expression_indexes_for_table(table_name)
+            .into_iter()
+            .map(|(name, _)| name)
             .collect();
 
         // Clear the data for each expression index
