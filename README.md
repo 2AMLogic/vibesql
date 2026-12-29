@@ -268,6 +268,8 @@ This repo also uses [Loom](https://github.com/rjwalters/loom) for AI-powered dev
 | [ODBC/JDBC](docs/ODBC_JDBC_CONNECTIVITY.md) | Database connectivity |
 | [Roadmap](docs/ROADMAP.md) | Future plans |
 | [History](docs/HISTORY.md) | Development timeline |
+| [Work Plan](WORK_PLAN.md) | Snapshot of the GitHub backlog |
+| [Work Log](WORK_LOG.md) | Recent merged pull requests and closed issues |
 
 ## Project Background
 

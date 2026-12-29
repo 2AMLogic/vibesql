@@ -43,7 +43,7 @@ This document provides a detailed breakdown of implemented features in VibeSQL a
 - **Type conversion**: CAST
 - **Spatial**: ST_Distance, ST_Contains, ST_Intersects, ST_Area, ST_Buffer, etc.
 - **Full-text**: MATCH AGAINST for text search
-- **Vector**: vector_distance (cosine, euclidean, dot product)
+- **Vector**: COSINE_DISTANCE, L2_DISTANCE, INNER_PRODUCT, VECTOR_NORM, VECTOR_DIMS (vector values require the Rust API; see [Vector Search](../vector-search.md))
 
 ## Type System
 

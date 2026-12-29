@@ -261,6 +261,12 @@ pub fn coerce_value(
         (SqlValue::Time(_), DataType::Time { .. }) => Ok(value),
         (SqlValue::Timestamp(_), DataType::Timestamp { .. }) => Ok(value),
         (SqlValue::Interval(_), DataType::Interval { .. }) => Ok(value),
+        // A dimension mismatch falls through to the type-mismatch error below.
+        (SqlValue::Vector(v), DataType::Vector { dimensions })
+            if v.len() == *dimensions as usize =>
+        {
+            Ok(value)
+        }
 
         // VARCHAR/CHARACTER → DATE/TIME/TIMESTAMP conversions (implicit casting)
         (SqlValue::Varchar(s) | SqlValue::Character(s), DataType::Date) => {

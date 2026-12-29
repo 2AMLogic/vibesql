@@ -812,17 +812,11 @@ fn can_use_index_for_in_subquery(
             // WHERE predicate, so they cannot answer an unrestricted IN
             // subquery. (See follow-up: partial-index bodies still index every
             // row today, but this preserves correctness once that is fixed.)
-            // The `is_partial` flag lives on the catalog-side `IndexMetadata`.
             // Intentionally stays conservative even though the planner now
             // has `optimizer::predicate_implication`: an IN-subquery probe
             // relies on index *completeness* over the subquery's rows, which
             // structural implication does not establish (future work).
-            if database
-                .catalog
-                .find_index_by_name(index_name)
-                .map(|m| m.is_partial())
-                .unwrap_or(false)
-            {
+            if database.index_predicate(index_name).is_some() {
                 continue;
             }
             // Check if first indexed column matches our projected column
@@ -871,12 +865,7 @@ fn try_index_optimized_in_subquery(
     for index_name in &indexes {
         if let Some(index_metadata) = database.get_index(index_name) {
             // Skip partial indexes (see can_use_index_for_in_subquery).
-            if database
-                .catalog
-                .find_index_by_name(index_name)
-                .map(|m| m.is_partial())
-                .unwrap_or(false)
-            {
+            if database.index_predicate(index_name).is_some() {
                 continue;
             }
             if let Some(first_col) = index_metadata.columns.first() {
