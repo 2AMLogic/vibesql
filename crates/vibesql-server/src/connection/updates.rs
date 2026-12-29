@@ -4,14 +4,12 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
 use bytes::BytesMut;
-use tokio::net::tcp::OwnedWriteHalf;
 use tracing::{debug, warn};
 
 use super::{
-    protocol::{send_subscription_data, send_subscription_error},
-    selective::{rows_to_wire_format, try_send_selective_updates},
+    protocol::{encode_subscription_data, encode_subscription_error},
+    selective::{rows_to_wire_format, try_encode_selective_updates},
 };
 use crate::{
     config::Config,
@@ -25,22 +23,20 @@ use crate::{
     Row,
 };
 
-/// Send a subscription update (either delta or full)
+/// Encode the update, returning whether a selective update awaits delivery.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_subscription_update(
+pub async fn encode_subscription_update(
     session: &mut Session,
     config: &Arc<Config>,
     observability: &Arc<ObservabilityProvider>,
     subscription_manager: &Arc<SubscriptionManager>,
-    write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
     subscription_id: &[u8; 16],
     query: &str,
     last_hash: u64,
     last_result: Option<Vec<Row>>,
     filter: Option<String>,
-    log_prefix: &str,
-) {
+) -> bool {
     // Not the client's transaction read (#6910): see `execute_subscription_query`.
     match session.execute_subscription_query(query).await {
         Ok(ExecutionResult::Select { rows, columns }) => {
@@ -65,35 +61,29 @@ pub async fn send_subscription_update(
 
             // Skip if results haven't changed
             if new_hash == last_hash {
-                debug!(
-                    "{} update: results unchanged for subscription {:?}",
-                    log_prefix, subscription_id
-                );
-                return;
+                debug!("Results unchanged for subscription {:?}", subscription_id);
+                return false;
             }
 
             // Determine whether to send delta or full update
             if let Some(ref old_rows) = last_result {
                 // First, try selective column updates (0xF7) using effective config
-                if try_send_selective_updates(
+                if try_encode_selective_updates(
                     subscription_manager,
                     config,
                     observability,
-                    write_half,
                     write_buf,
                     subscription_id,
                     old_rows,
                     &new_rows,
-                )
-                .await
-                {
-                    // Selective updates sent successfully - update stored result
+                ) {
+                    // Store the result before the queued frame can be flushed.
                     subscription_manager.update_result_by_wire_id(
                         subscription_id,
                         new_hash,
                         new_rows,
                     );
-                    return;
+                    return true;
                 }
 
                 // Fall back to delta updates using PK columns
@@ -105,19 +95,14 @@ pub async fn send_subscription_update(
                     &pk_columns,
                 ) {
                     // Send delta updates
-                    if let Err(e) = send_delta_updates(
+                    encode_delta_updates(
                         config,
                         observability,
                         subscription_manager,
-                        write_half,
                         write_buf,
                         subscription_id,
                         &delta,
-                    )
-                    .await
-                    {
-                        warn!("Failed to send {} delta update: {}", log_prefix, e);
-                    }
+                    );
 
                     // Log delta statistics
                     if let SubscriptionUpdate::Delta {
@@ -125,8 +110,7 @@ pub async fn send_subscription_update(
                     } = delta
                     {
                         debug!(
-                            "{} delta update sent: {} inserts, {} updates, {} deletes for subscription {:?}",
-                            log_prefix,
+                            "Subscription delta: {} inserts, {} updates, {} deletes for subscription {:?}",
                             inserts.len(),
                             updates.len(),
                             deletes.len(),
@@ -137,38 +121,28 @@ pub async fn send_subscription_update(
                     // No delta computed (shouldn't happen if hash changed)
                     // Fall back to full update
                     let wire_rows = rows_to_wire_format(&new_rows);
-                    if let Err(e) = send_subscription_data(
-                        write_half,
+                    encode_subscription_data(
                         write_buf,
                         observability,
                         subscription_id,
                         SubscriptionUpdateType::Full,
                         wire_rows,
-                    )
-                    .await
-                    {
-                        warn!("Failed to send {} full update: {}", log_prefix, e);
-                    }
+                    );
                 }
             } else {
                 // No previous results - send full update
                 debug!(
-                    "{} update: no previous result, sending full update for subscription {:?}",
-                    log_prefix, subscription_id
+                    "No previous result for subscription {:?}, encoding full update",
+                    subscription_id
                 );
                 let wire_rows = rows_to_wire_format(&new_rows);
-                if let Err(e) = send_subscription_data(
-                    write_half,
+                encode_subscription_data(
                     write_buf,
                     observability,
                     subscription_id,
                     SubscriptionUpdateType::Full,
                     wire_rows,
-                )
-                .await
-                {
-                    warn!("Failed to send {} full update: {}", log_prefix, e);
-                }
+                );
             }
 
             // Update stored result for next delta computation
@@ -180,47 +154,36 @@ pub async fn send_subscription_update(
         }
         Err(e) => {
             // Query failed - send error to subscriber
-            if let Err(send_err) = send_subscription_error(
-                write_half,
-                write_buf,
-                subscription_id,
-                &format!("Query error: {}", e),
-            )
-            .await
-            {
-                warn!("Failed to send subscription error: {}", send_err);
-            }
+            encode_subscription_error(write_buf, subscription_id, &format!("Query error: {}", e));
         }
     }
+    false
 }
 
-/// Send delta updates to a subscription
+/// Encode delta updates to a subscription
 ///
 /// The wire protocol sends separate messages for inserts, updates, and deletes.
 /// For UPDATE operations, we use PartialRowUpdate to send only changed columns
 /// plus PK columns, reducing wire traffic for wide tables.
-pub async fn send_delta_updates(
+pub fn encode_delta_updates(
     config: &Arc<Config>,
     observability: &Arc<ObservabilityProvider>,
     subscription_manager: &Arc<SubscriptionManager>,
-    write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
     subscription_id: &[u8; 16],
     delta: &SubscriptionUpdate,
-) -> Result<()> {
+) {
     if let SubscriptionUpdate::Delta { inserts, updates, deletes, .. } = delta {
         // Send deletes first (so clients can remove before adding)
         if !deletes.is_empty() {
             let wire_rows = rows_to_wire_format(deletes);
-            send_subscription_data(
-                write_half,
+            encode_subscription_data(
                 write_buf,
                 observability,
                 subscription_id,
                 SubscriptionUpdateType::DeltaDelete,
                 wire_rows,
-            )
-            .await?;
+            );
         }
 
         // Send updates using partial row format when beneficial
@@ -266,43 +229,36 @@ pub async fn send_delta_updates(
 
             // Send partial updates via SubscriptionPartialData (0xF7)
             if !partial_updates.is_empty() {
-                super::protocol::send_subscription_partial_data(
-                    write_half,
+                super::protocol::encode_subscription_partial_data(
                     write_buf,
                     observability,
                     subscription_id,
                     partial_updates,
-                )
-                .await?;
+                );
             }
 
             // Send any full updates via regular DeltaUpdate
             if !full_updates.is_empty() {
-                send_subscription_data(
-                    write_half,
+                encode_subscription_data(
                     write_buf,
                     observability,
                     subscription_id,
                     SubscriptionUpdateType::DeltaUpdate,
                     full_updates,
-                )
-                .await?;
+                );
             }
         }
 
         // Send inserts last
         if !inserts.is_empty() {
             let wire_rows = rows_to_wire_format(inserts);
-            send_subscription_data(
-                write_half,
+            encode_subscription_data(
                 write_buf,
                 observability,
                 subscription_id,
                 SubscriptionUpdateType::DeltaInsert,
                 wire_rows,
-            )
-            .await?;
+            );
         }
     }
-    Ok(())
 }
