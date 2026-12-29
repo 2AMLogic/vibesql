@@ -10,8 +10,9 @@ pub mod lookup;
 pub mod service;
 
 pub use id::BlobId;
-pub use lookup::{BlobMetadataLookup, DatabaseBlobMetadataLookup};
+pub use lookup::{BlobMetadataLookup, DatabaseBlobMetadataLookup, REPLICATED_BLOB_TABLE};
 pub use service::BlobStorageService;
+pub(crate) use service::BLOB_METADATA_TABLE;
 
 /// Metadata for a stored blob
 #[derive(Debug, Clone, Serialize, Deserialize)]

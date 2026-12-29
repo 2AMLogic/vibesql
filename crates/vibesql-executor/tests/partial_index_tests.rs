@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use vibesql_executor::{
-    CreateIndexExecutor, CreateTableExecutor, DeleteExecutor, InsertExecutor, UpdateExecutor,
+    rebuild_pending_expression_indexes, CreateIndexExecutor, CreateTableExecutor, DeleteExecutor,
+    InsertExecutor, SelectExecutor, UpdateExecutor,
 };
 use vibesql_parser::Parser;
 use vibesql_storage::{database::indexes::IndexData, Database};
@@ -944,4 +945,44 @@ fn partial_index_where_allows_self_qualified_column_only() {
     let err = try_create_index(&mut db, "CREATE INDEX i3 ON t0(c0) WHERE t9.c0 > 1").unwrap_err();
     assert!(err.contains("no such column: t9.c0"), "unexpected error {err:?}");
     assert!(!db.index_exists("i3"));
+}
+
+/// Issue #6915: a snapshot load leaves a partial index pending rebuild. Until
+/// it is rebuilt, even an `INDEXED BY` query must not read the empty body; after
+/// the rebuild the body holds exactly the rows matching the predicate.
+#[test]
+fn reloaded_partial_index_is_never_read_while_pending_rebuild() {
+    let mut db = Database::new();
+    execute_sql(
+        &mut db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+         INSERT INTO t VALUES (1,10,1),(2,10,0),(3,20,1),(4,10,NULL);
+         CREATE INDEX p ON t(a) WHERE b=1",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.vbsql");
+    db.save_binary(&path).unwrap();
+    let mut reloaded = Database::load_binary(&path).unwrap();
+
+    let forced_ids = |db: &Database| -> Vec<SqlValue> {
+        let sql = "SELECT id FROM t INDEXED BY p WHERE b=1 ORDER BY id";
+        let vibesql_ast::Statement::Select(stmt) = Parser::parse_sql(sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        SelectExecutor::new(db)
+            .execute(&stmt)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values[0].clone())
+            .collect()
+    };
+    let expected = vec![SqlValue::Integer(1), SqlValue::Integer(3)];
+
+    assert!(reloaded.is_index_pending_rebuild("p"));
+    assert_eq!(forced_ids(&reloaded), expected, "while pending rebuild");
+
+    assert!(rebuild_pending_expression_indexes(&mut reloaded).unwrap().is_empty());
+    assert!(!reloaded.is_index_pending_rebuild("p"));
+    assert_eq!(index_row_indices(&reloaded, "p"), vec![0, 2]);
+    assert_eq!(forced_ids(&reloaded), expected, "after rebuild");
 }

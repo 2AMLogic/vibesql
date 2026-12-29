@@ -1190,6 +1190,14 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Every index as `(storage key, metadata, data)`, with no name resolution.
+    pub(crate) fn iter_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &super::indexes::IndexMetadata, Option<&super::indexes::IndexData>)>
+    {
+        self.index_manager.iter_indexes()
+    }
+
     /// List all indexes for a specific table
     ///
     /// [`IndexManager::list_indexes_for_table`] uses the reverse lookup by

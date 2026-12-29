@@ -5,7 +5,10 @@
 // This module provides WAL (Write-Ahead Log) persistence methods for the
 // Database struct. Enables durable storage through async persistence.
 
-use super::Database;
+use super::{
+    indexes::{IndexData, IndexMetadata},
+    Database,
+};
 use crate::{
     wal::{PersistenceEngine, WalIndexDefinition, WalIndexOwner, WalOp},
     StorageError,
@@ -520,6 +523,58 @@ impl Database {
     /// database schema) and therefore never persisted to WAL (#6310).
     fn is_session_scoped_schema(&self, schema: &str) -> bool {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
+    }
+
+    /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
+    /// exported image of the database, as `(storage key, metadata)` in
+    /// creation order.
+    ///
+    /// Indexes of TEMP and ATTACHed tables are left out: their tables are not
+    /// written, so reloading such an index fails, or binds it to a same-named
+    /// `main` table (issue #6967).
+    pub fn persistable_indexes(&self) -> impl Iterator<Item = (&str, &IndexMetadata)> {
+        self.persistable_indexes_with_vector_metadata().map(|(key, metadata, _)| (key, metadata))
+    }
+
+    /// Include the vector catalog entry so the SQL writer can render its DDL
+    /// using the same metadata that determined ownership.
+    pub(crate) fn persistable_indexes_with_vector_metadata(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
+        self.indexes_with_vector_metadata().filter(|(_, metadata, vector)| {
+            let schema = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
+            !self.is_session_scoped_schema(schema)
+        })
+    }
+
+    /// The spatial counterpart of [`Self::persistable_indexes`].
+    pub fn persistable_spatial_indexes(
+        &self,
+    ) -> impl Iterator<Item = &super::operations::SpatialIndexMetadata> {
+        self.iter_spatial_index_metadata()
+            .filter(|metadata| !self.is_session_scoped_schema(&metadata.schema))
+    }
+
+    /// Vector bodies have globally unique storage keys tagged `main`. Their
+    /// owning schema and DDL parameters come from the catalog (#6908).
+    pub(crate) fn indexes_with_vector_metadata(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
+        use vibesql_catalog::IndexType;
+
+        self.operations.iter_indexes().map(|(key, metadata, data)| {
+            let vector = if matches!(data, Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. }))
+            {
+                self.catalog.list_all_indexes().into_iter().find(|entry| {
+                    matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
+                        && entry.name.eq_ignore_ascii_case(&metadata.index_name)
+                        && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
+                })
+            } else {
+                None
+            };
+            (key, metadata, vector)
+        })
     }
 
     // ============================================================================

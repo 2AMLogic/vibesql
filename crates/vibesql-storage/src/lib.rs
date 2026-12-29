@@ -37,7 +37,7 @@ pub use backend::{OpfsFile, OpfsStorage};
 pub use backend::{StorageBackend, StorageFile};
 pub use blob::{
     BlobId, BlobMetadata, BlobMetadataLookup, BlobStorageConfig, BlobStorageService,
-    DatabaseBlobMetadataLookup,
+    DatabaseBlobMetadataLookup, REPLICATED_BLOB_TABLE,
 };
 pub use buffer::{BufferPool, BufferPoolStats};
 pub use change_events::{
