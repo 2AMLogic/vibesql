@@ -31,6 +31,7 @@ use vibesql_parser::{Keyword, Lexer, Span, Token};
 /// Returns the rewritten SQL. If the text cannot be tokenized (it should always
 /// be tokenizable since it round-tripped through the parser already) the input
 /// is returned unchanged.
+#[cfg(test)]
 pub fn rewrite_table_refs_in_trigger_sql(sql: &str, old_table: &str, new_table: &str) -> String {
     let tokens = match Lexer::new(sql).tokenize_with_spans() {
         Ok(t) => t,
@@ -40,7 +41,40 @@ pub fn rewrite_table_refs_in_trigger_sql(sql: &str, old_table: &str, new_table: 
     // Collect the spans of identifier tokens that should be rewritten. `true`
     // enables the "first ON is the trigger's own header target" heuristic,
     // which only applies to `CREATE TRIGGER ... ON <table> ...` text.
-    let mut edits = collect_table_ref_spans(&tokens, old_table, true);
+    let mut edits = collect_table_ref_spans(&tokens, old_table, true).0;
+    drop_edits_in_discarded_operands(sql, &mut edits);
+    if edits.is_empty() {
+        return sql.to_string();
+    }
+
+    apply_edits(sql, &edits, new_table)
+}
+
+/// Like [`rewrite_table_refs_in_trigger_sql`] for a whole `CREATE TRIGGER`
+/// text, but choosing separately whether the header's `ON <table>` target and
+/// the references in `WHEN`/the body are rewritten. The two can bind to
+/// different tables: a `TEMP` trigger `ON aux.t` reads `main.t` by the bare
+/// name `t`, and `legacy_alter_table=ON` retargets the header only.
+pub fn rewrite_table_refs_in_trigger_definition(
+    sql: &str,
+    old_table: &str,
+    new_table: &str,
+    rewrite_target: bool,
+    rewrite_references: bool,
+) -> String {
+    let tokens = match Lexer::new(sql).tokenize_with_spans() {
+        Ok(t) => t,
+        Err(_) => return sql.to_string(),
+    };
+
+    let (mut edits, target) = collect_table_ref_spans(&tokens, old_table, true);
+    edits.retain(|span| {
+        if target.is_some_and(|t| t.start == span.start) {
+            rewrite_target
+        } else {
+            rewrite_references
+        }
+    });
     drop_edits_in_discarded_operands(sql, &mut edits);
     if edits.is_empty() {
         return sql.to_string();
@@ -68,7 +102,7 @@ pub fn rewrite_table_refs_in_view_sql(sql: &str, old_table: &str, new_table: &st
         Err(_) => return sql.to_string(),
     };
 
-    let mut edits = collect_table_ref_spans(&tokens, old_table, false);
+    let mut edits = collect_table_ref_spans(&tokens, old_table, false).0;
     drop_edits_in_discarded_operands(sql, &mut edits);
     if edits.is_empty() {
         return sql.to_string();
@@ -135,12 +169,16 @@ fn apply_edits(sql: &str, edits: &[Span], new_table: &str) -> String {
 /// subject table, not a JOIN condition). Callers rewriting non-trigger SQL
 /// (e.g. `CREATE VIEW` bodies, which have no such header) must pass `false` so
 /// a `JOIN ... ON` condition is not mistaken for a header target.
+///
+/// References that bind to a same-named common table expression are left out.
+/// The second value is the span of the header target, when it matched.
 fn collect_table_ref_spans(
     tokens: &[(Token, Span)],
     old_table: &str,
     treat_first_on_as_header: bool,
-) -> Vec<Span> {
+) -> (Vec<Span>, Option<Span>) {
     let mut spans = Vec::new();
+    let mut header_target = None;
 
     // Per-paren-depth flag: are we currently inside a FROM list (so a comma
     // separates table references)? Index 0 is the top level.
@@ -218,6 +256,7 @@ fn collect_table_ref_spans(
                     expect_header_table = false;
                     if is_match {
                         spans.push(*span);
+                        header_target = Some(*span);
                     }
                     continue;
                 }
@@ -237,7 +276,109 @@ fn collect_table_ref_spans(
         }
     }
 
-    spans
+    let cte_scopes = cte_scopes(tokens, &significant, old_table);
+    if !cte_scopes.is_empty() {
+        spans.retain(|span| {
+            !cte_scopes.iter().any(|scope| scope.start <= span.start && span.end <= scope.end)
+                || is_dml_target(tokens, &significant, span)
+        });
+    }
+
+    (spans, header_target)
+}
+
+/// Is the identifier at `span` the target of an `INSERT`, `UPDATE` or
+/// `DELETE`? Those name a real table even when a CTE shares the name.
+fn is_dml_target(tokens: &[(Token, Span)], significant: &[usize], span: &Span) -> bool {
+    let Some(pos) = significant.iter().position(|&i| tokens[i].1.start == span.start) else {
+        return false;
+    };
+    let keyword_at = |back: usize| match pos.checked_sub(back).map(|p| &tokens[significant[p]].0) {
+        Some(Token::Keyword { keyword, .. }) => Some(*keyword),
+        _ => None,
+    };
+    matches!(keyword_at(1), Some(Keyword::Into | Keyword::Update))
+        || (keyword_at(1) == Some(Keyword::From) && keyword_at(2) == Some(Keyword::Delete))
+}
+
+/// Byte ranges of the statements and subqueries whose `WITH` clause defines a
+/// common table expression called `name`. A bare reference there means the
+/// CTE, not the table.
+fn cte_scopes(tokens: &[(Token, Span)], significant: &[usize], name: &str) -> Vec<Span> {
+    let token = |pos: usize| significant.get(pos).map(|&i| &tokens[i].0);
+    // Position just past the `)` matching the `(` at `open`.
+    let skip_group = |open: usize| {
+        let mut depth = 0usize;
+        let mut pos = open;
+        while let Some(tok) = token(pos) {
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return pos + 1;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        pos
+    };
+
+    let mut scopes = Vec::new();
+    for (start, &idx) in significant.iter().enumerate() {
+        if !matches!(tokens[idx].0, Token::Keyword { keyword: Keyword::With, .. }) {
+            continue;
+        }
+        let mut pos = start + 1;
+        // `WITH RECURSIVE <name>`: step over the modifier.
+        if !matches!(
+            token(pos + 1),
+            Some(Token::LParen | Token::Keyword { keyword: Keyword::As, .. })
+        ) {
+            pos += 1;
+        }
+        let mut defines_name = false;
+        // `<name> [(<columns>)] AS [[NOT] MATERIALIZED] (<query>) [, ...]`
+        while let Some(cte) = token(pos) {
+            defines_name |= ident_name(cte).is_some_and(|n| n.eq_ignore_ascii_case(name));
+            pos += 1;
+            if matches!(token(pos), Some(Token::LParen)) {
+                pos = skip_group(pos);
+            }
+            if !matches!(token(pos), Some(Token::Keyword { keyword: Keyword::As, .. })) {
+                break;
+            }
+            while token(pos).is_some_and(|t| !matches!(t, Token::LParen)) {
+                pos += 1;
+            }
+            pos = skip_group(pos);
+            if !matches!(token(pos), Some(Token::Comma)) {
+                break;
+            }
+            pos += 1;
+        }
+        if !defines_name {
+            continue;
+        }
+        // The scope runs to the end of the enclosing parentheses or statement.
+        let mut depth = 0usize;
+        let mut end = usize::MAX;
+        for &i in &significant[start..] {
+            match tokens[i].0 {
+                Token::LParen => depth += 1,
+                Token::RParen if depth > 0 => depth -= 1,
+                Token::RParen | Token::Semicolon if depth == 0 => {
+                    end = tokens[i].1.start;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        scopes.push(Span { start: tokens[idx].1.start, end });
+    }
+    scopes
 }
 
 /// Update the FROM-list flag for the current paren scope based on a keyword.
@@ -274,13 +415,33 @@ fn is_table_position(
     pos: usize,
     from_list_stack: &[bool],
 ) -> bool {
-    // Qualifier position: `<ident>.` — the identifier names a table/alias.
-    if let Some(&next_idx) = significant.get(pos + 1) {
-        if matches!(tokens[next_idx].0, Token::Symbol('.')) {
-            return true;
+    // Qualifier position: `<ident>.` — the identifier names a table/alias,
+    // unless it is a schema name (`FROM aux.foo`, `aux.foo.col`).
+    let is_dot =
+        |p: usize| significant.get(p).is_some_and(|&i| matches!(tokens[i].0, Token::Symbol('.')));
+    if is_dot(pos + 1) {
+        if is_dot(pos + 3) {
+            return false;
         }
+        // `IS DISTINCT FROM t.a` compares a column; it lists no table.
+        let after_distinct = pos >= 2
+            && matches!(
+                tokens[significant[pos - 2]].0,
+                Token::Keyword { keyword: Keyword::Distinct, .. }
+            );
+        return after_distinct || !follows_table_keyword(tokens, significant, pos, from_list_stack);
     }
 
+    follows_table_keyword(tokens, significant, pos, from_list_stack)
+}
+
+/// Is the token at `significant[pos]` where a table reference starts?
+fn follows_table_keyword(
+    tokens: &[(Token, Span)],
+    significant: &[usize],
+    pos: usize,
+    from_list_stack: &[bool],
+) -> bool {
     // Position based on the preceding significant token.
     if pos == 0 {
         return false;

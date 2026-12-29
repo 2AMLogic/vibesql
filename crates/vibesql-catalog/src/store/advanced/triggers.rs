@@ -330,6 +330,32 @@ impl super::super::Catalog {
     ///
     /// Returns the names of the dropped triggers.
     pub fn drop_table_triggers(&mut self, table_name: &str) -> Vec<String> {
+        let keys_to_remove: Vec<String> =
+            self.keyed_triggers_on_table(table_name).map(|(key, _)| key.clone()).collect();
+
+        keys_to_remove
+            .into_iter()
+            .filter_map(|key| self.triggers.remove(&key).map(|trigger| trigger.name))
+            .collect()
+    }
+
+    /// The triggers defined *on* a table: exactly those
+    /// [`Catalog::drop_table_triggers`] would remove, so a caller that drops
+    /// and re-creates a table (`ALTER TABLE ... RENAME TO`) can keep them.
+    ///
+    /// Must be called while the table is still in the catalog, for the same
+    /// reason as `drop_table_triggers`.
+    pub fn triggers_on_table<'a>(
+        &'a self,
+        table_name: &str,
+    ) -> impl Iterator<Item = &'a TriggerDefinition> + 'a {
+        self.keyed_triggers_on_table(table_name).map(|(_, trigger)| trigger)
+    }
+
+    fn keyed_triggers_on_table<'a>(
+        &'a self,
+        table_name: &str,
+    ) -> impl Iterator<Item = (&'a String, &'a TriggerDefinition)> + 'a {
         // Resolve which schema the table being dropped lives in, mirroring
         // `drop_table_indexes`. If the table is already gone, fall back to a
         // name-only match across schemas.
@@ -342,35 +368,25 @@ impl super::super::Catalog {
                 (table_name.to_string(), resolved_schema)
             };
 
-        let keys_to_remove: Vec<String> = self
-            .triggers
-            .iter()
-            .filter(|(_, trigger)| {
-                // Only triggers defined ON the dropped table (case-insensitive,
-                // SQLite-compatible).
-                if !trigger.table_name.eq_ignore_ascii_case(&bare_table_name) {
-                    return false;
-                }
-                match &schema_filter {
-                    // Drop only triggers bound to the same internal schema as the
-                    // dropped table. When the trigger's binding cannot be resolved
-                    // (e.g. its target was already gone), drop it — its only
-                    // anchor was the table now being removed.
-                    Some(schema) => self
-                        .trigger_bound_schema(trigger)
-                        .is_none_or(|bound| bound.eq_ignore_ascii_case(schema)),
-                    // No resolvable owning schema for the dropped table: match by
-                    // table name only (mirrors the index-drop fallback).
-                    None => true,
-                }
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-
-        keys_to_remove
-            .into_iter()
-            .filter_map(|key| self.triggers.remove(&key).map(|trigger| trigger.name))
-            .collect()
+        self.triggers.iter().filter(move |(_, trigger)| {
+            // Only triggers defined ON the dropped table (case-insensitive,
+            // SQLite-compatible).
+            if !trigger.table_name.eq_ignore_ascii_case(&bare_table_name) {
+                return false;
+            }
+            match &schema_filter {
+                // Drop only triggers bound to the same internal schema as the
+                // dropped table. When the trigger's binding cannot be resolved
+                // (e.g. its target was already gone), drop it — its only
+                // anchor was the table now being removed.
+                Some(schema) => self
+                    .trigger_bound_schema(trigger)
+                    .is_none_or(|bound| bound.eq_ignore_ascii_case(schema)),
+                // No resolvable owning schema for the dropped table: match by
+                // table name only (mirrors the index-drop fallback).
+                None => true,
+            }
+        })
     }
 
     /// Drop all INSTEAD OF triggers defined *on* a view (called when dropping the
