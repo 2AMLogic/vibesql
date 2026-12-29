@@ -466,7 +466,7 @@ fn execute_insert_internal(
         if let Some(ref target) = on_conflict.conflict_target {
             super::on_conflict_update::validate_conflict_target(
                 db,
-                table_name,
+                &storage_table_name,
                 &schema,
                 target,
                 on_conflict.target_where.as_ref(),
@@ -1069,7 +1069,7 @@ fn execute_insert_internal(
                 // aware; checks earlier batch rows too — upsert1-320).
                 super::on_conflict_update::row_conflicts_on_target(
                     db,
-                    table_name,
+                    &storage_table_name,
                     &schema,
                     &full_row_values,
                     target,

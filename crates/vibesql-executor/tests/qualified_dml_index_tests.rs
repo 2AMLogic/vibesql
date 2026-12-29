@@ -248,3 +248,61 @@ fn qualified_insert_after_delete_indexes_the_appended_row_in_main() {
     assert_eq!(ints(&db, "SELECT x FROM main.o INDEXED BY same WHERE x>=5"), [5, 6, 7]);
     assert_eq!(ints(&db, "SELECT y FROM temp.o INDEXED BY same WHERE y>=5"), [5]);
 }
+
+/// `main.o` and a TEMP `o` holding the same row, with `main_ddl` run first so
+/// its index belongs to `main`.
+fn shadowed_tables(columns: &str, main_ddl: &[&str]) -> Database {
+    let mut db = Database::new();
+    run_all(&mut db, &[&format!("CREATE TABLE main.o({columns})")]);
+    run_all(&mut db, main_ddl);
+    run_all(&mut db, &[&format!("CREATE TEMP TABLE o({columns})")]);
+    db
+}
+
+#[test]
+fn temp_primary_key_delete_keeps_main_index_entries() {
+    let mut db = shadowed_tables(
+        "id INTEGER PRIMARY KEY, x INTEGER",
+        &["CREATE UNIQUE INDEX main_ix ON o(x)", "INSERT INTO main.o VALUES(1,7)"],
+    );
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1,7)", "DELETE FROM temp.o WHERE id=1"]);
+    assert_eq!(ints(&db, "SELECT id FROM main.o WHERE x=7"), [1]);
+    assert_unique_violation(&mut db, "INSERT INTO main.o VALUES(2,7)");
+}
+
+#[test]
+fn temp_primary_key_update_keeps_main_index_entries() {
+    let mut db = shadowed_tables(
+        "id INTEGER PRIMARY KEY, x INTEGER",
+        &["CREATE UNIQUE INDEX main_ix ON o(x)", "INSERT INTO main.o VALUES(1,7)"],
+    );
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1,7)"]);
+    assert!(db
+        .update_row_by_pk("o", SqlValue::Integer(1), vec![("x", SqlValue::Integer(8))])
+        .unwrap());
+    assert_eq!(ints(&db, "SELECT id FROM main.o WHERE x=7"), [1]);
+    assert_unique_violation(&mut db, "INSERT INTO main.o VALUES(2,7)");
+}
+
+#[test]
+fn temp_compaction_keeps_main_expression_index() {
+    let mut db = shadowed_tables(
+        "x INTEGER",
+        &["CREATE INDEX main.main_ix ON o(x+1)", "INSERT INTO main.o VALUES(10),(20)"],
+    );
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1),(2),(3)", "DELETE FROM temp.o WHERE x<=2"]);
+    assert_eq!(ints(&db, "SELECT x FROM main.o WHERE x+1=11"), [10]);
+}
+
+#[test]
+fn targeted_do_nothing_matches_the_shadowed_table_index() {
+    let mut db = shadowed_tables("x INTEGER", &["CREATE UNIQUE INDEX main.main_ix ON o(x)"]);
+    run_all(
+        &mut db,
+        &[
+            "INSERT INTO main.o VALUES(7) ON CONFLICT(x) DO NOTHING",
+            "INSERT INTO main.o VALUES(7) ON CONFLICT(x) DO NOTHING",
+        ],
+    );
+    assert_eq!(ints(&db, "SELECT x FROM main.o"), [7]);
+}

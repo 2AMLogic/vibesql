@@ -1541,9 +1541,10 @@ impl Database {
         // This must happen before we move ownership of values to WAL
         let phase_start = start.map(|_| Instant::now());
         self.snapshot_operations_for_mutation();
+        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
         self.operations.update_indexes_for_delete_with_values(
             &self.catalog,
-            table_name,
+            &index_table,
             &values,
             row_index,
         );

@@ -841,9 +841,10 @@ impl Database {
 
         // Update user-defined indexes (pass changed_columns to skip unaffected indexes)
         self.snapshot_operations_for_mutation();
+        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
         self.operations.update_indexes_for_update(
             &self.catalog,
-            &resolved_name,
+            &index_table,
             &old_row,
             &new_row,
             row_index,
