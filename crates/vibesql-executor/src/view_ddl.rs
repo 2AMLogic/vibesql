@@ -66,6 +66,25 @@ pub(crate) fn validate_view_schema_qualifier(
     Ok(())
 }
 
+/// Resolve the target namespace and reject an index occupying the view name
+/// before either view executor can skip or replace an existing object.
+pub(crate) fn view_creation_target(
+    stmt: &CreateViewStmt,
+    database: &Database,
+) -> Result<(Option<String>, String), ExecutorError> {
+    let (schema, name) = split_view_schema_qualifier(&stmt.view_name, stmt.temporary)?;
+    validate_view_schema_qualifier(schema.as_deref(), database)?;
+    if database.index_name_exists_in_schema(
+        schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA),
+        &name,
+    ) {
+        return Err(ExecutorError::SqliteCompatError(format!(
+            "there is already an index named {name}"
+        )));
+    }
+    Ok((schema, name))
+}
+
 /// Executor for view DDL statements
 pub struct ViewExecutor;
 
@@ -78,11 +97,10 @@ impl ViewExecutor {
         // Split off any schema qualifier (`<alias>.<name>`) so the view is
         // homed in the right schema instead of literally storing the dotted
         // name in the default schema (#6490).
-        let (schema, unqualified_name) =
-            split_view_schema_qualifier(&stmt.view_name, stmt.temporary)?;
-        validate_view_schema_qualifier(schema.as_deref(), database)?;
+        let (schema, unqualified_name) = view_creation_target(stmt, database)?;
 
-        let view_exists = database.catalog.get_view(&stmt.view_name).is_some();
+        let view_exists =
+            database.catalog.view_exists_in_schema(&unqualified_name, schema.as_deref());
 
         // If IF NOT EXISTS and view already exists, just return success
         if stmt.if_not_exists && view_exists {
@@ -92,9 +110,19 @@ impl ViewExecutor {
         // If OR REPLACE, drop the view first if it exists
         if stmt.or_replace && view_exists {
             // Drop the existing view (no cascade needed for OR REPLACE)
-            database.catalog.drop_view(&stmt.view_name, false).map_err(|e| {
-                ExecutorError::StorageError(format!("Failed to drop existing view: {:?}", e))
-            })?;
+            database
+                .catalog
+                .drop_view(
+                    &format!(
+                        "{}.{}",
+                        schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA),
+                        unqualified_name
+                    ),
+                    false,
+                )
+                .map_err(|e| {
+                    ExecutorError::StorageError(format!("Failed to drop existing view: {:?}", e))
+                })?;
         }
 
         // Create the view definition

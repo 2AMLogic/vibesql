@@ -196,7 +196,8 @@ mod tests {
         let ids: Vec<BlobId> = (0..5).map(|_| BlobId::new()).collect();
         let mut db = Database::new();
         keyless_metadata_table(&mut db, &ids.iter().zip(100..).collect::<Vec<_>>());
-        // A user index on the table must follow the deletes too.
+        // User indexes on the metadata table must follow deletions and compaction.
+        db.create_fulltext_index("user_type_idx", BLOB_METADATA_TABLE, &["content_type"]).unwrap();
         db.create_index(
             "user_size_idx".into(),
             BLOB_METADATA_TABLE.into(),
@@ -213,6 +214,9 @@ mod tests {
         for victim in [1, 0, 3] {
             svc.delete_metadata(&mut db, &ids[victim]);
             deleted.push(victim);
+            let fulltext = db.lookup_fulltext_index("user_type_idx").unwrap();
+            let postings = fulltext.index().postings("plain");
+            assert_eq!(postings.len(), ids.len() - deleted.len());
             let index = db.get_index_data("user_size_idx").unwrap();
             for (i, id) in ids.iter().enumerate() {
                 let live = !deleted.contains(&i);
@@ -223,6 +227,7 @@ mod tests {
                 if live {
                     let table = db.get_table(BLOB_METADATA_TABLE).unwrap();
                     assert_eq!(table.scan()[hits[0]].get(1), Some(&SqlValue::Bigint(size)));
+                    assert!(postings.iter().any(|posting| posting.doc_id == hits[0] as u64));
                 }
             }
         }

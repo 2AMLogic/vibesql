@@ -175,6 +175,15 @@ impl IndexMetadata {
         }
     }
 
+    /// For index enumeration and cleanup, a bare table name historically also
+    /// finds qualified metadata. A qualified request selects only its owner.
+    pub(super) fn matches_table_lookup(&self, table_name: &str) -> bool {
+        self.matches_table(table_name)
+            || (!table_name.contains('.')
+                && split_schema_qualifier(&self.table_name)
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table_name)))
+    }
+
     /// Whether this index is defined on exactly the table `schema.table`, for
     /// DDL that moves or destroys a table's indexes (RENAME TO, DROP TABLE).
     ///

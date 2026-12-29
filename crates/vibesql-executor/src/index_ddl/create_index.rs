@@ -91,6 +91,12 @@ impl CreateIndexExecutor {
         database: &mut Database,
         sql_source: Option<&str>,
     ) -> Result<String, ExecutorError> {
+        if matches!(stmt.index_type, vibesql_ast::IndexType::Fulltext) {
+            return Err(ExecutorError::UnsupportedFeature(
+                "FULLTEXT indexes are not yet implemented".to_string(),
+            ));
+        }
+
         // Handle IF NOT EXISTS early (before validation which also checks this)
         if stmt.if_not_exists && index_already_exists(stmt, database) {
             return Ok(format!("Index '{}' already exists (skipped)", stmt.index_name));
@@ -122,9 +128,7 @@ impl CreateIndexExecutor {
                 sql_source.and_then(crate::index_rename::normalize_create_index_source),
             ),
 
-            vibesql_ast::IndexType::Fulltext => Err(ExecutorError::UnsupportedFeature(
-                "FULLTEXT indexes are not yet implemented".to_string(),
-            )),
+            vibesql_ast::IndexType::Fulltext => unreachable!("checked before IF NOT EXISTS"),
 
             vibesql_ast::IndexType::Spatial => create_spatial_index(
                 database,
