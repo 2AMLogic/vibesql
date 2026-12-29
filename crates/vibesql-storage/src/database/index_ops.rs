@@ -598,6 +598,23 @@ impl Database {
     // Partial Index Methods
     // ============================================================================
 
+    /// The partial-index predicate of the index that `index_name` resolves to,
+    /// or `None` if it indexes every row.
+    ///
+    /// Falls back to the catalog definition in the index's own schema, never a
+    /// lookup by name alone, which can return a same-named index's predicate
+    /// (issue #6979).
+    pub fn index_predicate(&self, index_name: &str) -> Option<&vibesql_ast::Expression> {
+        let index = self.get_index(index_name)?;
+        if let Some(predicate) = index.where_clause.as_deref() {
+            return Some(predicate);
+        }
+        self.catalog
+            .get_index(&format!("{}.{}", index.schema, index.table_name), &index.index_name)?
+            .where_clause
+            .as_deref()
+    }
+
     /// Maintain partial indexes after inserting a row.
     ///
     /// `included_partial_indexes` is the set of normalized partial-index

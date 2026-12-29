@@ -331,7 +331,9 @@ impl Operations {
         // Use the helper function for proper table lookup with fallbacks for quoted identifiers
         let table = Self::find_table_mut(catalog, tables, table_name)?;
 
-        let row_index = table.row_count();
+        // The row is appended at the physical end. The live count is smaller
+        // whenever tombstones await compaction (#6963).
+        let row_index = table.physical_row_count();
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
@@ -397,8 +399,9 @@ impl Operations {
                 .check_unique_constraints_for_insert_batch(table_name, schema, &rows)?;
         }
 
-        // Record start index for return value
-        let start_index = table.row_count();
+        // Physical position of the first appended row (not the live count,
+        // which skips tombstones awaiting compaction, #6963)
+        let start_index = table.physical_row_count();
 
         // Check if we have any user-defined or spatial indexes for this table
         // Only clone rows if we actually need them for index updates
