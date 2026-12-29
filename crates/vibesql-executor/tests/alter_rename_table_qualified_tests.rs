@@ -66,6 +66,14 @@ fn schema_rows(db: &Database, master: &str) -> Vec<String> {
         .collect()
 }
 
+/// [`schema_rows`] of `sqlite_temp_master`, sorted: its listing order is not
+/// deterministic.
+fn temp_schema_rows(db: &Database) -> Vec<String> {
+    let mut rows = schema_rows(db, "sqlite_temp_master");
+    rows.sort();
+    rows
+}
+
 /// The `tbl_name|sql` of one object in `master`.
 fn object(db: &Database, master: &str, name: &str) -> String {
     let rows = query(db, &format!("SELECT tbl_name, sql FROM {master} WHERE name = '{name}'"));
@@ -156,11 +164,11 @@ fn renaming_main_table_leaves_temp_namesake_dependents_alone() {
     ] {
         exec(&mut db, sql);
     }
-    let temp_before = schema_rows(&db, "sqlite_temp_master");
+    let temp_before = temp_schema_rows(&db);
 
     exec(&mut db, "ALTER TABLE main.t RENAME TO u");
 
-    assert_eq!(schema_rows(&db, "sqlite_temp_master"), temp_before);
+    assert_eq!(temp_schema_rows(&db), temp_before);
     assert!(object(&db, "sqlite_master", "tr").starts_with("u|"));
     assert!(object(&db, "sqlite_master", "v").contains("FROM \"u\""));
 
