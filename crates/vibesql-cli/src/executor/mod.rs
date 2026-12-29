@@ -1547,9 +1547,6 @@ impl SqlExecutor {
             .ok_or_else(|| anyhow::anyhow!("Table '{}' does not exist", stmt.table_name))?;
         let bare_name = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
         let table_name = bare_name(&reference);
-        let is_owned = |schema: &str, table: &str| {
-            schema.eq_ignore_ascii_case(&owner) && bare_name(table) == table_name
-        };
 
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
 
@@ -1591,26 +1588,24 @@ impl SqlExecutor {
             ]);
         };
 
-        for (index_meta, entry) in self.db.indexes_with_catalog_entries() {
-            let schema = entry.map_or(&index_meta.schema, |entry| &entry.schema);
-            if is_owned(schema, &index_meta.table_name) {
-                // Add one row per column in the index
-                for (seq, col) in index_meta.columns.iter().enumerate() {
-                    push_row(
-                        &index_meta.index_name,
-                        kind_of(entry),
-                        index_meta.unique,
-                        seq,
-                        col.expect_column_name(),
-                    );
-                }
+        for (index_meta, entry) in self.db.indexes_on_table(&owner, &table_name) {
+            // Add one row per key part in the index
+            for (seq, col) in index_meta.columns.iter().enumerate() {
+                push_row(
+                    &index_meta.index_name,
+                    kind_of(entry),
+                    index_meta.unique,
+                    seq,
+                    &display::key_part_label(col),
+                );
             }
         }
 
         // Spatial indexes live outside the B-tree index manager, so they were
         // missing from this listing altogether.
         for meta in self.db.iter_spatial_index_metadata() {
-            if is_owned(&meta.schema, &meta.table_name) {
+            if meta.schema.eq_ignore_ascii_case(&owner) && bare_name(&meta.table_name) == table_name
+            {
                 let entry = self
                     .db
                     .catalog
@@ -1890,7 +1885,7 @@ impl SqlExecutor {
         // costs nothing and removes the latent trap.
         let regular = loaded.list_indexes().into_iter().filter_map(|index_key| {
             let storage_meta = loaded.get_index(&index_key)?;
-            if storage_meta.is_constraint_generated() {
+            if loaded.is_constraint_generated_index(storage_meta) {
                 return None;
             }
             let catalog_meta = loaded.catalog.find_index_by_name(&storage_meta.index_name)?;

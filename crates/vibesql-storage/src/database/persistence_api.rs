@@ -507,6 +507,72 @@ impl Database {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
     }
 
+    /// Whether a table constraint generated this index, so reloading the
+    /// `CREATE TABLE` recreates it and writers must not dump it.
+    ///
+    /// `sqlite_autoindex_` is a reserved prefix. The WITHOUT ROWID prefix is
+    /// not, so that one also requires the index to be the owning table's
+    /// primary key. The table name inside it is not checked: `RENAME TO`
+    /// keeps the original one.
+    pub fn is_constraint_generated_index(&self, index: &IndexMetadata) -> bool {
+        let lower = index.index_name.to_lowercase();
+        if lower.starts_with("sqlite_autoindex_") {
+            return true;
+        }
+        if !lower.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
+            || !index.unique
+            || index.is_partial()
+        {
+            return false;
+        }
+        let bare = index.table_name.rsplit('.').next().unwrap_or(&index.table_name);
+        let table = self.catalog.get_table(&format!("{}.{}", index.schema, bare));
+        table
+            .filter(|table| table.without_rowid)
+            .and_then(|table| table.primary_key.as_ref())
+            .is_some_and(|key| {
+                key.len() == index.columns.len()
+                    && key.iter().zip(&index.columns).all(|(column, part)| {
+                        part.column_name().is_some_and(|name| name.eq_ignore_ascii_case(column))
+                    })
+            })
+    }
+
+    /// The indexes defined on the table `schema.table`, with their catalog
+    /// definitions. `schema` must already be resolved.
+    pub fn indexes_on_table<'a>(
+        &'a self,
+        schema: &'a str,
+        table: &'a str,
+    ) -> impl Iterator<Item = (&'a IndexMetadata, Option<&'a vibesql_catalog::IndexMetadata>)> {
+        self.indexes_with_catalog_entries().filter(move |(metadata, entry)| {
+            let owner = entry.map_or(&metadata.schema, |entry| &entry.schema);
+            owner.eq_ignore_ascii_case(schema) && same_bare_name(&metadata.table_name, table)
+        })
+    }
+
+    /// Whether `column_name` of the table `table_name` resolves to is a key
+    /// column of a B-tree, vector or spatial index. Expression key parts have
+    /// no column name and do not count.
+    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
+        let Some(schema) = self.catalog.resolve_table_schema_name(table_name) else {
+            return false;
+        };
+        let owns = |owner: &str, table: &str| {
+            owner.eq_ignore_ascii_case(&schema) && same_bare_name(table, table_name)
+        };
+        self.indexes_with_vector_metadata().any(|(_, metadata, vector)| {
+            let owner = vector.map_or(&metadata.schema, |entry| &entry.schema);
+            owns(owner, &metadata.table_name)
+                && metadata.columns.iter().any(|part| {
+                    part.column_name().is_some_and(|name| name.eq_ignore_ascii_case(column_name))
+                })
+        }) || self.iter_spatial_index_metadata().any(|metadata| {
+            owns(&metadata.schema, &metadata.table_name)
+                && metadata.column_name.eq_ignore_ascii_case(column_name)
+        })
+    }
+
     /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
     /// exported image of the database, as `(storage key, metadata)` in
     /// creation order.
@@ -537,39 +603,44 @@ impl Database {
     }
 
     /// The persistent user indexes under names that stay distinct in a flat
-    /// namespace (JSON and SQLite export). A `main` index keeps its declared
-    /// name; an index of another schema does too unless that name is taken,
-    /// in which case it is prefixed with its schema.
+    /// namespace (JSON and SQLite export), which tables and views share. An
+    /// index keeps its declared name unless a table, a view or an earlier
+    /// index (`main` ones go first) has it, in which case it is prefixed with
+    /// its schema. The result is in creation order.
     pub fn persistable_indexes_with_export_names(&self) -> Vec<(String, &IndexMetadata)> {
         let indexes: Vec<&IndexMetadata> = self
             .persistable_indexes()
             .map(|(_, metadata)| metadata)
-            .filter(|metadata| !metadata.is_constraint_generated())
+            .filter(|metadata| !self.is_constraint_generated_index(metadata))
             .collect();
         let is_main = |metadata: &IndexMetadata| {
             metadata.schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
         };
-        let mut taken: std::collections::HashSet<String> = indexes
-            .iter()
-            .filter(|metadata| is_main(metadata))
-            .map(|metadata| metadata.index_name.to_lowercase())
-            .collect();
-        indexes
+        let mut taken: std::collections::HashSet<String> = self
+            .catalog
+            .list_all_tables()
             .into_iter()
-            .map(|metadata| {
-                let mut name = metadata.index_name.clone();
-                if !is_main(metadata) && !taken.insert(name.to_lowercase()) {
-                    let qualified = format!("{}.{}", metadata.schema, metadata.index_name);
-                    name = qualified.clone();
-                    let mut suffix = 1;
-                    while !taken.insert(name.to_lowercase()) {
-                        suffix += 1;
-                        name = format!("{qualified}_{suffix}");
-                    }
+            .chain(self.catalog.list_views())
+            .map(|name| name.rsplit('.').next().unwrap_or(&name).to_lowercase())
+            .collect();
+        let mut names = vec![String::new(); indexes.len()];
+        let mut order: Vec<usize> = (0..indexes.len()).collect();
+        order.sort_by_key(|&position| !is_main(indexes[position]));
+        for position in order {
+            let metadata = indexes[position];
+            let mut name = metadata.index_name.clone();
+            if !taken.insert(name.to_lowercase()) {
+                let qualified = format!("{}.{}", metadata.schema, metadata.index_name);
+                name = qualified.clone();
+                let mut suffix = 1;
+                while !taken.insert(name.to_lowercase()) {
+                    suffix += 1;
+                    name = format!("{qualified}_{suffix}");
                 }
-                (name, metadata)
-            })
-            .collect()
+            }
+            names[position] = name;
+        }
+        names.into_iter().zip(indexes).collect()
     }
 
     /// Every index with its catalog definition. A vector body's storage tag is
@@ -785,4 +856,10 @@ fn checked_wal_entry_len(entry_len: usize, max_entry_size: usize) -> Result<(), 
     crate::wal::writer::checked_entry_len(entry_len, max_entry_size).map(|_| ()).map_err(|e| {
         StorageError::Other(format!("cannot log the change for crash recovery: {}", e))
     })
+}
+
+/// Case-insensitive table-name comparison that ignores schema qualifiers.
+fn same_bare_name(left: &str, right: &str) -> bool {
+    let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
+    bare(left) == bare(right)
 }

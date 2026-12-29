@@ -1176,41 +1176,6 @@ impl Operations {
         self.index_manager.list_indexes_for_table(table_name)
     }
 
-    /// Check if a column has any user-defined index (B-tree or spatial)
-    /// Note: Expression indexes are NOT checked here - they don't have named columns
-    #[inline]
-    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
-        let normalized_table = table_name.to_lowercase();
-        let normalized_column = column_name.to_lowercase();
-
-        // Check B-tree indexes
-        for metadata in self.index_manager.iter_index_metadata() {
-            if metadata.table_name.to_lowercase() == normalized_table {
-                for col in &metadata.columns {
-                    // Use column_name() instead of expect_column_name() to handle
-                    // expression indexes gracefully - they return None for column_name
-                    if let Some(col_name) = col.column_name() {
-                        if col_name.to_lowercase() == normalized_column {
-                            return true;
-                        }
-                    }
-                    // Skip expression indexes - they don't have named columns
-                }
-            }
-        }
-
-        // Check spatial indexes
-        for (metadata, _) in self.spatial_indexes.values() {
-            if metadata.table_name.to_lowercase() == normalized_table
-                && metadata.column_name.to_lowercase() == normalized_column
-            {
-                return true;
-            }
-        }
-
-        false
-    }
-
     // ========================================================================
     // Spatial Index Methods
     // ========================================================================

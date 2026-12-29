@@ -4409,3 +4409,87 @@ fn test_show_index_is_scoped_to_the_owning_schema() {
         assert_eq!(result.rows[0][4].as_deref(), Some(column), "{sql}");
     }
 }
+
+/// SQLite puts tables, indexes and views in one namespace (issue #6962).
+#[test]
+fn test_sqlite_export_index_names_avoid_tables_and_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.db.catalog.create_schema("proj".to_string()).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            "CREATE TABLE proj.pt(y INTEGER)",
+            "CREATE UNIQUE INDEX SaMe ON proj.pt(y)",
+            "CREATE UNIQUE INDEX Seen ON proj.pt(y)",
+            "CREATE TABLE same(x INTEGER)",
+            "CREATE VIEW seen AS SELECT x FROM same",
+        ],
+    );
+
+    let sqlite_path = dir.path().join("dump.db");
+    let result = crate::sqlite_io::export_sqlite(&ex.db, &sqlite_path).unwrap();
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let count: i64 = rusqlite::Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+             ('same', 'seen', 'proj.SaMe', 'proj.Seen')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+/// The WITHOUT ROWID prefix is not reserved: only the primary key's own index
+/// is constraint-generated.
+#[test]
+fn test_user_index_with_without_rowid_prefix_is_dumped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            "CREATE TABLE pt(y INTEGER)",
+            "CREATE UNIQUE INDEX _withoutrowidinternalpk_customer ON pt(y)",
+            "CREATE TABLE wr(k INTEGER, v INTEGER, PRIMARY KEY(k)) WITHOUT ROWID",
+            "CREATE UNIQUE INDEX _withoutrowidinternalpk_v ON wr(v)",
+            "ALTER TABLE wr RENAME TO renamed",
+        ],
+    );
+
+    let dump_path = dir.path().join("dump.sql");
+    ex.db.save_sql_dump(&dump_path).unwrap();
+    let dump = std::fs::read_to_string(&dump_path).unwrap();
+    assert!(dump.contains("_withoutrowidinternalpk_customer"), "{dump}");
+    assert!(dump.contains("_withoutrowidinternalpk_v"), "{dump}");
+    assert!(!dump.contains("_withoutrowidinternalpk_wr"), "{dump}");
+}
+
+#[test]
+fn test_listings_of_namesake_expression_and_table_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.execute(&format!("ATTACH '{}' AS aux", dir.path().join("a.vbsql").display())).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            "CREATE TABLE m_t(x INTEGER, y INTEGER)",
+            "CREATE TABLE aux.m_t(x INTEGER, y INTEGER)",
+            "CREATE INDEX same ON m_t(abs(x))",
+            "CREATE INDEX same ON aux.m_t(y)",
+        ],
+    );
+
+    let result = ex.execute("SHOW INDEX FROM m_t").unwrap();
+    assert_eq!(result.row_count, 1, "{:?}", result.rows);
+    assert!(result.rows[0][4].as_deref().unwrap().to_lowercase().contains("abs"));
+    ex.list_indexes().unwrap();
+    ex.describe_table("m_t").unwrap();
+
+    let on_main: Vec<_> = ex.db.indexes_on_table("main", "M_T").collect();
+    assert_eq!(on_main.len(), 1);
+    assert!(!ex.db.has_index_on_column("m_t", "y"));
+    assert!(ex.db.has_index_on_column("aux.m_t", "y"));
+}

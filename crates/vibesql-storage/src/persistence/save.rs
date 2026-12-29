@@ -220,7 +220,7 @@ impl Database {
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
-            if metadata.is_constraint_generated() {
+            if self.is_constraint_generated_index(metadata) {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
@@ -849,7 +849,7 @@ impl Database {
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
             // Use the unqualified name. The storage key includes the schema
             // prefix (e.g. `aux.sqlite_autoindex_t_1`).
-            if metadata.is_constraint_generated() {
+            if self.is_constraint_generated_index(metadata) {
                 continue;
             }
 
