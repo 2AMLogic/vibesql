@@ -156,6 +156,7 @@ pub(crate) fn check_deferred_fk_violations(
     };
 
     for violation in pending {
+        let (_scope, _) = crate::foreign_key_check::scope_fk_tables(db, &violation.child_table);
         let child_schema = match db.catalog.get_table(&violation.child_table) {
             Some(s) => s,
             None => {
@@ -417,6 +418,7 @@ pub fn live_deferred_fk_violation_count(db: &Database) -> usize {
 
     let mut live = 0usize;
     for violation in pending {
+        let (_scope, _) = crate::foreign_key_check::scope_fk_tables(db, &violation.child_table);
         let child_schema = match db.catalog.get_table(&violation.child_table) {
             Some(s) => s,
             None => continue, // child table dropped — violation no longer applies

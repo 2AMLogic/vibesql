@@ -518,6 +518,16 @@ impl super::Catalog {
         self.get_table(name).is_some()
     }
 
+    /// The table's owner-qualified key, shared by index and cache maintenance
+    /// and by references retained beyond a statement's name-resolution scope.
+    pub fn qualified_table_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        let Some(owner) = self.resolve_table_schema_name(name) else {
+            return std::borrow::Cow::Borrowed(name);
+        };
+        let table = name.split_once('.').map_or(name, |(_, table)| table);
+        std::borrow::Cow::Owned(format!("{}.{}", owner.to_lowercase(), table))
+    }
+
     /// Resolve the internal schema name that an unqualified table resolves to.
     ///
     /// Follows SQLite name-resolution order for unqualified identifiers: the

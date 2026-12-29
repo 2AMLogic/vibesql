@@ -32,6 +32,43 @@ use crate::{
     sqlite_schema::is_sqlite_schema_table_ref,
 };
 
+/// A conflict arm has already selected one physical row. Reuse UPDATE's
+/// constraint, trigger, FK and index handling, and give INSERT the NEW row
+/// image for RETURNING (an AFTER trigger may already have changed storage).
+pub(super) struct ConflictRow {
+    index: usize,
+    row: Row,
+}
+
+pub(crate) fn apply_conflict_update(
+    database: &mut Database,
+    table_name: &str,
+    schema: &vibesql_catalog::TableSchema,
+    index: usize,
+    row: Row,
+    assignments: Vec<vibesql_ast::Assignment>,
+) -> Result<Option<Row>, ExecutorError> {
+    let stmt = UpdateStmt {
+        table_name: table_name.to_owned(),
+        assignments,
+        quoted: false,
+        with_clause: None,
+        alias: None,
+        index_hint: None,
+        from_clause: None,
+        where_clause: None,
+        order_by: None,
+        limit: None,
+        offset: None,
+        conflict_clause: None,
+        returning: None,
+    };
+    let mut target = ConflictRow { index, row };
+    let (count, _) =
+        execute_internal(&stmt, database, Some(schema), None, None, Some(&mut target))?;
+    Ok((count > 0).then_some(target.row))
+}
+
 /// Internal implementation supporting both schema caching, procedural context, and trigger
 /// context
 ///
@@ -43,6 +80,7 @@ pub(super) fn execute_internal(
     schema: Option<&vibesql_catalog::TableSchema>,
     procedural_context: Option<&crate::procedural::ExecutionContext>,
     trigger_context: Option<&crate::trigger_execution::TriggerContext>,
+    conflict: Option<&mut ConflictRow>,
 ) -> Result<(usize, Option<crate::select::SelectResult>), ExecutorError> {
     // Check if target is sqlite_master/sqlite_schema. Read-only by default;
     // under PRAGMA writable_schema=ON, a supported subset of UPDATEs rewrites
@@ -98,9 +136,8 @@ pub(super) fn execute_internal(
     };
     let schema = &schema_owned;
 
-    // Use canonical table name from schema for all storage operations
-    // This ensures case-sensitive tables (quoted identifiers) are accessed correctly
-    let table_name = &schema_owned.name;
+    // Retain the target qualifier for row and index lookups.
+    let table_name = table_id.canonical();
 
     // Prepare-time scalar-subquery arity validation (#6046). SQLite rejects a
     // multi-column subquery used where a single value is required at prepare
@@ -150,7 +187,7 @@ pub(super) fn execute_internal(
     // STATEMENT-level triggers only fire at the top level (not within another
     // trigger's body), matching the INSERT path's `trigger_context.is_none()`
     // gate on statement triggers.
-    let fire_statement_triggers = has_triggers && trigger_context.is_none();
+    let fire_statement_triggers = has_triggers && trigger_context.is_none() && conflict.is_none();
 
     // Resolve trigger WHEN clauses at statement-prepare time (SQLite semantics).
     // A trigger `WHEN nosuchcol` must error `no such column: nosuchcol` even when
@@ -193,7 +230,7 @@ pub(super) fn execute_internal(
         // so it would wrongly raise a PK/UNIQUE violation (issue #5490).
         && stmt.conflict_clause.is_none()
     {
-        if let Some(result) = fast_path::try_fast_path_update(stmt, database, schema)? {
+        if let Some(result) = fast_path::try_fast_path_update(stmt, database, schema, table_name)? {
             // Invalidate columnar cache after fast path update
             if result > 0 {
                 database.invalidate_columnar_cache(table_name);
@@ -314,9 +351,16 @@ pub(super) fn execute_internal(
     // row selection so the WHERE-clause scan + PK fast path honor
     // visibility. Off-state collapses to the pre-MVCC live-row filter.
     let snapshot = crate::mvcc::read_snapshot(database);
-    let row_selector = RowSelector::new(schema);
-    let mut candidate_rows =
-        row_selector.select_rows(table, &stmt.where_clause, &mut evaluator, &snapshot)?;
+    let mut candidate_rows = if let Some(target) = conflict.as_ref() {
+        vec![(target.index, target.row.clone())]
+    } else {
+        RowSelector::new(schema).select_rows(
+            table,
+            &stmt.where_clause,
+            &mut evaluator,
+            &snapshot,
+        )?
+    };
 
     // Apply ORDER BY sorting and LIMIT/OFFSET (SQLite extension for UPDATE).
     // Mirrors the DELETE ... ORDER BY ... LIMIT path: when LIMIT (and optionally
@@ -493,7 +537,7 @@ pub(super) fn execute_internal(
 
             // For IGNORE: try validation and skip row on any constraint violation
             let validation_result =
-                constraint_validator.validate_row(table, table_name, row_index, &new_row, &row);
+                constraint_validator.validate_row(table, &schema.name, row_index, &new_row, &row);
             if let Err(e) = validation_result {
                 // Non-deterministic date/time use in a CHECK constraint is a
                 // statement-level error, not an ignorable conflict (issue #5324).
@@ -536,7 +580,6 @@ pub(super) fn execute_internal(
             // since conflicting rows will be deleted
             validate_non_uniqueness_constraints(
                 schema,
-                table_name,
                 &new_row,
                 database.ignore_check_constraints(),
             )?;
@@ -570,7 +613,8 @@ pub(super) fn execute_internal(
             // and discarding everything via `?`. PK/UNIQUE conflicts are handled
             // afterward by `truncate_updates_for_or_fail`, which can also cut the
             // list shorter than this loop does.
-            if let Err(e) = constraint_validator.validate_row_skip_uniqueness(table_name, &new_row)
+            if let Err(e) =
+                constraint_validator.validate_row_skip_uniqueness(&schema.name, &new_row)
             {
                 fail_error = Some(e);
                 break;
@@ -595,7 +639,7 @@ pub(super) fn execute_internal(
             // (see validate_post_statement_uniqueness below). This matches SQLite's
             // deferred UNIQUE semantics — e.g. `UPDATE p SET a = a - 1` must succeed
             // even when intermediate states transiently duplicate keys (issue #5137).
-            constraint_validator.validate_row_skip_uniqueness(table_name, &new_row)?;
+            constraint_validator.validate_row_skip_uniqueness(&schema.name, &new_row)?;
 
             // Reject non-deterministic date/time uses in index expressions /
             // partial-index predicates for the updated row (evaluation-time,
@@ -668,6 +712,17 @@ pub(super) fn execute_internal(
             if fail_error.is_none() {
                 validate_rowid_relocation(&updates, schema, table_for_check)?;
             }
+        }
+    } else if conflict.is_some() {
+        // Upserts check every unique candidate, including partial and expression indexes.
+        for u in &updates {
+            crate::insert::validate_upsert_uniqueness(
+                database,
+                table_name,
+                schema,
+                u.row_index,
+                &u.new_row,
+            )?;
         }
     } else if !use_replace && !use_ignore {
         // Cross-update uniqueness validation: check if multiple updates would produce
@@ -776,8 +831,8 @@ pub(super) fn execute_internal(
                 // physical index stays valid until every conflict row is
                 // processed. If an ancestor statement already owns the iteration
                 // guard for this table, defer our compaction to it.
-                let defer_compaction = crate::compaction_guard::is_iterating(table_name);
-                let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+                let defer_compaction = crate::compaction_guard::is_iterating(&schema.name);
+                let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
 
                 // Phase 1c (Issue #5150 / #5136): capture the active txn id
                 // before any mutable borrow so we can stamp xmax on the
@@ -980,8 +1035,9 @@ pub(super) fn execute_internal(
     if !updates.is_empty() {
         for u in &updates {
             let touches_key = u.updates_pk
-                || crate::foreign_key_check::changed_columns_touch_any_key(
+                || crate::foreign_key_check::changed_columns_touch_key_in_table(
                     database,
+                    table_name,
                     schema,
                     &u.changed_columns.iter().copied().collect::<Vec<_>>(),
                 );
@@ -1062,7 +1118,7 @@ pub(super) fn execute_internal(
         // Register this table as under interleaved iteration so a nested DELETE
         // on it (fired by a row trigger below) defers compaction — compacting
         // would shift our not-yet-processed physical row indices (#5486).
-        let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+        let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
         for u in &mut updates {
             // BEFORE(R): a RAISE(IGNORE) drops this row entirely.
             let before_outcome = crate::TriggerFirer::execute_before_triggers(
@@ -1326,6 +1382,11 @@ pub(super) fn execute_internal(
         return Err(e);
     }
 
+    if let Some(target) = conflict {
+        if let Some(applied) = updates.pop() {
+            target.row = applied.new_row;
+        }
+    }
     Ok((update_count, returning))
 }
 
@@ -1373,7 +1434,6 @@ fn remap_update_indices_after_compaction(
 /// This skips PK and UNIQUE validation since conflicting rows will be deleted
 fn validate_non_uniqueness_constraints(
     schema: &vibesql_catalog::TableSchema,
-    table_name: &str,
     new_row: &Row,
     ignore_check_constraints: bool,
 ) -> Result<(), ExecutorError> {
@@ -1386,7 +1446,7 @@ fn validate_non_uniqueness_constraints(
             // SQLite-compatible format: "NOT NULL constraint failed: <table>.<column>"
             return Err(ExecutorError::SqliteCompatError(format!(
                 "NOT NULL constraint failed: {}.{}",
-                table_name, col.name
+                schema.name, col.name
             )));
         }
     }
@@ -2099,7 +2159,7 @@ fn execute_update_from(
             // Per-row: try full validation including PK/UNIQUE; skip on violation.
             let validation_result = constraint_validator.validate_row(
                 table,
-                table_name,
+                &schema.name,
                 u.row_index,
                 &u.new_row,
                 &u.old_row,
@@ -2169,7 +2229,6 @@ fn execute_update_from(
                 // resolved by deletion).
                 validate_non_uniqueness_constraints(
                     schema,
-                    table_name,
                     &u.new_row,
                     database.ignore_check_constraints(),
                 )?;
@@ -2364,7 +2423,7 @@ fn execute_update_from(
     } else {
         // Default: per-row NOT NULL/CHECK; PK/UNIQUE deferred to post-statement pass.
         for u in &updates {
-            constraint_validator.validate_row_skip_uniqueness(table_name, &u.new_row)?;
+            constraint_validator.validate_row_skip_uniqueness(&schema.name, &u.new_row)?;
 
             // Reject non-deterministic date/time uses in index expressions /
             // partial-index predicates (evaluation-time, SQLite semantics).
@@ -2453,8 +2512,9 @@ fn execute_update_from(
     // table rather than its PRIMARY KEY.
     for u in &updates {
         let touches_key = u.updates_pk
-            || crate::foreign_key_check::changed_columns_touch_any_key(
+            || crate::foreign_key_check::changed_columns_touch_key_in_table(
                 database,
+                table_name,
                 schema,
                 &u.changed_columns.iter().copied().collect::<Vec<_>>(),
             );
@@ -2485,7 +2545,7 @@ fn execute_update_from(
     if has_triggers {
         // See the matching note in `execute_internal` — defer nested-DELETE
         // compaction of this table while we iterate its physical indices.
-        let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+        let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
         for u in &updates {
             let before_outcome = crate::TriggerFirer::execute_before_triggers(
                 database,
