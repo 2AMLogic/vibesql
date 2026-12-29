@@ -97,7 +97,8 @@ fn legacy_off_default_rewrites_trigger_view_and_fk() {
 }
 
 /// `legacy_alter_table=ON`, `foreign_keys=OFF`: view and FK rewrites are
-/// suppressed — those objects keep naming the table `t1` verbatim (SQLite's legacy pre-3.25.0 `ALTER TABLE RENAME` behavior).
+/// suppressed — those objects keep naming the table `t1` verbatim (SQLite's legacy pre-3.25.0
+/// `ALTER TABLE RENAME` behavior).
 #[test]
 fn legacy_on_foreign_keys_off_suppresses_trigger_view_and_fk() {
     let mut db = Database::new();
