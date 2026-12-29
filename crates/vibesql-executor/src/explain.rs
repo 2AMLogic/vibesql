@@ -18,7 +18,7 @@ use vibesql_ast::{
     pretty_print::ToSql, DeleteStmt, ExplainFormat, ExplainStmt, Expression, FromClause,
     SelectItem, SelectStmt, Statement, UpdateStmt, WhereClause,
 };
-use vibesql_storage::Database;
+use vibesql_storage::{index_display_name, Database};
 
 use crate::{
     errors::ExecutorError,
@@ -185,7 +185,7 @@ impl PlanNode {
     }
 
     fn with_index_name(mut self, index_name: &str) -> Self {
-        self.index_name = Some(index_name.to_string());
+        self.index_name = Some(index_display_name(index_name).to_string());
         self
     }
 
@@ -2954,8 +2954,10 @@ impl ExplainExecutor {
         // pick if the hint doesn't resolve (defensive; should not happen —
         // `validate_index_hints` runs before EXPLAIN reaches here).
         let forced_index_info = match index_hint {
-            Some(vibesql_ast::IndexHint::IndexedBy(index_name)) => {
-                if let Some(info) = Self::forced_index_info(index_name, database) {
+            Some(vibesql_ast::IndexHint::IndexedBy(hint)) => {
+                let forced = crate::select::indexed_by_reference(database, table_name, hint)
+                    .and_then(|name| Self::forced_index_info(&name, database));
+                if let Some(info) = forced {
                     // Same partial-index guard as the runtime forcing in
                     // `select_index_scan_method` (issue #6405): a forced
                     // partial index whose predicate the query WHERE doesn't
@@ -2964,7 +2966,7 @@ impl ExplainExecutor {
                     // plan for it.
                     if !crate::optimizer::predicate_implication::partial_index_usable(
                         database,
-                        index_name,
+                        &info.0,
                         where_clause.as_ref(),
                     ) {
                         return Err(ExecutorError::Other("no query solution".to_string()));
@@ -3010,7 +3012,9 @@ impl ExplainExecutor {
                 .with_object(table_name)
                 .with_scan_type(ScanType::Search)
                 .with_index_name(&skip_plan.index_name);
-            skip_node.details.push(format!("USING INDEX {} ", skip_plan.index_name));
+            skip_node
+                .details
+                .push(format!("USING INDEX {} ", index_display_name(&skip_plan.index_name)));
             skip_node.details.push(format!(
                 "Skip columns: {} (cardinality: {})",
                 skip_info.prefix_columns.join(", "),
@@ -3067,7 +3071,7 @@ impl ExplainExecutor {
             // matching sqlite3 (#5371). SEARCH paths carry covering via
             // `ScanType::CoveringIndex` instead.
             idx_node.index_covering = is_covering;
-            idx_node.details.push(format!("USING INDEX {} ", index_name));
+            idx_node.details.push(format!("USING INDEX {} ", index_display_name(&index_name)));
 
             // Extract predicates from WHERE clause for SQLite EQP format
             if let Some(where_expr) = where_clause {

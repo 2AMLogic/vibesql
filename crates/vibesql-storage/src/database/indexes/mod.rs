@@ -39,7 +39,7 @@ mod value_normalization;
 pub use hnsw::HnswIndex;
 pub use index_manager::IndexManager;
 pub(crate) use index_metadata::table_identity_matches;
-pub use index_metadata::{IndexData, IndexMetadata};
+pub use index_metadata::{index_display_name, IndexData, IndexMetadata};
 pub use ivfflat::IVFFlatIndex;
 pub use streaming::OwnedStreamingRangeScan;
 // Key normalization used when storing/looking up index keys. Exported so the

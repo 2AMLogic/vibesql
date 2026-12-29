@@ -217,3 +217,34 @@ fn same_index_name_in_another_schema_is_not_read_through_a_main_table() {
     assert_eq!(ints(&db, "SELECT x FROM o WHERE x=1"), [1]);
     assert_eq!(ints(&db, "SELECT x FROM aux.a WHERE x=7"), [7]);
 }
+
+#[test]
+fn qualified_insert_after_delete_indexes_the_appended_row_in_main() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE o(x INTEGER)",
+            "CREATE UNIQUE INDEX main.same ON o(x)",
+            "INSERT INTO o VALUES(1),(2),(3),(4)",
+            "DELETE FROM o WHERE x=1",
+        ],
+    );
+    let table = db.get_table("main.o").unwrap();
+    assert_eq!((table.row_count(), table.physical_row_count()), (3, 4));
+
+    run_all(
+        &mut db,
+        &[
+            "CREATE TEMP TABLE o(y INTEGER)",
+            "CREATE UNIQUE INDEX temp.same ON o(y)",
+            "INSERT INTO temp.o VALUES(5)",
+            "INSERT INTO main.o VALUES(5)",
+            "INSERT INTO main.o VALUES(6),(7)",
+        ],
+    );
+    assert!(db.has_index_on_column("main.o", "x"));
+    assert_unique_violation(&mut db, "INSERT INTO main.o VALUES(5)");
+    assert_eq!(ints(&db, "SELECT x FROM main.o INDEXED BY same WHERE x>=5"), [5, 6, 7]);
+    assert_eq!(ints(&db, "SELECT y FROM temp.o INDEXED BY same WHERE y>=5"), [5]);
+}

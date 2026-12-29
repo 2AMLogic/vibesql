@@ -576,7 +576,7 @@ impl Database {
         table_name: &str,
     ) -> Vec<(super::indexes::IndexMetadata, super::indexes::IndexData)> {
         self.snapshot_operations_for_mutation();
-        self.operations.take_indexes_for_table(table_name)
+        self.operations.take_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Reattach indexes previously detached by [`Self::take_indexes_for_table`]
@@ -614,6 +614,23 @@ impl Database {
     // ============================================================================
     // Partial Index Methods
     // ============================================================================
+
+    /// The partial-index predicate of the index that `index_name` resolves to,
+    /// or `None` if it indexes every row.
+    ///
+    /// Falls back to the catalog definition in the index's own schema, never a
+    /// lookup by name alone, which can return a same-named index's predicate
+    /// (issue #6979).
+    pub fn index_predicate(&self, index_name: &str) -> Option<&vibesql_ast::Expression> {
+        let index = self.get_index(index_name)?;
+        if let Some(predicate) = index.where_clause.as_deref() {
+            return Some(predicate);
+        }
+        self.catalog
+            .get_index(&format!("{}.{}", index.schema, index.table_name), &index.index_name)?
+            .where_clause
+            .as_deref()
+    }
 
     /// Maintain partial indexes after inserting a row.
     ///
@@ -1045,7 +1062,7 @@ impl Database {
     /// Drop all spatial indexes associated with a table (CASCADE behavior)
     pub fn drop_spatial_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
         self.snapshot_operations_for_mutation();
-        self.operations.drop_spatial_indexes_for_table(table_name)
+        self.operations.drop_spatial_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Metadata of every spatial index, one entry per physical index, with no

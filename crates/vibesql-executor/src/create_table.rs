@@ -780,7 +780,7 @@ impl CreateTableExecutor {
         result?;
 
         // Auto-create indexes for PRIMARY KEY and UNIQUE constraints
-        Self::create_implicit_indexes(database, &table_name, &table_schema)?;
+        Self::create_implicit_indexes(database, &schema_name, &table_name, &table_schema)?;
 
         // Lazily create the real `sqlite_sequence` table (issue #6173) the
         // first time an AUTOINCREMENT table exists in this schema. Runs AFTER
@@ -817,9 +817,16 @@ impl CreateTableExecutor {
     /// to enable efficient query optimization. This function replicates that behavior.
     fn create_implicit_indexes(
         database: &mut Database,
+        schema_name: &str,
         table_name: &str,
         table_schema: &TableSchema,
     ) -> Result<(), ExecutorError> {
+        // Build each physical index against the table just created. A bare name
+        // would resolve temp-shadows-main and could tag (and fill) the index
+        // from a same-named TEMP table, so DROP/RENAME would later treat it as
+        // that table's index (#6974).
+        let qualified_table_name = format!("{schema_name}.{table_name}");
+
         // Counter for SQLite-compatible auto-index naming: sqlite_autoindex_<table>_<n>
         let mut autoindex_counter = 1;
 
@@ -876,7 +883,13 @@ impl CreateTableExecutor {
 
                 // Create the actual B-tree index
                 database
-                    .create_index(index_name, table_name.to_string(), true, index_columns)
+                    .create_index_for_table(
+                        index_name,
+                        table_name.to_string(),
+                        &qualified_table_name,
+                        true,
+                        index_columns,
+                    )
                     .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
             }
         }
@@ -921,7 +934,13 @@ impl CreateTableExecutor {
 
             // Create the actual B-tree index
             database
-                .create_index(index_name, table_name.to_string(), true, index_columns)
+                .create_index_for_table(
+                    index_name,
+                    table_name.to_string(),
+                    &qualified_table_name,
+                    true,
+                    index_columns,
+                )
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
         }
 
