@@ -144,7 +144,12 @@ fn execute_statement_for_load(
         vibesql_ast::Statement::CreateRole(role_stmt) => {
             RoleExecutor::execute_create_role(&role_stmt, db)?;
         }
-        vibesql_ast::Statement::Insert(insert_stmt) => {
+        vibesql_ast::Statement::Insert(mut insert_stmt) => {
+            if let vibesql_ast::InsertSource::Values(rows) = &mut insert_stmt.source {
+                for expr in rows.iter_mut().flatten() {
+                    decode_dump_vector(expr)?;
+                }
+            }
             InsertExecutor::execute(db, &insert_stmt)?;
         }
         vibesql_ast::Statement::Update(update_stmt) => {
@@ -157,6 +162,33 @@ fn execute_statement_for_load(
             )));
         }
     }
+    Ok(())
+}
+
+/// Restore the typed blob emitted by `save_sql_dump` before normal INSERT validation.
+fn decode_dump_vector(value: &mut vibesql_ast::Expression) -> Result<(), ExecutorError> {
+    use vibesql_ast::Expression;
+    use vibesql_types::SqlValue;
+
+    let Expression::Function { name, args, .. } = value else {
+        return Ok(());
+    };
+    if name.canonical() != "vibesql_dump_vector" {
+        return Ok(());
+    }
+    let [Expression::Literal(SqlValue::Blob(bytes))] = args.as_slice() else {
+        return Err(ExecutorError::Other("Expected a blob literal in vibesql_dump_vector".into()));
+    };
+    let (components, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(ExecutorError::Other(format!(
+            "Invalid vector dump literal: byte length {} must be a multiple of 4",
+            bytes.len()
+        )));
+    }
+    *value = Expression::Literal(SqlValue::Vector(
+        components.iter().copied().map(f32::from_le_bytes).collect(),
+    ));
     Ok(())
 }
 
@@ -200,6 +232,18 @@ INSERT INTO users VALUES (2, 'Bob');
         let table = db.get_table("USERS").unwrap();
         assert_eq!(table.row_count(), 2);
         // temp_file is automatically cleaned up on drop
+    }
+
+    #[test]
+    fn test_load_rejects_vector_with_invalid_byte_length() {
+        let dump = NamedTempFile::new().unwrap();
+        fs::write(
+            dump.path(),
+            "CREATE TABLE t(v VECTOR(2));\nINSERT INTO t VALUES (vibesql_dump_vector(x'FF'));",
+        )
+        .unwrap();
+        let err = load_sql_dump(dump.path()).unwrap_err();
+        assert!(err.to_string().contains("Invalid vector dump literal"), "{err}");
     }
 
     #[test]
