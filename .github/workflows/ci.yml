@@ -265,7 +265,10 @@ jobs:
           cache-key-suffix: ci
 
       - name: Run unit tests
-        run: cargo test --release --no-default-features --features parallel,spatial -- --skip run_sqllogictest_suite
+        run: |
+          # Catch lockfile changes made during cache setup as well as test resolution.
+          git diff --exit-code HEAD -- Cargo.lock
+          cargo test --locked --release --no-default-features --features parallel,spatial -- --skip run_sqllogictest_suite
 
   test-integration:
     runs-on: ubuntu-latest
