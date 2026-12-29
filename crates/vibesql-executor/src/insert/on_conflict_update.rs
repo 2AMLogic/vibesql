@@ -312,7 +312,7 @@ fn collect_unique_candidates(
             candidates.push(UniqueCandidate {
                 parts,
                 predicate: meta.where_clause.as_deref().cloned(),
-                index_name: Some(index_name.clone()),
+                index_name: Some(vibesql_storage::index_display_name(&index_name).to_string()),
             });
         }
     }
