@@ -2971,7 +2971,9 @@ impl ExplainExecutor {
                     ) {
                         return Err(ExecutorError::Other("no query solution".to_string()));
                     }
-                    Some(info)
+                    // Mirror the runtime's table-scan fallback for a
+                    // pending-rebuild index (#6915).
+                    (!database.is_index_pending_rebuild(&info.0)).then_some(info)
                 } else {
                     None
                 }

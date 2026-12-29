@@ -267,14 +267,15 @@ impl Database {
     /// Register a partial index (`CREATE INDEX ... WHERE predicate`) whose body
     /// cannot be built here because storage cannot evaluate the predicate.
     ///
-    /// Used by crash recovery (WAL replay of a `CreateIndex`, issue #6741),
-    /// which has no expression evaluator. The index metadata (including the
+    /// Used by checkpoint/snapshot loading (issue #6915) and by crash recovery
+    /// (WAL replay of a `CreateIndex`, issue #6741), neither of which has an
+    /// expression evaluator. The index metadata (including the
     /// predicate) is registered with an **empty body** and marked
     /// pending-rebuild — the same deferred-rebuild contract snapshot-reloaded
     /// expression indexes use (issue #5784): the planner declines a
     /// pending-rebuild index (falling back to a table scan), and the
     /// executor's `rebuild_pending_expression_indexes`, which every CLI open
-    /// path runs after recovery, evaluates the predicate (and any key
+    /// path runs after loading and recovery, evaluates the predicate (and any key
     /// expressions) over the live rows and populates the body.
     pub fn create_index_partial_deferred_for_table(
         &mut self,

@@ -747,10 +747,10 @@ impl IndexManager {
     }
 
     /// Attach (or clear) a partial-index WHERE clause on an existing
-    /// storage-side index. Used by persistence/recovery paths that
-    /// recreate indexes through the no-WHERE-clause path and then need to
-    /// graft the partial predicate on afterwards. Returns `true` if a
-    /// matching index was found and updated.
+    /// storage-side index. Returns `true` if a matching index was found and
+    /// updated. Persistence/recovery paths must not use this to recreate a
+    /// partial index; they register it with its predicate through
+    /// `Database::create_index_partial_deferred_for_table` (issue #6915).
     ///
     /// Note: this does NOT re-evaluate the predicate against existing rows
     /// — the index body is left untouched. Callers that need to ensure the
