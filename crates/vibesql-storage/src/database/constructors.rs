@@ -51,6 +51,7 @@ impl Clone for Database {
             table_access_signals: RwLock::new(HashMap::new()),
             // Clone does not inherit persistence engine - cloned databases are independent
             persistence_engine: None,
+            wal_image_size_limit: crate::wal::writer::MAX_WAL_ENTRY_SIZE,
             // Preserve table ID counter for consistency
             next_table_id: self.next_table_id,
             // Clone resets reserved rowids - each database instance tracks independently
@@ -81,6 +82,7 @@ impl Database {
             search_count: AtomicU64::new(0),
             table_access_signals: RwLock::new(HashMap::new()),
             persistence_engine: None,
+            wal_image_size_limit: crate::wal::writer::MAX_WAL_ENTRY_SIZE,
             next_table_id: 1,
             reserved_rowids: HashMap::new(),
         }
