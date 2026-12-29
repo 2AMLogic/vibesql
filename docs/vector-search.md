@@ -148,15 +148,24 @@ LIMIT 10;
 ### Hybrid Search (Vector + Full-Text)
 
 ```sql
--- Combine vector similarity with keyword matching
+-- Filter by keyword, then rank the matching documents by vector distance
 SELECT id, content,
-       vector_distance(embedding, $1) as vector_score,
-       MATCH(content) AGAINST('machine learning') as text_score
+       COSINE_DISTANCE(embedding, ?) AS distance
 FROM documents
 WHERE MATCH(content) AGAINST('machine learning')
-ORDER BY (vector_score * 0.7 + (1 - text_score) * 0.3)
+ORDER BY distance ASC, id ASC
 LIMIT 10;
 ```
+
+Bind the query embedding to `?` as a vector value (`SqlValue::Vector` in the Rust
+API); `COSINE_DISTANCE` does not accept a JSON string.
+
+`MATCH ... AGAINST` currently provides a Boolean keyword filter, not a
+relevance score: in the default natural-language mode, a row is kept if it
+contains any of the search terms (stopwords are ignored). Vector distance alone
+determines the ranking, and `id` breaks ties so that `LIMIT` is deterministic.
+`CREATE FULLTEXT INDEX` is unsupported. Ranked full-text search is planned in
+[#6775](https://github.com/2AMLogic/vibesql/issues/6775).
 
 ### Threshold-Based Search
 
