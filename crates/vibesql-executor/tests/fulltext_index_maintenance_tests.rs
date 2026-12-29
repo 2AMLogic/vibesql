@@ -10,7 +10,7 @@ use vibesql_executor::{
     AlterTableExecutor, BeginTransactionExecutor, CommitExecutor, CreateIndexExecutor,
     CreateTableExecutor, DeleteExecutor, DropTableExecutor, InsertExecutor,
     ReleaseSavepointExecutor, RollbackExecutor, RollbackToSavepointExecutor, SavepointExecutor,
-    TruncateTableExecutor, UpdateExecutor,
+    SchemaExecutor, TruncateTableExecutor, TypeExecutor, UpdateExecutor, ViewExecutor,
 };
 use vibesql_parser::Parser;
 use vibesql_storage::{database::indexes::fulltext::FulltextIndex, Database};
@@ -20,6 +20,11 @@ fn run(db: &mut Database, sql: &str) -> Result<(), String> {
     let stmt = Parser::parse_sql(sql).map_err(|e| format!("parse error: {e:?}"))?;
     let result = match stmt {
         Statement::CreateTable(s) => CreateTableExecutor::execute(&s, db).map(drop),
+        Statement::CreateSchema(s) => SchemaExecutor::execute_create_schema(&s, db).map(drop),
+        Statement::DropSchema(s) => SchemaExecutor::execute_drop_schema(&s, db).map(drop),
+        Statement::CreateType(s) => TypeExecutor::execute_create_type(&s, db).map(drop),
+        Statement::DropType(s) => TypeExecutor::execute_drop_type(&s, db).map(drop),
+        Statement::CreateView(s) => ViewExecutor::execute_create_view(&s, db).map(drop),
         Statement::CreateIndex(s) => CreateIndexExecutor::execute(&s, db).map(drop),
         Statement::Insert(s) => InsertExecutor::execute(db, &s).map(drop),
         Statement::Update(s) => UpdateExecutor::execute(&s, db).map(drop),
@@ -253,4 +258,157 @@ fn sql_index_ddl_does_not_collide_or_create_fulltext() {
     // And the other way round.
     ok(&mut db, "CREATE INDEX by_views ON docs (views)");
     assert!(db.create_fulltext_index("by_views", "docs", &["title"]).is_err());
+}
+
+#[test]
+fn dropping_a_schema_removes_only_its_own_rows_and_indexes() {
+    let mut db = setup();
+    ok(&mut db, "CREATE SCHEMA aux");
+    ok(&mut db, "CREATE TABLE aux.docs(title TEXT UNIQUE)");
+    ok(&mut db, "INSERT INTO aux.docs VALUES ('banana')");
+    db.create_fulltext_index("search", "aux.docs", &["title"]).unwrap();
+
+    assert!(run(&mut db, "DROP SCHEMA aux RESTRICT").is_err());
+    assert_eq!(db.lookup_fulltext_index("aux.search").unwrap().index().doc_freq("banana"), 1);
+    ok(&mut db, "BEGIN");
+    ok(&mut db, "DROP SCHEMA aux CASCADE");
+    assert!(db.get_table("aux.docs").is_none());
+    assert!(db.lookup_fulltext_index("aux.search").is_err());
+    assert_current(&db, "main.docs");
+    assert!(db.index_exists("main.sqlite_autoindex_docs_1"));
+    ok(&mut db, "ROLLBACK");
+    assert_eq!(db.lookup_fulltext_index("aux.search").unwrap().index().doc_freq("banana"), 1);
+    assert!(db.index_exists("aux.sqlite_autoindex_docs_1"));
+
+    ok(&mut db, "DROP SCHEMA aux CASCADE");
+    ok(&mut db, "CREATE SCHEMA aux");
+    ok(&mut db, "CREATE TABLE aux.docs(title TEXT UNIQUE)");
+    ok(&mut db, "INSERT INTO aux.docs VALUES ('kiwi')");
+    assert!(db.lookup_fulltext_index("aux.search").is_err());
+    assert!(db.list_fulltext_indexes_for_table("aux.docs").is_empty());
+    db.create_fulltext_index("search", "aux.docs", &["title"]).unwrap();
+    let index = db.lookup_fulltext_index("aux.search").unwrap();
+    assert_eq!(index.index().doc_freq("banana"), 0);
+    assert_eq!(index.index().doc_freq("kiwi"), 1);
+    assert_current(&db, "main.docs");
+}
+
+#[test]
+fn constraint_index_name_conflicts_are_atomic() {
+    let mut db = setup();
+    for name in ["SQLITE_autoindex_users_1", "_WithoutRowidInternalPk_users", "sqlite_sequence"] {
+        let error = db.create_fulltext_index(name, "docs", &["title"]).unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
+        assert!(!db.fulltext_index_exists_in_schema("main", name));
+    }
+    ok(&mut db, "CREATE TABLE users(email TEXT UNIQUE)");
+    assert!(db.index_exists("main.sqlite_autoindex_users_1"));
+
+    // A physical index registered via the storage API can predate the DDL.
+    // A collision on the *second* generated name must also leave no partial state.
+    ok(&mut db, "CREATE SCHEMA aux");
+    ok(&mut db, "CREATE TABLE aux.docs(x INTEGER)");
+    db.create_index(
+        "sqlite_autoindex_accounts_2".into(),
+        "aux.docs".into(),
+        false,
+        vec![vibesql_ast::IndexColumn::new_column("x".into(), vibesql_ast::OrderDirection::Asc)],
+    )
+    .unwrap();
+    assert!(run(&mut db, "CREATE TABLE aux.accounts(email TEXT UNIQUE, name TEXT UNIQUE)").is_err());
+    assert_eq!(db.catalog.get_current_schema(), "main");
+    assert!(!db.catalog.table_exists("aux.accounts"));
+    assert!(db.get_table("aux.accounts").is_none());
+    assert!(!db.index_name_exists_in_schema("aux", "sqlite_autoindex_accounts_1"));
+    assert!(!db.catalog.index_name_exists_in_schema("aux", "sqlite_autoindex_accounts_2"));
+    assert_eq!(db.get_index("aux.sqlite_autoindex_accounts_2").unwrap().table_name, "aux.docs");
+    ok(&mut db, "CREATE TABLE accounts(email TEXT UNIQUE, name TEXT UNIQUE)");
+}
+
+#[test]
+fn tables_views_and_renames_share_the_target_schemas_index_namespace() {
+    let mut db = setup();
+    for sql in [
+        "CREATE TABLE Search(x INTEGER)",
+        "CREATE TABLE IF NOT EXISTS Search AS SELECT title FROM docs",
+        "ALTER TABLE docs RENAME TO Search",
+        "CREATE VIEW Search AS SELECT title FROM docs",
+        "CREATE VIEW IF NOT EXISTS Search AS SELECT title FROM docs",
+    ] {
+        let error = run(&mut db, sql).unwrap_err();
+        assert!(error.contains("index"), "{sql}: {error}");
+        assert_current(&db, "main.docs");
+        assert!(!db.catalog.table_exists("main.search"));
+        assert!(!db.catalog.view_exists_in_schema("search", Some("main")));
+    }
+    ok(&mut db, "CREATE TEMP TABLE search(x INTEGER)");
+    ok(&mut db, "CREATE VIEW named_view AS SELECT title FROM main.docs");
+    assert!(db.create_fulltext_index("named_view", "main.docs", &["title"]).is_err());
+
+    ok(&mut db, "CREATE TEMP TABLE articles(title TEXT)");
+    ok(&mut db, "CREATE TEMP VIEW temp_view AS SELECT title FROM temp.articles");
+    assert!(db.create_fulltext_index("temp_view", "temp.articles", &["title"]).is_err());
+    db.create_fulltext_index("named_view", "temp.articles", &["title"]).unwrap();
+    assert!(db.fulltext_index_exists_in_schema("temp", "named_view"));
+    ok(&mut db, "CREATE SCHEMA aux");
+    ok(&mut db, "CREATE TABLE aux.articles(title TEXT)");
+    ok(&mut db, "ALTER TABLE aux.articles RENAME TO search");
+    assert!(db.catalog.table_exists("aux.search"));
+    assert_current(&db, "main.docs");
+}
+
+#[test]
+fn rename_keeps_index_name_reserved_in_each_schema() {
+    let mut db = setup();
+    ok(&mut db, "CREATE SCHEMA aux");
+    ok(&mut db, "CREATE TABLE aux.docs(title TEXT)");
+    ok(&mut db, "CREATE TABLE aux.occupied(body TEXT)");
+    ok(&mut db, "INSERT INTO aux.docs VALUES ('kiwi')");
+    db.create_fulltext_index("search", "aux.docs", &["title"]).unwrap();
+    db.create_fulltext_index("second", "aux.occupied", &["body"]).unwrap();
+
+    for target in ["occupied", "second"] {
+        assert!(run(&mut db, &format!("ALTER TABLE aux.docs RENAME TO {target}")).is_err());
+        assert_eq!(db.lookup_fulltext_index("aux.search").unwrap().metadata().table_name, "docs");
+        assert_eq!(
+            db.lookup_fulltext_index("aux.second").unwrap().metadata().table_name,
+            "occupied"
+        );
+    }
+    ok(&mut db, "ALTER TABLE aux.docs RENAME TO news");
+    let moved = db.lookup_fulltext_index("aux.search").unwrap();
+    assert_eq!(moved.metadata().table_name, "news");
+    assert_eq!(moved.index().doc_freq("kiwi"), 1);
+    assert_eq!(db.lookup_fulltext_index("aux.second").unwrap().metadata().table_name, "occupied");
+    assert_current(&db, "main.docs");
+
+    ok(&mut db, "CREATE TEMP TABLE articles(title TEXT)");
+    ok(&mut db, "ALTER TABLE docs RENAME TO articles");
+    assert_current(&db, "main.articles");
+    assert_eq!(db.get_table("temp.articles").unwrap().row_count(), 0);
+}
+
+#[test]
+fn unsupported_fulltext_precedes_if_not_exists() {
+    let mut db = setup();
+    for name in ["search", "sqlite_autoindex_docs_1", "unregistered"] {
+        let error =
+            run(&mut db, &format!("CREATE FULLTEXT INDEX IF NOT EXISTS {name} ON docs(title)"))
+                .unwrap_err();
+        assert!(error.contains("FULLTEXT indexes are not yet implemented"), "{error}");
+    }
+    assert_current(&db, "docs");
+}
+
+#[test]
+fn a_cascading_type_drop_also_releases_table_registrations() {
+    let mut db = Database::new();
+    ok(&mut db, "CREATE TYPE amount AS DISTINCT INTEGER");
+    ok(&mut db, "CREATE TABLE docs(title TEXT, price amount)");
+    db.create_fulltext_index("search", "docs", &["title"]).unwrap();
+    ok(&mut db, "DROP TYPE amount CASCADE");
+    assert!(db.get_table("docs").is_none());
+    assert!(db.lookup_fulltext_index("search").is_err());
+    ok(&mut db, "CREATE TABLE docs(title TEXT)");
+    assert!(db.list_fulltext_indexes_for_table("docs").is_empty());
 }

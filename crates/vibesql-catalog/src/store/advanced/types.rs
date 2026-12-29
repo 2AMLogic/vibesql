@@ -22,6 +22,16 @@ impl super::super::Catalog {
 
     /// Drop a user-defined type.
     pub fn drop_type(&mut self, name: &str, cascade: bool) -> Result<(), CatalogError> {
+        self.drop_type_returning_tables(name, cascade).map(drop)
+    }
+
+    /// Drop the type and report the qualified table names removed by CASCADE,
+    /// so storage can discard the corresponding rows and indexes.
+    pub fn drop_type_returning_tables(
+        &mut self,
+        name: &str,
+        cascade: bool,
+    ) -> Result<Vec<String>, CatalogError> {
         let normalized_name = name.to_lowercase();
         if !self.type_definitions.contains_key(&normalized_name) {
             return Err(CatalogError::TypeNotFound(normalized_name));
@@ -50,8 +60,8 @@ impl super::super::Catalog {
         self.type_definitions.remove(&normalized_name);
 
         // If CASCADE, also drop dependent objects (tables with columns of this type)
+        let mut tables_to_drop = Vec::new();
         if cascade {
-            let mut tables_to_drop = Vec::new();
             for (schema_name, schema) in &self.schemas {
                 for table_name in schema.list_tables() {
                     if let Some(table) = schema.get_table(&table_name, false) {
@@ -70,12 +80,10 @@ impl super::super::Catalog {
             }
 
             // Drop the dependent tables
-            for qualified_table_name in tables_to_drop {
-                let _ = self.drop_table(&qualified_table_name);
-            }
+            tables_to_drop.retain(|name| self.drop_table(name).is_ok());
         }
 
-        Ok(())
+        Ok(tables_to_drop)
     }
 
     /// Get a type definition by name.

@@ -542,3 +542,136 @@ fn mvcc_vacuum_keeps_postings_current() {
     assert_eq!(reclaimed, if crate::mvcc::mvcc_enabled() { 3 } else { 0 });
     assert_current(&db);
 }
+
+#[test]
+fn vector_and_fulltext_registration_use_the_same_owner() {
+    use vibesql_ast::VectorDistanceMetric::L2;
+
+    for hnsw in [false, true] {
+        let mut db = Database::new();
+        db.catalog.create_schema("aux".into()).unwrap();
+        for owner in ["main", "aux"] {
+            let schema = TableSchema::new(
+                "notes".into(),
+                vec![
+                    ColumnSchema::new("title".into(), DataType::Varchar { max_length: None }, true),
+                    ColumnSchema::new("embedding".into(), DataType::Vector { dimensions: 2 }, true),
+                ],
+            );
+            db.create_table_with_identifier(
+                schema,
+                TableIdentifier::qualified(owner, false, "notes", false),
+            )
+            .unwrap();
+            db.insert_row(
+                &format!("{owner}.notes"),
+                Row::new(vec![text(owner), SqlValue::Vector(vec![1.0, 2.0])]),
+            )
+            .unwrap();
+        }
+        let vector = |db: &mut Database, name: &str, table: &str| {
+            if hnsw {
+                db.create_hnsw_index(
+                    name.into(),
+                    "notes".into(),
+                    table,
+                    "embedding".into(),
+                    1,
+                    2,
+                    4,
+                    8,
+                    L2,
+                )
+            } else {
+                db.create_ivfflat_index(
+                    name.into(),
+                    "notes".into(),
+                    table,
+                    "embedding".into(),
+                    1,
+                    2,
+                    1,
+                    L2,
+                )
+            }
+        };
+
+        vector(&mut db, "first", "aux.notes").unwrap();
+        assert!(matches!(
+            db.create_fulltext_index("FIRST", "aux.notes", &["title"]),
+            Err(StorageError::IndexAlreadyExists(_))
+        ));
+        db.create_fulltext_index("first", "main.notes", &["title"]).unwrap();
+
+        db.create_fulltext_index("second", "aux.notes", &["title"]).unwrap();
+        assert!(matches!(
+            vector(&mut db, "SECOND", "aux.notes"),
+            Err(StorageError::IndexAlreadyExists(_))
+        ));
+        vector(&mut db, "second", "main.notes").unwrap();
+        assert_eq!(db.get_index("aux.first").unwrap().schema, "aux");
+        assert!(db.get_index("main.first").is_none());
+        assert_eq!(db.get_index("main.second").unwrap().schema, "main");
+        assert!(db.get_index("aux.second").is_none());
+        for name in ["aux.first", "main.second"] {
+            let hits = if hnsw {
+                db.set_hnsw_ef_search(name, 8).unwrap();
+                db.search_hnsw_index(name, &[1.0, 2.0], 1).unwrap()
+            } else {
+                db.set_ivfflat_probes(name, 1).unwrap();
+                db.search_ivfflat_index(name, &[1.0, 2.0], 1).unwrap()
+            };
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+        db.drop_table("aux.notes").unwrap();
+        assert!(db.get_index("main.second").is_some());
+        assert!(db.get_index("aux.first").is_none());
+        assert!(db.lookup_fulltext_index("aux.second").is_err());
+        assert_eq!(db.lookup_fulltext_index("main.first").unwrap().index().doc_freq("main"), 1);
+    }
+}
+
+#[test]
+fn restore_checks_the_whole_batch_and_can_be_retried() {
+    let mut db = fixture();
+    add_other_schema(&mut db);
+    let mut other = docs_schema();
+    other.name = "articles".into();
+    db.create_table(other).unwrap();
+    db.create_fulltext_index("a_first", "docs", &["title"]).unwrap();
+    create_search(&mut db);
+    let detached = db.take_fulltext_indexes_for_table("docs");
+
+    // "search" sorts last. Its new owner must survive, and the earlier
+    // definition must not be installed when the batch fails.
+    db.create_fulltext_index("Search", "articles", &["body"]).unwrap();
+    assert!(matches!(
+        db.restore_fulltext_indexes(&detached, "docs"),
+        Err(StorageError::IndexAlreadyExists(_))
+    ));
+    assert!(!db.fulltext_index_exists_in_schema("main", "a_first"));
+    let preserved = db.lookup_fulltext_index("main.search").unwrap();
+    assert_eq!(preserved.metadata().table_name, "articles");
+    assert_eq!(preserved.metadata().columns, ["body"]);
+
+    assert!(db.restore_fulltext_indexes(&detached, "other.docs").is_err());
+    assert!(!db.fulltext_index_exists_in_schema("other", "a_first"));
+
+    db.drop_fulltext_index("main.search").unwrap();
+    db.restore_fulltext_indexes(&detached, "main.docs").unwrap();
+    assert_current(&db);
+    assert_eq!(db.list_fulltext_indexes_for_table("docs").len(), 2);
+}
+
+#[test]
+fn orphaned_physical_rows_cannot_supply_a_fulltext_lookup() {
+    let mut db = fixture();
+    create_search(&mut db);
+    db.catalog.drop_table("docs").unwrap();
+    assert!(db.lookup_fulltext_index("search").is_err());
+    assert!(db.create_fulltext_index("new", "docs", &COLUMNS).is_err());
+    db.create_table(docs_schema()).unwrap();
+    assert!(db.list_fulltext_indexes_for_table("docs").is_empty());
+    assert!(db.lookup_fulltext_index("search").is_err());
+}

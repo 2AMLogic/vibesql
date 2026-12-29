@@ -273,19 +273,6 @@ impl CreateTableExecutor {
         // Check CREATE privilege on the schema
         PrivilegeChecker::check_create(database, &schema_name)?;
 
-        // Handle CREATE TABLE AS SELECT syntax
-        if let Some(query) = &stmt.as_query {
-            return Self::execute_create_as_select(
-                database,
-                &table_name,
-                &schema_name,
-                identifier,
-                stmt.if_not_exists,
-                stmt.name_source.as_deref(),
-                query,
-            );
-        }
-
         // Check if table already exists in the target schema using SQL:1999 identifier semantics
         // For CREATE TABLE, we only check the target schema (not temp schema)
         // Temp tables can shadow main tables, but we allow creating in main even if temp exists
@@ -332,14 +319,23 @@ impl CreateTableExecutor {
         // sqlite3 still raises `there is already an index named X` (verified
         // against 3.51.0). IF NOT EXISTS only silences a same-type (table)
         // collision, handled above.
-        if database.catalog.index_name_exists_in_schema(&schema_name, identifier.table_canonical())
-        {
+        if database.index_name_exists_in_schema(&schema_name, identifier.table_canonical()) {
             // Echo the name as the user spelled it (sqlite3 prints the bare
             // index name without schema qualification).
             return Err(ExecutorError::SqliteCompatError(format!(
                 "there is already an index named {}",
                 table_name
             )));
+        }
+
+        if let Some(query) = &stmt.as_query {
+            return Self::execute_create_as_select(
+                database,
+                &table_name,
+                &schema_name,
+                identifier,
+                query,
+            );
         }
 
         // Check for AUTO_INCREMENT constraints
@@ -759,28 +755,59 @@ impl CreateTableExecutor {
             table_schema.add_foreign_key(fk)?;
         }
 
-        // If creating in a non-current schema, temporarily switch to it
-        let original_schema = database.catalog.get_current_schema().to_string();
-        let needs_schema_switch = schema_name != original_schema;
-
-        if needs_schema_switch {
-            database
-                .catalog
-                .set_current_schema(&schema_name)
-                .map_err(|e| ExecutorError::StorageError(format!("Schema error: {:?}", e)))?;
+        // Check every generated name before the table or its first index is visible.
+        let indexes = Self::implicit_indexes(&table_name, &table_schema);
+        for (name, _) in &indexes {
+            if database.index_name_exists_in_schema(&schema_name, name)
+                || database.table_or_view_exists_in_schema(&schema_name, name)
+            {
+                return Err(ExecutorError::IndexAlreadyExists(name.clone()));
+            }
         }
 
-        // Create table using Database API with TableIdentifier (handles both catalog and storage)
-        // Note: identifier was created at the start of this function with proper quoted semantics
-        let result = database
-            .create_table_with_identifier(table_schema.clone(), identifier.clone())
-            .map_err(|e| ExecutorError::StorageError(e.to_string()));
-
-        // Check if table creation succeeded before creating indexes
-        result?;
-
-        // Auto-create indexes for PRIMARY KEY and UNIQUE constraints
-        Self::create_implicit_indexes(database, &table_name, &table_schema)?;
+        // Catalog FK validation resolves unqualified references relative to
+        // the new table. Restore the session schema even if creation fails.
+        let original = database.catalog.get_current_schema().to_string();
+        let switch_schema = !original.eq_ignore_ascii_case(&schema_name);
+        if switch_schema {
+            database.catalog.set_current_schema(&schema_name)?;
+        }
+        let created = database.create_table_with_identifier(table_schema.clone(), identifier);
+        if switch_schema {
+            database.catalog.set_current_schema(&original)?;
+        }
+        created.map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+        let qualified_table = format!("{schema_name}.{table_name}");
+        for (name, columns) in indexes {
+            let index = vibesql_catalog::IndexMetadata::new(
+                name.clone(),
+                table_name.clone(),
+                vibesql_catalog::IndexType::BTree,
+                columns
+                    .iter()
+                    .map(|column| {
+                        vibesql_catalog::IndexedColumn::new_column(
+                            column.clone(),
+                            vibesql_catalog::SortOrder::Ascending,
+                        )
+                    })
+                    .collect(),
+                true,
+            )
+            .with_schema(&schema_name);
+            database.catalog.add_index(index)?;
+            let columns = columns
+                .iter()
+                .map(|column| IndexColumn::new_column(column.clone(), OrderDirection::Asc))
+                .collect();
+            database.create_index_for_table(
+                name,
+                table_name.clone(),
+                &qualified_table,
+                true,
+                columns,
+            )?;
+        }
 
         // Lazily create the real `sqlite_sequence` table (issue #6173) the
         // first time an AUTOINCREMENT table exists in this schema. Runs AFTER
@@ -799,133 +826,39 @@ impl CreateTableExecutor {
             crate::autoincrement::ensure_sqlite_sequence_table(database, &schema_name)?;
         }
 
-        // Restore original schema if we switched
-        if needs_schema_switch {
-            database
-                .catalog
-                .set_current_schema(&original_schema)
-                .map_err(|e| ExecutorError::StorageError(format!("Schema error: {:?}", e)))?;
-        }
-
         // Return success message
         Ok(format!("Table '{}' created successfully in schema '{}'", table_name, schema_name))
     }
 
-    /// Create implicit indexes for PRIMARY KEY and UNIQUE constraints
-    ///
-    /// Production databases automatically create B-tree indexes for these constraints
-    /// to enable efficient query optimization. This function replicates that behavior.
-    fn create_implicit_indexes(
-        database: &mut Database,
+    /// In creation order, the unique indexes backing this table's constraints.
+    fn implicit_indexes<'a>(
         table_name: &str,
-        table_schema: &TableSchema,
-    ) -> Result<(), ExecutorError> {
-        // Counter for SQLite-compatible auto-index naming: sqlite_autoindex_<table>_<n>
-        let mut autoindex_counter = 1;
+        schema: &'a TableSchema,
+    ) -> Vec<(String, &'a [String])> {
+        let mut indexes = Vec::new();
+        let mut ordinal = 1;
+        let mut autoindex_name = || {
+            let name = format!("sqlite_autoindex_{table_name}_{ordinal}");
+            ordinal += 1;
+            name
+        };
 
-        // Auto-create PRIMARY KEY index
-        // Skip autoindex for INTEGER PRIMARY KEY - it's an alias for rowid
-        // and doesn't need a separate B-tree index (matches SQLite behavior)
-        if let Some(pk_cols) = &table_schema.primary_key {
-            if table_schema.rowid_alias_column.is_none() {
-                // WITHOUT ROWID tables: the PK *is* the table B-tree in SQLite and
-                // gets no `sqlite_autoindex_*` slot. We still materialize a real
-                // unique index to enforce/plan the PK, but give it an internal name
-                // outside the autoindex namespace and do NOT consume an ordinal, so
-                // UNIQUE constraints on the same table start at `_1` (issue #5882).
-                let index_name = if table_schema.without_rowid {
-                    format!("{}{}", vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX, table_name)
-                } else {
-                    let name = format!("sqlite_autoindex_{}_{}", table_name, autoindex_counter);
-                    autoindex_counter += 1;
-                    name
-                };
-
-                // Create IndexColumn specs for the PRIMARY KEY columns
-                let index_columns: Vec<IndexColumn> = pk_cols
-                    .iter()
-                    .map(|col_name| IndexColumn::Column {
-                        column_name: col_name.to_string(),
-                        direction: OrderDirection::Asc,
-                        prefix_length: None,
-                        collation: None,
-                        is_quoted: false,
-                    })
-                    .collect();
-
-                // Add to catalog first
-                let index_metadata = vibesql_catalog::IndexMetadata::new(
-                    index_name.clone(),
-                    table_name.to_string(),
-                    vibesql_catalog::IndexType::BTree,
-                    index_columns
-                        .iter()
-                        .map(|col| {
-                            vibesql_catalog::IndexedColumn::new_column(
-                                col.expect_column_name().to_string(),
-                                vibesql_catalog::SortOrder::Ascending,
-                            )
-                        })
-                        .collect(),
-                    true, // unique
-                );
-                database
-                    .catalog
-                    .add_index(index_metadata)
-                    .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-
-                // Create the actual B-tree index
-                database
-                    .create_index(index_name, table_name.to_string(), true, index_columns)
-                    .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-            }
+        // An INTEGER PRIMARY KEY aliases rowid. A WITHOUT ROWID primary key
+        // has a physical index, but does not consume a SQLite autoindex ordinal.
+        if let Some(pk) =
+            schema.primary_key.as_ref().filter(|_| schema.rowid_alias_column.is_none())
+        {
+            let name = if schema.without_rowid {
+                format!("{}{table_name}", vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
+            } else {
+                autoindex_name()
+            };
+            indexes.push((name, pk.as_slice()));
         }
-
-        // Auto-create UNIQUE constraint indexes
-        for unique_cols in &table_schema.unique_constraints {
-            let index_name = format!("sqlite_autoindex_{}_{}", table_name, autoindex_counter);
-            autoindex_counter += 1;
-
-            // Create IndexColumn specs for the UNIQUE columns
-            let index_columns: Vec<IndexColumn> = unique_cols
-                .iter()
-                .map(|col_name| IndexColumn::Column {
-                    column_name: col_name.to_string(),
-                    direction: OrderDirection::Asc,
-                    prefix_length: None,
-                    collation: None,
-                    is_quoted: false,
-                })
-                .collect();
-
-            // Add to catalog first
-            let index_metadata = vibesql_catalog::IndexMetadata::new(
-                index_name.clone(),
-                table_name.to_string(),
-                vibesql_catalog::IndexType::BTree,
-                index_columns
-                    .iter()
-                    .map(|col| {
-                        vibesql_catalog::IndexedColumn::new_column(
-                            col.expect_column_name().to_string(),
-                            vibesql_catalog::SortOrder::Ascending,
-                        )
-                    })
-                    .collect(),
-                true, // unique
-            );
-            database
-                .catalog
-                .add_index(index_metadata)
-                .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-
-            // Create the actual B-tree index
-            database
-                .create_index(index_name, table_name.to_string(), true, index_columns)
-                .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+        for columns in &schema.unique_constraints {
+            indexes.push((autoindex_name(), columns.as_slice()));
         }
-
-        Ok(())
+        indexes
     }
 
     /// Execute CREATE TABLE ... AS SELECT
@@ -937,37 +870,8 @@ impl CreateTableExecutor {
         table_name: &str,
         schema_name: &str,
         identifier: TableIdentifier,
-        if_not_exists: bool,
-        name_source: Option<&str>,
         query: &vibesql_ast::SelectStmt,
     ) -> Result<String, ExecutorError> {
-        // Check if table already exists
-        if database.catalog.table_exists_by_identifier(&identifier) {
-            if if_not_exists {
-                return Ok(format!(
-                    "Table '{}' already exists in schema '{}' (skipped)",
-                    table_name, schema_name
-                ));
-            }
-            // Echo the source quoting form when available (see the bare CREATE
-            // TABLE path above for rationale); fall back to the schema-qualified
-            // normalized name for programmatically-built ASTs.
-            let echoed = name_source
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{}.{}", schema_name, identifier.display()));
-            return Err(ExecutorError::TableAlreadyExists(echoed));
-        }
-
-        // Cross-type namespace collision: a CTAS name already used by an index
-        // must fail with `there is already an index named <name>`, just like the
-        // bare CREATE TABLE path. Keeps the schema reloadable (issue #5613).
-        if database.catalog.index_name_exists_in_schema(schema_name, identifier.table_canonical()) {
-            return Err(ExecutorError::SqliteCompatError(format!(
-                "there is already an index named {}",
-                table_name
-            )));
-        }
-
         // Execute the SELECT query to get results
         let rows = SelectExecutor::new(database).execute(query)?;
 

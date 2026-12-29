@@ -287,22 +287,27 @@ impl Operations {
             format!("{}.{}", owning_schema, resolved_name)
         };
 
-        // Drop associated indexes BEFORE dropping table (CASCADE behavior)
-        self.index_manager.drop_indexes_for_table(&qualified_name);
-
-        // Drop associated spatial indexes too
-        self.drop_spatial_indexes_for_table(&qualified_name);
-
-        // Remove from catalog
         catalog.drop_table(name).map_err(|e| StorageError::CatalogError(e.to_string()))?;
-
-        // Remove table data - try resolved name first, then try qualified name
-        if tables.remove(&resolved_name).is_none() {
-            tables.remove(&qualified_name);
-        }
-        self.fulltext.retain_tables(tables);
-
+        let table_key =
+            if tables.contains_key(&resolved_name) { &resolved_name } else { &qualified_name };
+        self.remove_dropped_table(catalog, tables, &qualified_name, table_key);
         Ok(())
+    }
+
+    /// Release storage and index registrations after a successful catalog
+    /// drop, whether the table was dropped directly or through a cascade.
+    pub(super) fn remove_dropped_table(
+        &mut self,
+        catalog: &mut vibesql_catalog::Catalog,
+        tables: &mut HashMap<String, Table>,
+        qualified_name: &str,
+        table_key: &str,
+    ) {
+        catalog.drop_table_indexes(qualified_name);
+        self.index_manager.drop_indexes_for_table(qualified_name);
+        self.drop_spatial_indexes_for_table(qualified_name);
+        self.fulltext.drop_table(table_key);
+        tables.remove(table_key);
     }
 
     /// Insert a row into a table
@@ -486,7 +491,7 @@ impl Operations {
 
     /// Reject a non-full-text index whose name a full-text index holds in
     /// `schema`.
-    fn check_fulltext_name(&self, schema: &str, name: &str) -> Result<(), StorageError> {
+    pub(super) fn check_fulltext_name(&self, schema: &str, name: &str) -> Result<(), StorageError> {
         if self.fulltext.contains(schema, name) {
             return Err(StorageError::IndexAlreadyExists(name.to_string()));
         }
@@ -1374,9 +1379,10 @@ impl Operations {
         progress.finish();
 
         // Create the IVFFlat index with the extracted vectors
-        self.index_manager.create_ivfflat_index_with_vectors(
+        self.index_manager.create_ivfflat_index_with_vectors_in_schema(
             index_name,
             table_name,
+            &index_schema,
             column_name,
             dimensions,
             lists,
@@ -1522,9 +1528,10 @@ impl Operations {
         progress.finish();
 
         // Create the HNSW index with the extracted vectors
-        self.index_manager.create_hnsw_index_with_vectors(
+        self.index_manager.create_hnsw_index_with_vectors_in_schema(
             index_name,
             table_name,
+            &index_schema,
             column_name,
             dimensions,
             m,
@@ -1637,21 +1644,20 @@ impl Operations {
     /// Matching is case-insensitive and handles both qualified ("schema.table")
     /// and unqualified ("table") names.
     pub fn drop_spatial_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
-        // Normalize for case-insensitive comparison
-        let search_name_lower = table_name.to_lowercase();
-
-        // Extract just the table name part if qualified (e.g., "public.users" -> "users")
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
-
+        let (schema, bare_name) = match table_name.split_once('.') {
+            Some((schema, table)) => (Some(schema), table),
+            None => (None, table_name),
+        };
         let indexes_to_drop: Vec<String> = self
             .spatial_indexes
             .iter()
             .filter(|(_, (metadata, _))| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                // Match if full names match OR unqualified parts match
-                stored_lower == search_name_lower || stored_table_only == search_table_only
+                let (owner, table) = metadata
+                    .table_name
+                    .split_once('.')
+                    .unwrap_or((&metadata.schema, &metadata.table_name));
+                table.eq_ignore_ascii_case(bare_name)
+                    && schema.is_none_or(|schema| schema.eq_ignore_ascii_case(owner))
             })
             .map(|(name, _)| name.clone())
             .collect();

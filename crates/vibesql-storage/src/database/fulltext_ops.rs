@@ -36,7 +36,7 @@
 //! table, including writes to unindexed columns.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -60,6 +60,21 @@ pub struct FulltextIndexMetadata {
     pub table_name: String,
     /// Indexed text columns, in definition order.
     pub columns: Vec<String>,
+}
+
+/// Definitions detached during a table rename. Only the storage registry
+/// can mint a batch, so its names are unique and belong to a single owner.
+#[derive(Debug, Default)]
+pub struct DetachedFulltextIndexes {
+    entries: Vec<DetachedDefinition>,
+}
+
+#[derive(Debug)]
+struct DetachedDefinition {
+    metadata: FulltextIndexMetadata,
+    /// DROP COLUMN can leave a definition unreadable. Renaming that table
+    /// carries its definition and its lookup error along with it.
+    had_indexable_columns: bool,
 }
 
 /// A current full-text body together with the table it describes.
@@ -160,9 +175,9 @@ impl FulltextRegistry {
         self.entries.contains_key(&key(schema, index_name))
     }
 
-    /// Drop every definition whose table is gone (`DROP TABLE` cascade).
-    pub(super) fn retain_tables(&mut self, tables: &HashMap<String, Table>) {
-        self.entries.retain(|_, entry| tables.contains_key(&entry.table_key));
+    /// Discard the definitions and cached bodies for this physical table.
+    pub(super) fn drop_table(&mut self, table_key: &str) {
+        self.entries.retain(|_, entry| entry.table_key != table_key);
     }
 
     pub(super) fn clear(&mut self) {
@@ -267,21 +282,10 @@ impl Database {
         table_name: &str,
         columns: &[S],
     ) -> Result<(), StorageError> {
-        if index_name.is_empty() || index_name.contains('.') {
-            return Err(StorageError::Other(format!(
-                "invalid full-text index name '{index_name}': it must be non-empty and unqualified"
-            )));
-        }
         let (table_key, table) = self.fulltext_table(table_name)?;
         let (schema, bare_table) =
             table_key.split_once('.').unwrap_or((DEFAULT_SCHEMA, &table_key));
-
-        if self.operations.index_name_taken(schema, index_name)
-            || self.catalog.index_name_exists_in_schema(schema, index_name)
-            || self.catalog.table_exists(&format!("{schema}.{index_name}"))
-        {
-            return Err(StorageError::IndexAlreadyExists(index_name.to_string()));
-        }
+        self.validate_fulltext_index_name(schema, index_name)?;
 
         let positions = resolve_columns(&table.schema, columns)?;
         let metadata = FulltextIndexMetadata {
@@ -300,6 +304,28 @@ impl Database {
 
         self.snapshot_operations_for_mutation();
         self.operations.fulltext.entries.insert(entry_key, entry);
+        Ok(())
+    }
+
+    fn validate_fulltext_index_name(&self, schema: &str, name: &str) -> Result<(), StorageError> {
+        if name.is_empty() || name.contains('.') {
+            return Err(StorageError::Other(format!(
+                "invalid full-text index name '{name}': it must be non-empty and unqualified"
+            )));
+        }
+        let folded = name.to_ascii_lowercase();
+        if folded.starts_with("sqlite_")
+            || folded.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
+        {
+            return Err(StorageError::Other(format!(
+                "object name reserved for internal use: {name}"
+            )));
+        }
+        if self.index_name_exists_in_schema(schema, name)
+            || self.table_or_view_exists_in_schema(schema, name)
+        {
+            return Err(StorageError::IndexAlreadyExists(name.to_string()));
+        }
         Ok(())
     }
 
@@ -338,6 +364,7 @@ impl Database {
         let table = self
             .tables
             .get(&entry.table_key)
+            .filter(|_| self.catalog.table_exists(&entry.table_key))
             .ok_or_else(|| StorageError::TableNotFound(entry.table_key.clone()))?;
         Ok(FulltextLookup { metadata: &entry.metadata, index: entry.current(table)?, table })
     }
@@ -349,7 +376,7 @@ impl Database {
 
     /// Whether `schema` holds a full-text index called `index_name`.
     pub fn fulltext_index_exists_in_schema(&self, schema: &str, index_name: &str) -> bool {
-        self.operations.fulltext.contains(schema, index_name)
+        self.operations.fulltext.contains(&self.catalog.canonical_schema_name(schema), index_name)
     }
 
     /// Definitions of the full-text indexes on a table, ordered by name.
@@ -366,42 +393,60 @@ impl Database {
             .collect()
     }
 
-    /// Detach a table's definitions so they survive the drop-old/create-new
-    /// swap of `ALTER TABLE ... RENAME TO`. Pair with
-    /// [`Self::restore_fulltext_indexes`].
-    pub fn take_fulltext_indexes_for_table(
-        &mut self,
-        table_name: &str,
-    ) -> Vec<FulltextIndexMetadata> {
-        let taken: Vec<FulltextIndexMetadata> =
-            self.list_fulltext_indexes_for_table(table_name).into_iter().cloned().collect();
-        if !taken.is_empty() {
+    /// Detach the table's registrations for the drop/create steps of RENAME.
+    pub fn take_fulltext_indexes_for_table(&mut self, table_name: &str) -> DetachedFulltextIndexes {
+        let Ok((table_key, table)) = self.fulltext_table(table_name) else {
+            return DetachedFulltextIndexes::default();
+        };
+        let entries: Vec<_> = self
+            .operations
+            .fulltext
+            .entries
+            .values()
+            .filter(|entry| entry.table_key == table_key)
+            .map(|entry| DetachedDefinition {
+                metadata: entry.metadata.clone(),
+                had_indexable_columns: resolve_columns(&table.schema, &entry.metadata.columns)
+                    .is_ok(),
+            })
+            .collect();
+        if !entries.is_empty() {
             self.snapshot_operations_for_mutation();
-            for metadata in &taken {
-                let key = key(&metadata.schema, &metadata.index_name);
-                self.operations.fulltext.entries.remove(&key);
-            }
+            self.operations.fulltext.drop_table(&table_key);
         }
-        taken
+        DetachedFulltextIndexes { entries }
     }
 
-    /// Reattach definitions from [`Self::take_fulltext_indexes_for_table`] to
-    /// the table now called `new_table_name`.
+    /// Restore a detached batch on a renamed table in its original schema.
+    /// A conflict leaves the registry untouched and the batch available to retry.
     pub fn restore_fulltext_indexes(
         &mut self,
-        definitions: Vec<FulltextIndexMetadata>,
+        definitions: &DetachedFulltextIndexes,
         new_table_name: &str,
     ) -> Result<(), StorageError> {
-        if definitions.is_empty() {
+        if definitions.entries.is_empty() {
             return Ok(());
         }
-        let table_key = self.fulltext_table(new_table_name)?.0;
-        let bare_table = table_key.split_once('.').map_or(table_key.as_str(), |(_, t)| t);
+        let (table_key, table) = self.fulltext_table(new_table_name)?;
+        let (schema, bare_table) =
+            table_key.split_once('.').unwrap_or((DEFAULT_SCHEMA, &table_key));
+        for def in &definitions.entries {
+            if !schema.eq_ignore_ascii_case(&def.metadata.schema) {
+                return Err(StorageError::Other(
+                    "a full-text index must stay in its owning schema during rename".into(),
+                ));
+            }
+            self.validate_fulltext_index_name(schema, &def.metadata.index_name)?;
+            if def.had_indexable_columns {
+                resolve_columns(&table.schema, &def.metadata.columns)?;
+            }
+        }
         self.snapshot_operations_for_mutation();
-        for mut metadata in definitions {
+        for def in &definitions.entries {
+            let mut metadata = def.metadata.clone();
             metadata.table_name = bare_table.to_string();
             self.operations.fulltext.entries.insert(
-                key(&metadata.schema, &metadata.index_name),
+                key(schema, &metadata.index_name),
                 Entry { metadata, table_key: table_key.clone(), body: Mutex::new(None) },
             );
         }
@@ -438,6 +483,7 @@ impl Database {
 
     fn fulltext_table(&self, table_name: &str) -> Result<(String, &Table), StorageError> {
         self.resolve_table_key_for_write(table_name)
+            .filter(|key| self.catalog.table_exists(key))
             .and_then(|key| self.tables.get(&key).map(|table| (key, table)))
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))
     }
