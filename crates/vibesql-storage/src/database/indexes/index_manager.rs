@@ -12,7 +12,8 @@ use indexmap::IndexMap;
 use vibesql_types::{DataType, SqlValue};
 
 use super::index_metadata::{
-    acquire_btree_lock, normalize_index_name, IndexData, IndexMetadata, DEFAULT_INDEX_SCHEMA,
+    acquire_btree_lock, make_qualified_reference, normalize_index_name, IndexData, IndexMetadata,
+    DEFAULT_INDEX_SCHEMA,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::backend::MemoryStorage;
@@ -712,10 +713,18 @@ impl IndexManager {
         self.indexes.keys().cloned().collect()
     }
 
-    /// List all indexes for a specific table (case-insensitive exact match on
-    /// the stored `table_name`, preserving the historical semantics of this
+    /// List references to the indexes of a specific table (case-insensitive
+    /// exact match on the stored `table_name`, preserving the historical semantics of this
     /// method exactly — see [`IndexMetadata::matches_table`] for the
     /// separate, schema-aware matching rule used elsewhere).
+    ///
+    /// Each returned string resolves, through [`Self::get_index`],
+    /// [`Self::get_index_data`] and the other name-taking methods, back to
+    /// exactly the index it was listed for. It is the storage key, except that
+    /// a `main` index with a same-named TEMP or attached-schema index is
+    /// returned as `main.<name>`: its key is the bare name, which name
+    /// resolution gives to the namesake (issue #6979). Use
+    /// [`super::index_display_name`] to show one to a user.
     ///
     /// O(1) amortized via the [`Self::indexes_by_table`] reverse lookup
     /// (issue #6665): the previous implementation (in
@@ -728,7 +737,19 @@ impl IndexManager {
     /// scan every index to find the ones for this table).
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         let normalized_search = table_name.to_lowercase();
-        self.indexes_by_table.get(&normalized_search).cloned().unwrap_or_default()
+        let Some(keys) = self.indexes_by_table.get(&normalized_search) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .map(|key| {
+                // Only a bare `main` key can be in the non-main name lookup.
+                if self.non_main_indexes_by_name.contains_key(key) {
+                    make_qualified_reference(DEFAULT_INDEX_SCHEMA, key)
+                } else {
+                    key.clone()
+                }
+            })
+            .collect()
     }
 
     /// Attach (or clear) a partial-index WHERE clause on an existing
@@ -2179,6 +2200,25 @@ mod tests {
         // Removing one of table A's indexes updates the reverse lookup too.
         manager.remove_index(&expected_a[0]);
         assert_eq!(manager.list_indexes_for_table("t_a").len(), 1);
+    }
+
+    /// A listed reference must resolve back to the listed index even when a
+    /// same-named index shadows the `main` one (issue #6979).
+    #[test]
+    fn listed_index_references_resolve_to_the_listed_table() {
+        let mut manager = IndexManager::new();
+        manager.insert_index("same".to_string(), mk_index_metadata("same", "m_t", "main"));
+        assert_eq!(manager.list_indexes_for_table("m_t"), ["same"]);
+
+        manager.insert_index("aux.same".to_string(), mk_index_metadata("same", "a_t", "aux"));
+        assert_eq!(manager.list_indexes_for_table("m_t"), ["main.same"]);
+        assert_eq!(manager.list_indexes_for_table("a_t"), ["aux.same"]);
+        for table in ["m_t", "a_t"] {
+            let reference = manager.list_indexes_for_table(table).remove(0);
+            assert_eq!(manager.get_index(&reference).unwrap().table_name, table);
+        }
+        // Unqualified name resolution is unchanged.
+        assert_eq!(manager.get_index("same").unwrap().table_name, "a_t");
     }
 
     /// Performance-characteristic regression for issue #6665: creating N

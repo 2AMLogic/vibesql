@@ -828,7 +828,7 @@ pub(super) fn execute_rename_column(
         &stmt.old_column_name,
         &stmt.new_column_name,
         stmt.new_column_quoted,
-    );
+    )?;
 
     // Propagate the rename into dependent index metadata, in BOTH copies:
     // the catalog copy (drives sqlite_master rendering and planner/FK

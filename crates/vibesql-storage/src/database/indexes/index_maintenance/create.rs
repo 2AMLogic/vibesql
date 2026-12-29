@@ -878,20 +878,17 @@ impl IndexManager {
     ///
     /// # Arguments
     ///
-    /// * `table_name` - The table name, which may be qualified (e.g., "public.users") or
-    ///   unqualified (e.g., "users"). Matching is case-insensitive and handles both qualified and
-    ///   unqualified names.
+    /// * `schema` - The table's resolved owning schema (`main`, an attached database, or the
+    ///   session's `temp_<n>` schema). Indexes of a same-named table in any other schema are left
+    ///   alone.
+    /// * `table_name` - The unqualified table name. Matching is case-insensitive.
     ///
     /// # Returns
     ///
     /// Vector of index names that were dropped (for logging/debugging)
-    pub fn drop_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
-        let indexes_to_drop: Vec<String> = self
-            .indexes
-            .iter()
-            .filter(|(_, metadata)| metadata.matches_table_lookup(table_name))
-            .map(|(name, _)| name.clone())
-            .collect();
+    pub fn drop_indexes_for_table(&mut self, schema: &str, table_name: &str) -> Vec<String> {
+        // Collect index names to drop (can't modify while iterating)
+        let indexes_to_drop = self.index_keys_on_table(schema, table_name);
 
         // Drop each index
         for index_name in &indexes_to_drop {
@@ -906,8 +903,17 @@ impl IndexManager {
         indexes_to_drop
     }
 
-    /// Detach and return the indexes belonging to `table_name`, together with
-    /// their physical bodies, WITHOUT discarding the data or touching
+    /// Storage keys of the indexes defined on `schema.table_name`.
+    fn index_keys_on_table(&self, schema: &str, table_name: &str) -> Vec<String> {
+        self.indexes
+            .iter()
+            .filter(|(_, metadata)| metadata.is_on_table(schema, table_name))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Detach and return the indexes belonging to `schema.table_name`, together
+    /// with their physical bodies, WITHOUT discarding the data or touching
     /// resource-tracker stats (unlike [`Self::drop_indexes_for_table`]).
     ///
     /// `ALTER TABLE ... RENAME TO ...` is implemented as drop-old +
@@ -925,13 +931,12 @@ impl IndexManager {
     /// table name), so they stay valid across the rename and are
     /// deliberately left untouched here — unregistering and re-registering
     /// would just churn the same accounting for no behavioral difference.
-    pub fn take_indexes_for_table(&mut self, table_name: &str) -> Vec<(IndexMetadata, IndexData)> {
-        let keys_to_take: Vec<String> = self
-            .indexes
-            .iter()
-            .filter(|(_, metadata)| metadata.matches_table_lookup(table_name))
-            .map(|(name, _)| name.clone())
-            .collect();
+    pub fn take_indexes_for_table(
+        &mut self,
+        schema: &str,
+        table_name: &str,
+    ) -> Vec<(IndexMetadata, IndexData)> {
+        let keys_to_take = self.index_keys_on_table(schema, table_name);
 
         let mut taken = Vec::with_capacity(keys_to_take.len());
         for key in &keys_to_take {

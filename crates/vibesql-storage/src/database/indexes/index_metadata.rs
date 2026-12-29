@@ -52,6 +52,22 @@ pub(super) fn make_index_key(schema: &str, index_name: &str) -> String {
     }
 }
 
+/// A `schema.index` reference that name resolution reads as exactly that
+/// schema's index, including `main`, whose storage key is bare.
+pub(super) fn make_qualified_reference(schema: &str, index_name: &str) -> String {
+    format!("{schema}.{index_name}")
+}
+
+/// The name to show for an index reference returned by
+/// `list_indexes_for_table`: drops the `main.` qualifier that only serves to
+/// keep a `main` index apart from a same-named one (issue #6979).
+pub fn index_display_name(reference: &str) -> &str {
+    reference
+        .strip_prefix(DEFAULT_INDEX_SCHEMA)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(reference)
+}
+
 /// Split a possibly schema-qualified object name into `(schema, bare_name)`.
 ///
 /// Returns `None` for an unqualified name, or for a degenerate form where
@@ -166,6 +182,20 @@ impl IndexMetadata {
             || (!table_name.contains('.')
                 && split_schema_qualifier(&self.table_name)
                     .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table_name)))
+    }
+
+    /// Whether this index is defined on exactly the table `schema.table`, for
+    /// DDL that moves or destroys a table's indexes (RENAME TO, DROP TABLE).
+    ///
+    /// Unlike [`Self::matches_table`], a same-named table in another schema
+    /// never matches (issue #6974). `schema` must already be resolved (the
+    /// session's `temp_<n>` schema, not the `temp` alias), which is what
+    /// [`IndexMetadata::schema`] records.
+    pub(super) fn is_on_table(&self, schema: &str, table: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema)
+            && (self.table_name.eq_ignore_ascii_case(table)
+                || split_schema_qualifier(&self.table_name)
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table)))
     }
 
     /// Whether this index is defined on the table named by `table_name`.

@@ -40,7 +40,9 @@ pub use index_ops::{
     print_delete_profile_summary, reset_delete_profile_stats, DeleteProfileStats,
     DELETE_PROFILE_STATS,
 };
-pub use indexes::{IndexData, IndexManager, IndexMetadata, OwnedStreamingRangeScan};
+pub use indexes::{
+    index_display_name, IndexData, IndexManager, IndexMetadata, OwnedStreamingRangeScan,
+};
 pub use operations::SpatialIndexMetadata as OperationsSpatialIndexMetadata;
 pub use resource_tracker::{IndexBackend, IndexStats, ResourceTracker};
 // The WAL recovery path (`wal::recovery`) shares the CreateTable schema-blob
