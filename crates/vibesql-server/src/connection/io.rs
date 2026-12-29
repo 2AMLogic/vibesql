@@ -19,16 +19,13 @@ pub async fn read_message(read_half: &mut OwnedReadHalf, read_buf: &mut BytesMut
     Ok(())
 }
 
-/// Flush the write buffer to the connection and clear it on success.
-///
-/// A failed or cancelled write leaves the buffer populated and may leave a
-/// partial frame on the stream.
+/// Write and consume buffered frames in wire order, including any unsent
+/// suffix of a subscription frame.
 pub async fn flush_write_buffer(
     write_half: &mut OwnedWriteHalf,
     write_buf: &mut BytesMut,
 ) -> Result<()> {
-    write_half.write_all(write_buf).await?;
+    write_half.write_all_buf(write_buf).await?;
     write_half.flush().await?;
-    write_buf.clear();
     Ok(())
 }

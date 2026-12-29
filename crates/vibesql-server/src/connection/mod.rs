@@ -22,6 +22,8 @@
 
 mod auth;
 mod extended;
+#[cfg(test)]
+mod idle_tests;
 mod io;
 mod protocol;
 mod query;
@@ -42,7 +44,7 @@ use std::{
 use anyhow::Result;
 use bytes::BytesMut;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
         TcpStream,
@@ -59,7 +61,7 @@ use self::{
     io::{flush_write_buffer, read_message},
     protocol::{send_backend_key_data, send_parameter_status, send_ready_for_query},
     query::execute_query,
-    subscription::{handle_cross_connection_notification, handle_subscribe},
+    subscription::{handle_subscribe, refresh_subscriptions},
 };
 use crate::{
     auth::PasswordStore,
@@ -253,6 +255,18 @@ impl ConnectionHandler {
             session.close().await;
         }
 
+        // Clean up subscriptions when connection closes
+        let (total, selective_eligible) =
+            self.subscription_manager.unsubscribe_all_for_connection(&self.connection_id);
+        if let Some(metrics) = self.observability.metrics() {
+            for _ in 0..total {
+                metrics.decrement_subscriptions_active();
+            }
+            for _ in 0..selective_eligible {
+                metrics.decrement_selective_eligible();
+            }
+        }
+
         result
     }
 
@@ -418,26 +432,12 @@ impl ConnectionHandler {
         // restarts after a request is processed and broadcasts do not extend it.
         let mut idle_deadline: Option<tokio::time::Instant> = None;
 
-        loop {
-            // First, process any complete messages already in the buffer
-            // This handles cases where multiple messages arrived in a single TCP read
+        let mut pending_notification: Option<TableMutationNotification> = None;
+        let mut prepared = HashSet::new();
+        'queries: loop {
             while let Some(msg) = FrontendMessage::decode(&mut self.read_buf)? {
-                match self.handle_client_message(msg).await? {
-                    ClientMessageResult::Continue => {}
-                    ClientMessageResult::Terminate => {
-                        let (total, selective_eligible) = self
-                            .subscription_manager
-                            .unsubscribe_all_for_connection(&self.connection_id);
-                        if let Some(metrics) = self.observability.metrics() {
-                            for _ in 0..total {
-                                metrics.decrement_subscriptions_active();
-                            }
-                            for _ in 0..selective_eligible {
-                                metrics.decrement_selective_eligible();
-                            }
-                        }
-                        return Ok(());
-                    }
+                if let ClientMessageResult::Terminate = self.handle_client_message(msg).await? {
+                    break 'queries;
                 }
                 idle_deadline = None;
             }
@@ -445,64 +445,47 @@ impl ConnectionHandler {
             idle_deadline = self.idle_in_transaction_timeout().and_then(|timeout| {
                 idle_deadline.or_else(|| tokio::time::Instant::now().checked_add(timeout))
             });
-            if idle_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-                // A request already waiting on the socket (it arrived while a
-                // notification was being handled) is activity, not idleness.
-                match self.read_half.try_read_buf(&mut self.read_buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        idle_deadline = None;
-                        continue;
+
+            // Untimed sessions finish the current refresh in one pass. A timed
+            // writer also listens for input while its notification is in flight.
+            let listen = pending_notification.is_none() || idle_deadline.is_some();
+            let frontend = async {
+                let read = self.read_half.read_buf(&mut self.read_buf);
+                match idle_deadline {
+                    // timeout_at polls the read first when both are ready.
+                    Some(deadline) => {
+                        tokio::time::timeout_at(deadline, read).await.ok().transpose()
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        self.end_idle_transaction().await;
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
+                    None => read.await.map(Some),
                 }
-            }
-
-            // No complete message in buffer - wait for either:
-            // 1. More data from the client TCP stream
-            // 2. Broadcast notifications from other connections
-            // 3. The idle-in-transaction deadline, if one is armed
-            //
-            // Using select! provides near-zero latency for cross-connection notifications
-            // compared to the previous 100ms timeout polling approach.
-            tokio::select! {
-                biased;  // Prioritize broadcast notifications for lower latency
-
-                // Check for cross-connection mutation notifications
-                notification = self.mutation_broadcast_rx.recv() => {
-                    match notification {
+            };
+            let notify = async {
+                if let Some(n) = &pending_notification {
+                    if let Some(session) = self.session.as_mut() {
+                        refresh_subscriptions(
+                            session,
+                            &self.config,
+                            &self.observability,
+                            &self.subscription_manager,
+                            &self.connection_id,
+                            &mut self.write_buf,
+                            &n.affected_tables,
+                            &mut self.write_half,
+                            &mut prepared,
+                        )
+                        .await?;
+                    }
+                    pending_notification = None;
+                    prepared.clear();
+                } else {
+                    match self.mutation_broadcast_rx.recv().await {
                         Ok(n) => {
-                            if self.subscription_manager.connection_subscription_count(&self.connection_id) > 0 {
-                                let notify = handle_cross_connection_notification(
-                                    &mut self.session,
-                                    &self.config,
-                                    &self.observability,
-                                    &self.subscription_manager,
-                                    &self.connection_id,
-                                    &mut self.write_half,
-                                    &mut self.write_buf,
-                                    &n.affected_tables,
-                                );
-                                match idle_deadline {
-                                    // A peer that stopped reading must not stall
-                                    // the idle timer inside a notification write.
-                                    Some(deadline) => {
-                                        let cut_off = tokio::time::timeout_at(deadline, notify)
-                                            .await
-                                            .is_err();
-                                        // Cut off mid-write: the stream is unusable.
-                                        // Otherwise the check above decides.
-                                        if cut_off && !self.write_buf.is_empty() {
-                                            self.end_idle_transaction().await;
-                                            break;
-                                        }
-                                    }
-                                    None => notify.await,
-                                }
+                            if self
+                                .subscription_manager
+                                .connection_subscription_count(&self.connection_id)
+                                > 0
+                            {
+                                pending_notification = Some(n);
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -513,41 +496,18 @@ impl ConnectionHandler {
                         }
                     }
                 }
-
-                // Read more data from the client
-                read_result = tokio::io::AsyncReadExt::read_buf(&mut self.read_half, &mut self.read_buf) => {
-                    match read_result {
-                        Ok(0) => {
-                            // Connection closed by client
-                            debug!("Connection closed by client");
-                            break;
-                        }
-                        Ok(_) => {
-                            // Data received - loop back to decode and process messages
-                            idle_deadline = None;
-                        }
-                        Err(e) => {
-                            return Err(e.into());
-                        }
+                anyhow::Ok(())
+            };
+            tokio::select! {
+                input = frontend, if listen => match input? {
+                    Some(0) => break,
+                    Some(_) => idle_deadline = None,
+                    None => {
+                        self.end_idle_transaction().await;
+                        break;
                     }
-                }
-
-                // Expiry is handled at the top of the loop
-                _ = tokio::time::sleep_until(
-                    idle_deadline.unwrap_or_else(tokio::time::Instant::now)
-                ), if idle_deadline.is_some() => {}
-            }
-        }
-
-        // Clean up subscriptions when connection closes
-        let (total, selective_eligible) =
-            self.subscription_manager.unsubscribe_all_for_connection(&self.connection_id);
-        if let Some(metrics) = self.observability.metrics() {
-            for _ in 0..total {
-                metrics.decrement_subscriptions_active();
-            }
-            for _ in 0..selective_eligible {
-                metrics.decrement_selective_eligible();
+                },
+                result = notify => result?,
             }
         }
 
@@ -582,10 +542,8 @@ impl ConnectionHandler {
         );
         warn!("Connection from {}: {message}", self.peer_addr);
 
-        // A failed or cancelled write may have left a partial frame on the stream.
-        if !self.write_buf.is_empty() {
-            return;
-        }
+        // Finish any pending notification frame before the error. Both share
+        // the bounded send below, after the transaction has been closed.
         let fields = [
             (b'S', "FATAL".to_string()),
             (b'V', "FATAL".to_string()),
@@ -694,7 +652,7 @@ impl ConnectionHandler {
             }
 
             FrontendMessage::Flush => {
-                handle_flush(&mut self.write_half).await?;
+                handle_flush(&mut self.write_half, &mut self.write_buf).await?;
                 Ok(ClientMessageResult::Continue)
             }
 

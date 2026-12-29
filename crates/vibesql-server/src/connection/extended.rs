@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use bytes::BytesMut;
-use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf};
+use tokio::net::tcp::OwnedWriteHalf;
 use tracing::{debug, warn};
 use vibesql_ast::{SelectItem, Statement};
 use vibesql_parser::Parser;
@@ -579,10 +579,12 @@ pub async fn handle_sync(
 }
 
 /// Handle Flush message - flush output buffer
-pub async fn handle_flush(write_half: &mut OwnedWriteHalf) -> anyhow::Result<()> {
+pub async fn handle_flush(
+    write_half: &mut OwnedWriteHalf,
+    write_buf: &mut BytesMut,
+) -> anyhow::Result<()> {
     debug!("Flush");
-    write_half.flush().await?;
-    Ok(())
+    flush_write_buffer(write_half, write_buf).await
 }
 
 /// Substitute $1, $2, ... parameters with their values
@@ -631,7 +633,6 @@ async fn send_message(
     write_buf: &mut BytesMut,
     msg: &BackendMessage,
 ) -> anyhow::Result<()> {
-    write_buf.clear();
     msg.encode(write_buf);
     flush_write_buffer(write_half, write_buf).await
 }
