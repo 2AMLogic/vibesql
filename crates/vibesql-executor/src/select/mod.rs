@@ -21,6 +21,7 @@ pub(crate) mod view_reference_guard;
 pub(crate) mod window;
 
 pub use cte::CteResult;
+pub(crate) use executor::validation::indexed_by_reference;
 pub use executor::validation::{
     find_window_function_in_expression, validate_predicate_subquery_arity,
     validate_value_subquery_arity,

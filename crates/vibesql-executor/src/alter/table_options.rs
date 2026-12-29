@@ -580,7 +580,7 @@ pub(super) fn execute_rename_table(
         // after the drop+create above, so the renamed table already exists
         // under its new name — self-referential FKs on it are picked up by
         // the same loop.
-        rebind_child_foreign_keys(database, &stmt.table_name, &stmt.new_table_name);
+        rebind_child_foreign_keys(database, &stmt.table_name, &stmt.new_table_name)?;
     }
 
     if !legacy {
@@ -610,6 +610,17 @@ pub(super) fn execute_rename_table(
     database.invalidate_columnar_cache(&stmt.table_name);
     database.invalidate_columnar_cache(&qualified_new_table_name);
 
+    // The rename logs DropTable + CreateTable but re-inserts the rows below the
+    // logged paths: log the renamed table's full image so crash recovery
+    // restores its rows (issue #6900). Name the destination with its schema: a
+    // bare name resolves to a same-named TEMP table first, which is never
+    // logged, so the rows would be silently left out.
+    let logged_name =
+        TableIdentifier::qualified(&rename_seq_schema, false, &stmt.new_table_name, false);
+    database
+        .emit_wal_replace_table(logged_name.canonical())
+        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+
     Ok(format!("Table '{}' renamed to '{}'", stmt.table_name, stmt.new_table_name))
 }
 
@@ -628,7 +639,11 @@ pub(super) fn execute_rename_table(
 /// `alter/mod.rs`). If the `REFERENCES` text cannot be rewritten cleanly, the
 /// stale `sql_source` is invalidated so it is reconstructed from the (already
 /// re-bound) schema on next serialization — never left pointing at the old name.
-fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: &str) {
+fn rebind_child_foreign_keys(
+    database: &mut Database,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), ExecutorError> {
     for tbl in database.list_tables() {
         // Mutate the storage copy in place, returning the updated schema to sync
         // into the catalog. The `continue` short-circuits tables with no matching
@@ -659,8 +674,11 @@ fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: 
         database.catalog.replace_table_schema(&tbl, updated_schema);
         // Log the rewritten child schema with the parent's rename, or crash
         // recovery restores a child still referencing the old parent name.
-        database.emit_wal_replace_table_schema(&tbl);
+        database
+            .emit_wal_replace_table_schema(&tbl)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
+    Ok(())
 }
 
 /// Rewrite `old_name.` qualifiers inside the renamed table's own verbatim
@@ -1167,7 +1185,7 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
     old_column: &str,
     new_column: &str,
     force_quote: bool,
-) {
+) -> Result<(), ExecutorError> {
     for tbl in database.list_tables() {
         let updated_schema = {
             let Some(table) = database.get_table_mut(&tbl) else {
@@ -1210,8 +1228,11 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
         database.catalog.replace_table_schema(&tbl, updated_schema);
         // Log the rewritten child schema with the parent's ALTER, or crash
         // recovery restores a child still referencing the old column.
-        database.emit_wal_replace_table_schema(&tbl);
+        database
+            .emit_wal_replace_table_schema(&tbl)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
+    Ok(())
 }
 
 /// Rewrite dependent VIEW definitions that reference a renamed column, when

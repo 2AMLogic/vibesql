@@ -108,19 +108,14 @@ pub(crate) fn query_implies_index_predicate(
 /// fixed the probes by coercing string bounds to the stored temporal key type
 /// at probe time, so the exclusion is no longer needed.
 ///
-/// The partial predicate lives on the catalog-side `IndexMetadata`
-/// (`where_clause`); the storage-side metadata does not yet carry it.
+/// The predicate is that of the index `index_name` resolves to (see
+/// [`Database::index_predicate`]).
 pub(crate) fn partial_index_usable(
     database: &Database,
     index_name: &str,
     query_where: Option<&Expression>,
 ) -> bool {
-    let Some(metadata) = database.catalog.find_index_by_name(index_name) else {
-        // Unknown to the catalog: no predicate gate.
-        return true;
-    };
-
-    let Some(index_where) = metadata.where_clause.as_deref() else {
+    let Some(index_where) = database.index_predicate(index_name) else {
         // Not a partial index: no predicate gate.
         return true;
     };

@@ -187,112 +187,109 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     write_u32(writer, indexes.len() as u32)?;
 
     for metadata in indexes {
-        {
-            // Emit the index name with its original case, mirroring the
-            // SQL-dump persistence path's `quote_identifier(&metadata.index_name)`
-            // (issue #5579). `IndexManager`'s *storage
-            // key*, which `make_index_key` normalizes to lowercase for a
-            // main-schema index (issue #5540) — writing it directly silently
-            // lowercased every index name (including a table's implicit
-            // `sqlite_autoindex_*` names retargeted by `ALTER TABLE ... RENAME
-            // TO ...`, issue #6607) across a binary save/reload cycle.
-            // `metadata.index_name` is the exact-case name `create_index`
-            // stored in the VALUE (not the key), so it survives the round trip.
-            write_string(writer, &metadata.index_name)?;
-            write_string(writer, &metadata.table_name)?;
-            write_bool(writer, metadata.unique)?;
+        // Emit the index name with its original case, mirroring the SQL-dump
+        // persistence path's `quote_identifier(&metadata.index_name)` (issue
+        // #5579). `IndexManager`'s *storage key* is normalized to lowercase for
+        // a main-schema index (issue #5540), so writing it would silently
+        // lowercase every index name (including a table's implicit
+        // `sqlite_autoindex_*` names retargeted by `ALTER TABLE ... RENAME TO
+        // ...`, issue #6607) across a binary save/reload cycle.
+        // `metadata.index_name` is the exact-case name `create_index` stored,
+        // so it survives the round trip.
+        write_string(writer, &metadata.index_name)?;
+        write_string(writer, &metadata.table_name)?;
+        write_bool(writer, metadata.unique)?;
 
-            // Write indexed columns
-            // Format (v6+): type_byte, content_string, direction_byte
-            // type_byte: 0 = column reference, 1 = expression
-            write_u32(writer, metadata.columns.len() as u32)?;
-            for col in &metadata.columns {
-                use vibesql_ast::IndexColumn;
-                match col {
-                    IndexColumn::Column { column_name, .. } => {
-                        // Type 0 = column reference
-                        writer.write_all(&[0u8]).map_err(|e| {
-                            StorageError::NotImplemented(format!("Write error: {}", e))
-                        })?;
-                        write_string(writer, column_name)?;
-                    }
-                    IndexColumn::Expression { expr, .. } => {
-                        // Type 1 = expression (stored as SQL text)
-                        writer.write_all(&[1u8]).map_err(|e| {
-                            StorageError::NotImplemented(format!("Write error: {}", e))
-                        })?;
-                        use vibesql_ast::pretty_print::ToSql;
-                        write_string(writer, &expr.to_sql())?;
-                    }
+        // Write indexed columns
+        // Format (v6+): type_byte, content_string, direction_byte
+        // type_byte: 0 = column reference, 1 = expression
+        write_u32(writer, metadata.columns.len() as u32)?;
+        for col in &metadata.columns {
+            use vibesql_ast::IndexColumn;
+            match col {
+                IndexColumn::Column { column_name, .. } => {
+                    // Type 0 = column reference
+                    writer
+                        .write_all(&[0u8])
+                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    write_string(writer, column_name)?;
                 }
-                // Write direction as u8 (0 = Asc, 1 = Desc)
-                let direction = match col.direction() {
-                    vibesql_ast::OrderDirection::Asc => 0u8,
-                    vibesql_ast::OrderDirection::Desc => 1u8,
-                };
-                writer
-                    .write_all(&[direction])
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-
-                // v15+: per-key-part explicit collation, column-type parts only
-                // (issue #5921). Expression parts encode any collation inside
-                // their SQL text, so nothing extra is written for them; the read
-                // path mirrors this (only reads for type byte 0).
-                if let IndexColumn::Column { collation, .. } = col {
-                    match collation {
-                        Some(name) => {
-                            write_bool(writer, true)?;
-                            write_string(writer, name)?;
-                        }
-                        None => write_bool(writer, false)?,
-                    }
+                IndexColumn::Expression { expr, .. } => {
+                    // Type 1 = expression (stored as SQL text)
+                    writer
+                        .write_all(&[1u8])
+                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    use vibesql_ast::pretty_print::ToSql;
+                    write_string(writer, &expr.to_sql())?;
                 }
+            }
+            // Write direction as u8 (0 = Asc, 1 = Desc)
+            let direction = match col.direction() {
+                vibesql_ast::OrderDirection::Asc => 0u8,
+                vibesql_ast::OrderDirection::Desc => 1u8,
+            };
+            writer
+                .write_all(&[direction])
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
-                // v18+: per-key-part quoting bit, column-type parts only
-                // (issue #6560). Whether `column_name` was written as a
-                // delimited identifier in the original CREATE INDEX text —
-                // drives the "should this be a string literal in
-                // single-quotes?" hint on a later DROP COLUMN dependent-index
-                // error. Expression parts have no separate quoting bit; any
-                // quoting inside them round-trips through their SQL text.
-                if let IndexColumn::Column { is_quoted, .. } = col {
-                    write_bool(writer, *is_quoted)?;
+            // v15+: per-key-part explicit collation, column-type parts only
+            // (issue #5921). Expression parts encode any collation inside
+            // their SQL text, so nothing extra is written for them; the read
+            // path mirrors this (only reads for type byte 0).
+            if let IndexColumn::Column { collation, .. } = col {
+                match collation {
+                    Some(name) => {
+                        write_bool(writer, true)?;
+                        write_string(writer, name)?;
+                    }
+                    None => write_bool(writer, false)?,
                 }
             }
 
-            // v8+: persist partial-index WHERE clause (if any). Catalog-side
-            // metadata carries the predicate; the storage-side struct does
-            // not, so look up by index name. Serialised as SQL text and
-            // re-parsed on load.
-            use vibesql_ast::pretty_print::ToSql;
-            let where_sql = db
-                .index_catalog_entry(metadata)
-                .and_then(|m| m.where_clause.as_deref())
-                .map(|expr| expr.to_sql());
-            match where_sql {
-                Some(sql) => {
-                    write_bool(writer, true)?;
-                    write_string(writer, &sql)?;
-                }
-                None => {
-                    write_bool(writer, false)?;
-                }
+            // v18+: per-key-part quoting bit, column-type parts only
+            // (issue #6560). Whether `column_name` was written as a
+            // delimited identifier in the original CREATE INDEX text —
+            // drives the "should this be a string literal in
+            // single-quotes?" hint on a later DROP COLUMN dependent-index
+            // error. Expression parts have no separate quoting bit; any
+            // quoting inside them round-trips through their SQL text.
+            if let IndexColumn::Column { is_quoted, .. } = col {
+                write_bool(writer, *is_quoted)?;
             }
+        }
 
-            // v19+: persist the verbatim CREATE INDEX text (issue #6734), so
-            // `sqlite_master.sql` keeps the user's exact formatting across a
-            // cross-process reload. Like the WHERE clause, it lives on the
-            // catalog-side metadata only. Written last in the per-index
-            // record, after the WHERE clause.
-            let sql_source = db.index_catalog_entry(metadata).and_then(|m| m.sql_source.as_deref());
-            match sql_source {
-                Some(src) => {
-                    write_bool(writer, true)?;
-                    write_string(writer, src)?;
-                }
-                None => {
-                    write_bool(writer, false)?;
-                }
+        // v8+: persist partial-index WHERE clause (if any). Catalog-side
+        // metadata carries the predicate; the storage-side struct does
+        // not, so look up by index name. Serialised as SQL text and
+        // re-parsed on load.
+        use vibesql_ast::pretty_print::ToSql;
+        let where_sql = db
+            .index_catalog_entry(metadata)
+            .and_then(|m| m.where_clause.as_deref())
+            .map(|expr| expr.to_sql());
+        match where_sql {
+            Some(sql) => {
+                write_bool(writer, true)?;
+                write_string(writer, &sql)?;
+            }
+            None => {
+                write_bool(writer, false)?;
+            }
+        }
+
+        // v19+: persist the verbatim CREATE INDEX text (issue #6734), so
+        // `sqlite_master.sql` keeps the user's exact formatting across a
+        // cross-process reload. Like the WHERE clause, it lives on the
+        // catalog-side metadata only. Written last in the per-index
+        // record, after the WHERE clause.
+        let sql_source = db.index_catalog_entry(metadata).and_then(|m| m.sql_source.as_deref());
+        match sql_source {
+            Some(src) => {
+                write_bool(writer, true)?;
+                write_string(writer, src)?;
+            }
+            None => {
+                write_bool(writer, false)?;
             }
         }
     }

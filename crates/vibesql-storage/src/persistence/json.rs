@@ -299,42 +299,42 @@ impl Database {
             // table_name, so only the schema tag identifies it reliably.
             .filter(|metadata| !self.catalog.is_attached_schema(&metadata.schema))
             .map(|metadata| JsonIndex {
-                    name: metadata.index_name.clone(),
-                    table: metadata.table_name.clone(),
-                    columns: metadata
-                        .columns
-                        .iter()
-                        .map(|col| {
-                            let direction = match col.direction() {
-                                OrderDirection::Desc => "DESC".to_string(),
-                                OrderDirection::Asc => "ASC".to_string(),
-                            };
-                            if let Some(name) = col.column_name() {
-                                JsonIndexColumn::Column {
-                                    name: name.to_string(),
-                                    direction,
-                                    prefix_length: col.prefix_length(),
-                                    collation: col.collation().map(str::to_string),
-                                    is_quoted: col.is_quoted(),
-                                }
-                            } else if let Some(expr) = col.get_expression() {
-                                JsonIndexColumn::Expression {
-                                    expression: format!("{:?}", expr),
-                                    direction,
-                                }
-                            } else {
-                                // Fallback - shouldn't happen
-                                JsonIndexColumn::Column {
-                                    name: "unknown".to_string(),
-                                    direction,
-                                    prefix_length: None,
-                                    collation: None,
-                                    is_quoted: false,
-                                }
+                name: metadata.index_name.clone(),
+                table: metadata.table_name.clone(),
+                columns: metadata
+                    .columns
+                    .iter()
+                    .map(|col| {
+                        let direction = match col.direction() {
+                            OrderDirection::Desc => "DESC".to_string(),
+                            OrderDirection::Asc => "ASC".to_string(),
+                        };
+                        if let Some(name) = col.column_name() {
+                            JsonIndexColumn::Column {
+                                name: name.to_string(),
+                                direction,
+                                prefix_length: col.prefix_length(),
+                                collation: col.collation().map(str::to_string),
+                                is_quoted: col.is_quoted(),
                             }
-                        })
-                        .collect(),
-                    unique: metadata.unique,
+                        } else if let Some(expr) = col.get_expression() {
+                            JsonIndexColumn::Expression {
+                                expression: format!("{:?}", expr),
+                                direction,
+                            }
+                        } else {
+                            // Fallback - shouldn't happen
+                            JsonIndexColumn::Column {
+                                name: "unknown".to_string(),
+                                direction,
+                                prefix_length: None,
+                                collation: None,
+                                is_quoted: false,
+                            }
+                        }
+                    })
+                    .collect(),
+                unique: metadata.unique,
             })
             .collect();
 

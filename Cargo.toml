@@ -251,6 +251,10 @@ path = "tests/functions/spatial_functions.rs"
 name = "string_functions"
 path = "tests/functions/string_functions.rs"
 
+[[test]]
+name = "vector_distance_functions"
+path = "tests/vector_distance_functions.rs"
+
 # DDL tests - Data Definition Language
 [[test]]
 name = "advanced_objects"
