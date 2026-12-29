@@ -24,9 +24,9 @@ pub fn rows_to_wire_format(rows: &[Row]) -> Vec<Vec<Option<Vec<u8>>>> {
         .collect()
 }
 
-/// Try to send selective column updates (0xF7) for row updates
+/// Try to encode selective column updates (0xF7) for row updates
 ///
-/// Returns `true` if selective updates were sent, `false` if caller should
+/// Returns `true` if selective updates were encoded, `false` if caller should
 /// fall back to regular updates.
 ///
 /// Selective updates are used when:
@@ -221,14 +221,7 @@ pub fn try_encode_selective_updates(
         }
     }
 
-    // Send the partial updates
     encode_subscription_partial_data(write_buf, observability, subscription_id, partial_updates);
-
-    // Record successful partial update sent
-    if let Some(metrics) = observability.metrics() {
-        metrics.record_partial_update_sent();
-    }
-
-    debug!("Sent selective column update (0xF7) for subscription {:?}", subscription_id);
+    debug!("Encoded selective column update (0xF7) for subscription {:?}", subscription_id);
     true
 }

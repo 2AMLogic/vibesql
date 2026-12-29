@@ -61,7 +61,7 @@ use self::{
     io::{flush_write_buffer, read_message},
     protocol::{send_backend_key_data, send_parameter_status, send_ready_for_query},
     query::execute_query,
-    subscription::{handle_subscribe, refresh_subscriptions},
+    subscription::{handle_subscribe, refresh_subscriptions, RefreshProgress},
 };
 use crate::{
     auth::PasswordStore,
@@ -433,7 +433,7 @@ impl ConnectionHandler {
         let mut idle_deadline: Option<tokio::time::Instant> = None;
 
         let mut pending_notification: Option<TableMutationNotification> = None;
-        let mut prepared = HashSet::new();
+        let mut refresh = RefreshProgress::default();
         'queries: loop {
             while let Some(msg) = FrontendMessage::decode(&mut self.read_buf)? {
                 if let ClientMessageResult::Terminate = self.handle_client_message(msg).await? {
@@ -471,12 +471,12 @@ impl ConnectionHandler {
                             &mut self.write_buf,
                             &n.affected_tables,
                             &mut self.write_half,
-                            &mut prepared,
+                            &mut refresh,
                         )
                         .await?;
                     }
                     pending_notification = None;
-                    prepared.clear();
+                    refresh = RefreshProgress::default();
                 } else {
                     match self.mutation_broadcast_rx.recv().await {
                         Ok(n) => {
@@ -511,6 +511,9 @@ impl ConnectionHandler {
             }
         }
 
+        if self.write_buf.is_empty() {
+            refresh.record_delivery(&self.observability);
+        }
         Ok(())
     }
 

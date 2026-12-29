@@ -23,7 +23,7 @@ use crate::{
     Row,
 };
 
-/// Encode a subscription update (either delta or full)
+/// Encode the update, returning whether a selective update awaits delivery.
 #[allow(clippy::too_many_arguments)]
 pub async fn encode_subscription_update(
     session: &mut Session,
@@ -36,7 +36,7 @@ pub async fn encode_subscription_update(
     last_hash: u64,
     last_result: Option<Vec<Row>>,
     filter: Option<String>,
-) {
+) -> bool {
     // Not the client's transaction read (#6910): see `execute_subscription_query`.
     match session.execute_subscription_query(query).await {
         Ok(ExecutionResult::Select { rows, columns }) => {
@@ -62,7 +62,7 @@ pub async fn encode_subscription_update(
             // Skip if results haven't changed
             if new_hash == last_hash {
                 debug!("Results unchanged for subscription {:?}", subscription_id);
-                return;
+                return false;
             }
 
             // Determine whether to send delta or full update
@@ -77,13 +77,13 @@ pub async fn encode_subscription_update(
                     old_rows,
                     &new_rows,
                 ) {
-                    // Selective updates sent successfully - update stored result
+                    // Store the result before the queued frame can be flushed.
                     subscription_manager.update_result_by_wire_id(
                         subscription_id,
                         new_hash,
                         new_rows,
                     );
-                    return;
+                    return true;
                 }
 
                 // Fall back to delta updates using PK columns
@@ -157,6 +157,7 @@ pub async fn encode_subscription_update(
             encode_subscription_error(write_buf, subscription_id, &format!("Query error: {}", e));
         }
     }
+    false
 }
 
 /// Encode delta updates to a subscription

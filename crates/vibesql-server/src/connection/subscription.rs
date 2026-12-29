@@ -298,9 +298,26 @@ pub async fn notify_affected_subscriptions(
         write_buf,
         &affected_tables,
         write_half,
-        &mut HashSet::new(),
+        &mut RefreshProgress::default(),
     )
     .await
+}
+
+#[derive(Default)]
+pub(super) struct RefreshProgress {
+    prepared: HashSet<[u8; 16]>,
+    selective_pending: bool,
+}
+
+impl RefreshProgress {
+    /// A frontend response can finish the pending frame during an interruption.
+    pub(super) fn record_delivery(&mut self, observability: &ObservabilityProvider) {
+        if std::mem::take(&mut self.selective_pending) {
+            if let Some(metrics) = observability.metrics() {
+                metrics.record_partial_update_sent();
+            }
+        }
+    }
 }
 
 /// Record each encoded update before awaiting delivery. The query loop can
@@ -316,17 +333,18 @@ pub(super) async fn refresh_subscriptions(
     write_buf: &mut BytesMut,
     affected_tables: &HashSet<String>,
     write_half: &mut OwnedWriteHalf,
-    prepared: &mut HashSet<[u8; 16]>,
+    progress: &mut RefreshProgress,
 ) -> Result<()> {
     if !write_buf.is_empty() {
         flush_write_buffer(write_half, write_buf).await?;
     }
+    progress.record_delivery(observability);
     for table in affected_tables {
         for (id, query, last_hash, last_result, filter) in
             subscription_manager.get_affected_subscriptions_for_connection(table, connection_id)
         {
-            if !prepared.contains(&id) {
-                encode_subscription_update(
+            if !progress.prepared.contains(&id) {
+                progress.selective_pending = encode_subscription_update(
                     session,
                     config,
                     observability,
@@ -339,8 +357,9 @@ pub(super) async fn refresh_subscriptions(
                     filter,
                 )
                 .await;
-                prepared.insert(id);
+                progress.prepared.insert(id);
                 flush_write_buffer(write_half, write_buf).await?;
+                progress.record_delivery(observability);
             }
         }
     }
