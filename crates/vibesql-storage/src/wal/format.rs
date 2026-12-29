@@ -77,7 +77,8 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 ///   image logged for an FK child whose `REFERENCES` clause a parent rename rewrote). v1-v7
 ///   `Update`/`Delete` entries decode without the rowids and replay by physical position, as
 ///   before.
-pub const WAL_VERSION: u32 = 8;
+/// - v9 adds the full-text kind to index definitions and ALTER table images.
+pub const WAL_VERSION: u32 = 9;
 
 /// Size of the WAL header in bytes
 pub const WAL_HEADER_SIZE: usize = 32;

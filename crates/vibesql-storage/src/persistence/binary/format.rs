@@ -129,7 +129,10 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   they were silently dropped on reload. v20 and earlier files remain readable (the read path is
 ///   gated on `version >= 21`; absence keeps the prior behavior). A v21 file opened by a v20 binary
 ///   is rejected cleanly by `read_header` (version > VERSION). Issue #6900.
-pub const VERSION: u8 = 21;
+/// - v22 includes tables from all persistent schemas. Non-main table names in catalog records are
+///   schema-qualified. A final section stores full-text definitions (index, schema, table, field
+///   count and field names). The first lookup builds postings from the recovered rows.
+pub const VERSION: u8 = 22;
 
 /// Type tags for binary serialization
 #[repr(u8)]

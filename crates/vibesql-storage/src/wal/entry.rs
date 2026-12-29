@@ -281,6 +281,8 @@ pub struct WalIndexDefinition {
 pub enum WalIndexKind {
     /// Ordinary B-tree index (also every definition from a v6 log).
     BTree,
+    /// Full-text postings over an ordered list of text columns (v9+).
+    Fulltext,
     /// Spatial (R-tree) index over one geometry column.
     Spatial,
     /// IVFFlat vector index.
@@ -930,6 +932,7 @@ fn write_index_definition<W: Write>(
     match def.kind {
         WalIndexKind::BTree => write_u8(writer, 0)?,
         WalIndexKind::Spatial => write_u8(writer, 1)?,
+        WalIndexKind::Fulltext => write_u8(writer, 4)?,
         WalIndexKind::IVFFlat { metric, lists } => {
             write_u8(writer, 2)?;
             write_metric(writer, metric)?;
@@ -1022,6 +1025,7 @@ fn read_index_definition<R: Read>(
         match read_u8(reader)? {
             0 => WalIndexKind::BTree,
             1 => WalIndexKind::Spatial,
+            4 if version >= 9 => WalIndexKind::Fulltext,
             2 => {
                 let metric = read_metric(reader)?;
                 WalIndexKind::IVFFlat { metric, lists: read_u32(reader)? }
@@ -1456,6 +1460,17 @@ mod tests {
             let decoded = WalEntry::deserialize(&mut &buf[..]).unwrap();
             assert_eq!(entry, decoded);
         }
+    }
+
+    #[test]
+    fn fulltext_kind_requires_v9_and_unknown_kinds_fail() {
+        let entry = kind_entry(WalIndexKind::Fulltext);
+        let mut bytes = Vec::new();
+        entry.serialize(&mut bytes).unwrap();
+        assert_eq!(WalEntry::deserialize(&mut &bytes[..]).unwrap(), entry);
+        assert!(WalEntry::deserialize_versioned(&mut &bytes[..], 8).is_err());
+        *bytes.last_mut().unwrap() = 255;
+        assert!(WalEntry::deserialize(&mut &bytes[..]).is_err());
     }
 
     /// A v6 log's definition has no kind trailer: it must still decode, as a

@@ -1877,6 +1877,24 @@ fn test_attached_table_index_not_persisted_to_main_snapshot() {
 // ============================================================================
 
 #[test]
+fn fulltext_attachment_rebinds_the_definition_to_the_new_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("docs.vbsql");
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.execute("CREATE TABLE docs(title TEXT)").unwrap();
+    ex.execute(&format!("ATTACH '{}' AS aux", file.display())).unwrap();
+    ex.execute("CREATE TABLE aux.docs(body TEXT)").unwrap();
+    ex.execute("INSERT INTO aux.docs VALUES ('pear')").unwrap();
+    ex.db.create_fulltext_index("search", "aux.docs", &["body"]).unwrap();
+    ex.execute("DETACH aux").unwrap();
+    ex.execute(&format!("ATTACH '{}' AS library", file.display())).unwrap();
+    let lookup = ex.db.lookup_fulltext_index("library.search").unwrap();
+    assert_eq!(lookup.metadata().schema, "library");
+    assert_eq!(lookup.index().doc_freq("pear"), 1);
+    assert!(ex.db.get_fulltext_index_metadata("main.search").is_none());
+}
+
+#[test]
 fn test_attach_save_exit_reattach_round_trip_with_own_file() {
     // Core Phase 2 acceptance scenario: session A attaches a real file,
     // creates and populates a table, and exits cleanly; a fresh session B

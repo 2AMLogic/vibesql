@@ -1,0 +1,239 @@
+//! Exercise the storage API, real dump loaders and the WAL emitted by SQL DML and ALTER.
+
+use std::path::Path;
+
+use vibesql_executor::load_sql_dump;
+use vibesql_storage::{
+    database::indexes::fulltext::{Bm25Params, FulltextQuery},
+    wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager},
+    Database, FulltextIndexMetadata, StorageError,
+};
+
+use super::{ok, FulltextIndex, SqlValue};
+
+fn assert_index(db: &Database, schema: &str, name: &str, table: &str, fields: &[&str]) {
+    let qualified = format!("{schema}.{name}");
+    let lookup = db.lookup_fulltext_index(&qualified).unwrap();
+    assert_eq!(
+        lookup.metadata(),
+        &FulltextIndexMetadata {
+            index_name: name.into(),
+            table_name: table.into(),
+            schema: schema.into(),
+            columns: fields.iter().map(|c| c.to_string()).collect(),
+        }
+    );
+    assert!(!db.index_exists(&qualified));
+    assert!(!db.catalog.index_name_exists_in_schema(schema, name));
+
+    let table = db.get_table(&format!("{schema}.{table}")).unwrap();
+    let fresh = FulltextIndex::from_documents(table.scan_live().map(|(pos, row)| {
+        let values = fields.iter().filter_map(|c| {
+            match &row.values[table.schema.get_column_index(c).unwrap()] {
+                SqlValue::Varchar(text) => Some(text.as_str()),
+                _ => None,
+            }
+        });
+        (pos as u64, values)
+    }));
+    assert_eq!(**lookup.index(), fresh);
+    let query = FulltextQuery::parse("green pear");
+    assert_eq!(
+        lookup.index().search(&query, &Bm25Params::default()),
+        fresh.search(&query, &Bm25Params::default())
+    );
+}
+
+fn snapshots(db: &Database, dir: &Path) -> Vec<Database> {
+    let binary = dir.join("db.vbsql");
+    db.save_binary(&binary).unwrap();
+    let json = dir.join("db.json");
+    db.save_json(&json).unwrap();
+    let dump = dir.join("db.sql");
+    db.save_sql_dump(&dump).unwrap();
+    vec![
+        Database::load_binary(binary).unwrap(),
+        Database::load_json(json).unwrap(),
+        load_sql_dump(dump).unwrap(),
+    ]
+}
+
+fn session_tables(db: &mut Database) {
+    ok(db, "CREATE TEMP TABLE docs(title TEXT)");
+    db.catalog.attach_database("attached", ":memory:").unwrap();
+    ok(db, "CREATE TABLE attached.docs(title TEXT)");
+    for owner in ["temp", "attached"] {
+        db.create_fulltext_index("scratch", &format!("{owner}.docs"), &["title"]).unwrap();
+        // A drop of a session index must never drop a namesake in main.
+        db.create_fulltext_index("Search", &format!("{owner}.docs"), &["title"]).unwrap();
+        db.drop_fulltext_index(&format!("{owner}.Search")).unwrap();
+    }
+}
+
+#[test]
+fn snapshots_restore_qualified_definitions_fields_and_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::new();
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE docs(title TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('lemon')");
+    db.create_fulltext_index("Search", "docs", &["title"]).unwrap();
+    ok(&mut db, r#"CREATE TABLE archive.docs(title TEXT, "Full text" TEXT)"#);
+    ok(&mut db, "INSERT INTO archive.docs VALUES ('green', 'pear pear'), ('pear', NULL)");
+    db.create_fulltext_index("Search", "archive.docs", &["Full text", "title"]).unwrap();
+    // A namesake of a different kind must stay in its own schema as well.
+    ok(&mut db, r#"CREATE INDEX archive.by_field ON docs("Full text")"#);
+    db.create_fulltext_index("by_field", "main.docs", &["title"]).unwrap();
+    session_tables(&mut db);
+
+    for loaded in snapshots(&db, dir.path()) {
+        assert_index(&loaded, "archive", "Search", "docs", &["Full text", "title"]);
+        assert_index(&loaded, "main", "by_field", "docs", &["title"]);
+        assert!(loaded.index_exists("archive.by_field"));
+        assert_index(&loaded, "main", "Search", "docs", &["title"]);
+        assert_eq!(
+            loaded.lookup_fulltext_index("archive.Search").unwrap().index().doc_freq("pear"),
+            2
+        );
+        assert_eq!(
+            loaded.lookup_fulltext_index("main.Search").unwrap().index().doc_freq("lemon"),
+            1
+        );
+        assert!(loaded.get_fulltext_index_metadata("scratch").is_none());
+        assert!(loaded.get_table("attached.docs").is_none());
+    }
+    let attached_file = dir.path().join("attached.sql");
+    db.save_attached_schema_sql_dump("attached", &attached_file).unwrap();
+    assert_index(&load_sql_dump(attached_file).unwrap(), "main", "scratch", "docs", &["title"]);
+}
+
+fn logged_db(dir: &Path) -> Database {
+    let mut db = Database::new();
+    db.enable_persistence(
+        PersistenceEngine::new(dir.join("db.wal"), PersistenceConfig::default()).unwrap(),
+    );
+    db
+}
+
+fn reopen(db: &Database, dir: &Path) -> Database {
+    db.sync_persistence().unwrap();
+    RecoveryManager::new(dir.join("checkpoints")).with_wal(dir.join("db.wal")).recover().unwrap().0
+}
+
+#[test]
+fn committed_rows_and_definitions_survive_with_and_without_checkpoint() {
+    for checkpoint in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = logged_db(dir.path());
+        ok(&mut db, "CREATE SCHEMA archive");
+        ok(&mut db, "CREATE TABLE archive.docs(id INTEGER, title TEXT, body TEXT)");
+        ok(&mut db, "INSERT INTO archive.docs VALUES (1,'pear',NULL), (2,'ripe','banana')");
+        ok(&mut db, "BEGIN");
+        db.create_fulltext_index("Search", "archive.docs", &["title"]).unwrap();
+        db.drop_fulltext_index("archive.Search").unwrap();
+        db.create_fulltext_index("Search", "archive.docs", &["body", "title"]).unwrap();
+        ok(&mut db, "COMMIT");
+        if checkpoint {
+            db.sync_persistence().unwrap();
+            let lsn = db.persistence_next_lsn().unwrap() - 1;
+            CheckpointWriter::new(dir.path().join("checkpoints"))
+                .unwrap()
+                .create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 1)
+                .unwrap();
+            db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+        }
+        assert_index(&reopen(&db, dir.path()), "archive", "Search", "docs", &["body", "title"]);
+        db.catalog.set_current_schema("archive").unwrap();
+        ok(&mut db, "BEGIN");
+        ok(&mut db, "UPDATE archive.docs SET body = 'green' WHERE id = 1");
+        ok(&mut db, "DELETE FROM archive.docs WHERE id = 2");
+        ok(&mut db, "INSERT INTO archive.docs VALUES (3,'pear','green green')");
+        ok(&mut db, "COMMIT");
+
+        // Explicit rollback and a crash with an open transaction both leave
+        // the last committed definition and corpus in place.
+        for rollback in [true, false] {
+            ok(&mut db, "BEGIN");
+            ok(&mut db, "DELETE FROM archive.docs");
+            db.drop_fulltext_index("archive.Search").unwrap();
+            db.create_fulltext_index("aborted", "archive.docs", &["body"]).unwrap();
+            if rollback {
+                ok(&mut db, "ROLLBACK");
+            }
+            let loaded = reopen(&db, dir.path());
+            assert_index(&loaded, "archive", "Search", "docs", &["body", "title"]);
+            let search = loaded.lookup_fulltext_index("archive.Search").unwrap();
+            assert_eq!(search.index().doc_count(), 2);
+            assert_eq!(search.index().doc_freq("green"), 2);
+            assert_eq!(search.index().doc_freq("banana"), 0);
+            assert!(loaded.get_fulltext_index_metadata("archive.aborted").is_none());
+        }
+    }
+}
+
+#[test]
+fn wal_replays_renames_unreadable_fields_and_table_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = logged_db(dir.path());
+    ok(&mut db, "CREATE TABLE docs(title TEXT, body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('green', 'pear')");
+    db.create_fulltext_index("Search", "docs", &["title", "body"]).unwrap();
+    session_tables(&mut db);
+    let loaded = reopen(&db, dir.path());
+    assert_index(&loaded, "main", "Search", "docs", &["title", "body"]);
+    assert!(loaded.get_fulltext_index_metadata("scratch").is_none());
+    ok(&mut db, "ALTER TABLE main.docs RENAME TO articles");
+    ok(&mut db, "ALTER TABLE articles RENAME COLUMN body TO content");
+    let loaded = reopen(&db, dir.path());
+    assert_index(&loaded, "main", "Search", "articles", &["title", "content"]);
+    assert_eq!(loaded.lookup_fulltext_index("Search").unwrap().index().doc_freq("pear"), 1);
+    ok(&mut db, "ALTER TABLE articles DROP COLUMN content");
+    let mut copies = snapshots(&db, dir.path());
+    copies.push(reopen(&db, dir.path()));
+    for loaded in copies {
+        assert_eq!(
+            loaded.get_fulltext_index_metadata("Search").unwrap().columns,
+            ["title", "content"]
+        );
+        assert!(matches!(
+            loaded.lookup_fulltext_index("Search"),
+            Err(StorageError::ColumnNotFound { .. })
+        ));
+    }
+    ok(&mut db, "DROP TABLE articles");
+    assert!(reopen(&db, dir.path()).get_fulltext_index_metadata("Search").is_none());
+}
+
+#[test]
+fn standalone_wal_drop_and_wrong_json_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = logged_db(dir.path());
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    db.create_fulltext_index("idx", "docs", &["body"]).unwrap();
+    let json = dir.path().join("db.json");
+    db.save_json(&json).unwrap();
+    let mut dump: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    for wrong_kind in ["unknown", "btree"] {
+        dump["indexes"][0]["kind"] = wrong_kind.into();
+        std::fs::write(&json, dump.to_string()).unwrap();
+        assert!(Database::load_json(&json).is_err());
+    }
+    db.drop_fulltext_index("idx").unwrap();
+    let loaded = reopen(&db, dir.path());
+    assert!(loaded.get_fulltext_index_metadata("idx").is_none());
+    assert!(!loaded.index_exists("idx"));
+}
+
+#[test]
+fn malformed_sql_dump_definitions_fail_during_load() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for sql in [
+        "CREATE FULLTEXT INDEX idx ON docs (body DESC)",
+        "CREATE FULLTEXT INDEX idx ON docs (lower(body))",
+        "CREATE FULLTEXT INDEX idx ON docs (body) WHERE body IS NOT NULL",
+    ] {
+        std::fs::write(file.path(), format!("CREATE TABLE docs(body TEXT);\n{sql};")).unwrap();
+        assert!(load_sql_dump(file.path()).is_err(), "{sql}");
+    }
+}

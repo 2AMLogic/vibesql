@@ -83,6 +83,16 @@ impl Database {
         }
     }
 
+    /// The physical table key replay needs, independent of the session's
+    /// current schema. Session-local tables never reach the main WAL.
+    pub(super) fn wal_table_name(&self, name: &str) -> Option<String> {
+        if !self.persistence_enabled() {
+            return None;
+        }
+        let name = self.resolve_table_key_for_write(name).unwrap_or_else(|| name.to_owned());
+        (!self.is_temp_table(&name)).then_some(name)
+    }
+
     /// Get the next table ID and increment the counter
     pub(super) fn next_table_id(&mut self) -> u32 {
         let id = self.next_table_id;
@@ -184,18 +194,16 @@ impl Database {
     ) {
         // Session-scoped tables (temp schemas, ATTACHed database schemas) are
         // never persisted to WAL (#6310).
-        if !self.persistence_enabled() || self.is_temp_table(table_name) {
-            return;
-        }
+        let Some(table_name) = self.wal_table_name(table_name) else { return };
         // Stable row identity (WAL format v8, #6893): every caller emits the
         // Delete while the row is still stored at `row_id`, so its effective
         // rowid can be read here. Replay locates the row by this rowid rather
         // than by the physical position, which compaction and checkpoints
         // (tombstones are not written) both renumber.
-        let rowid = self.get_table(table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
+        let rowid = self.get_table(&table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
         self.emit_wal_op(WalOp::Delete {
-            table_id: self.table_name_to_id(table_name),
-            table_name: table_name.to_string(),
+            table_id: self.table_name_to_id(&table_name),
+            table_name,
             row_id,
             old_values,
             rowid,
@@ -296,12 +304,8 @@ impl Database {
         table_name: &str,
         with_rows: bool,
     ) -> Result<Option<WalOp>, StorageError> {
-        if !self.persistence_enabled() || self.is_temp_table(table_name) {
-            return Ok(None);
-        }
-        let Some(table) = self.get_table(table_name) else {
-            return Ok(None);
-        };
+        let Some(table_name) = self.wal_table_name(table_name) else { return Ok(None) };
+        let Some(table) = self.get_table(&table_name) else { return Ok(None) };
         let mut schema_data = Vec::new();
         crate::persistence::binary::schema_record::write_table_schema_record(
             &mut schema_data,
@@ -317,16 +321,15 @@ impl Database {
                 .collect()
         });
         Ok(Some(WalOp::ReplaceTable {
-            table_id: self.table_name_to_id(table_name),
-            table_name: table_name.to_string(),
+            table_id: self.table_name_to_id(&table_name),
             schema_data,
-            indexes: self.wal_index_images_for_table(table_name),
+            indexes: self.wal_index_images_for_table(&table_name),
+            table_name,
             rows,
         }))
     }
 
-    /// Every index definition of `table_name` (B-tree, spatial, IVFFlat,
-    /// HNSW) as the live engine holds it after the ALTER.
+    /// Every index definition of `table_name` as the live engine holds it after the ALTER.
     fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
         let mut images = Vec::new();
         for meta in self.persistable_btree_indexes() {
@@ -396,6 +399,13 @@ impl Database {
                     sql_source: meta.sql_source.clone(),
                     kind,
                 },
+            });
+        }
+        for meta in self.list_fulltext_indexes_for_table(table_name) {
+            images.push(crate::wal::WalIndexImage {
+                index_name: meta.index_name.clone(),
+                is_unique: false,
+                definition: meta.wal_definition(),
             });
         }
         images
@@ -503,8 +513,13 @@ impl Database {
 
     /// Whether `schema` is session-scoped (a temp schema or an ATTACHed
     /// database schema) and therefore never persisted to WAL (#6310).
-    fn is_session_scoped_schema(&self, schema: &str) -> bool {
+    pub(super) fn is_session_scoped_schema(&self, schema: &str) -> bool {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
+    }
+
+    /// Physical tables in persistent schemas, qualified to bypass temp shadowing.
+    pub(crate) fn persistable_table_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.catalog.list_all_tables().into_iter().filter(|name| !self.is_temp_table(name))
     }
 
     /// Whether a table constraint generated this index, so reloading the

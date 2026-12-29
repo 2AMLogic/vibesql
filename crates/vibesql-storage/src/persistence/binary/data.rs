@@ -75,18 +75,14 @@ fn read_row_version_prefix<R: Read>(reader: &mut R) -> Result<(u64, Option<u64>)
 }
 
 pub fn write_data<W: Write>(writer: &mut W, db: &Database) -> Result<(), StorageError> {
-    let table_names = db.catalog.list_tables();
-
-    // Qualify with the current schema so temp-shadowing does not substitute an
-    // ephemeral TEMP table's rows for the same-named main-schema table's rows
-    // (mirrors the schema-write fix for pragma-6.6.4; a TEMP table is never
-    // persisted). `list_tables()` yields only current-schema names.
-    let current_schema = db.catalog.get_current_schema().to_string();
-    for table_name in table_names {
-        let qualified_name = format!("{}.{}", current_schema, table_name);
-        if let Some(table) = db.get_table(&qualified_name) {
-            // Write table name
-            write_string(writer, &table_name)?;
+    for table_name in db.persistable_table_names() {
+        if let Some(table) = db.get_table(&table_name) {
+            // Keep the historical bare data name for ordinary main tables.
+            let name = table_name
+                .strip_prefix("main.")
+                .filter(|n| !n.contains('.'))
+                .unwrap_or(&table_name);
+            write_string(writer, name)?;
 
             // Write row count
             write_u64(writer, table.row_count() as u64)?;
@@ -170,7 +166,7 @@ pub(crate) fn read_data_deferring_index_bodies<R: Read>(
     db: &mut Database,
     version: u8,
 ) -> Result<(), StorageError> {
-    let table_count = db.catalog.list_tables().len();
+    let table_count = db.persistable_table_names().count();
 
     // Track tables that were loaded so we can rebuild their indexes
     let mut loaded_tables = Vec::with_capacity(table_count);

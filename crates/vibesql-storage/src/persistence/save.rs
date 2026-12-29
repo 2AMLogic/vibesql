@@ -111,7 +111,7 @@ impl Database {
                 // Attached schemas are session-scoped (#6310) and never persisted.
                 && !self.catalog.is_attached_schema(schema_name)
             {
-                writeln!(writer, "CREATE SCHEMA {};", schema_name)
+                writeln!(writer, "CREATE SCHEMA {};", quote_identifier(schema_name))
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
         }
@@ -167,14 +167,8 @@ impl Database {
                 // (from `schema.list_tables()`) is the case-folded key.
                 let original_name = &table.schema.name;
                 // For default schema, use unqualified name in output for cleaner SQL
-                let output_name = if schema_name == vibesql_catalog::DEFAULT_SCHEMA {
-                    original_name.clone()
-                } else {
-                    format!("{}.{}", schema_name, original_name)
-                };
-                // CREATE TABLE statement
+                let quoted_output_name = quote_schema_object(schema_name, original_name);
                 let schema = &table.schema;
-                let quoted_output_name = quote_identifier(&output_name);
 
                 // Emit the verbatim original CREATE TABLE text when we captured
                 // it (issue #5619), so sqlite_master.sql keeps the user's exact
@@ -248,6 +242,7 @@ impl Database {
                 write_special_index(
                     &mut writer,
                     &vector.index_type,
+                    owner,
                     &metadata.index_name,
                     &metadata.table_name,
                     column_name,
@@ -276,7 +271,7 @@ impl Database {
             write!(
                 writer,
                 " INDEX {} ON {} (",
-                quote_identifier(&metadata.index_name),
+                quote_schema_object(owner, &metadata.index_name),
                 quote_identifier(&metadata.table_name)
             )
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -330,7 +325,12 @@ impl Database {
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
         // #6890). Session-scoped ones are left out, as above.
-        write_spatial_indexes(&mut writer, self.persistable_spatial_indexes())?;
+        for meta in self.persistable_spatial_indexes() {
+            write_spatial_index(&mut writer, meta, &meta.schema)?;
+        }
+        for meta in self.persistable_fulltext_indexes() {
+            write_fulltext_index(&mut writer, meta, &meta.schema)?;
+        }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -859,6 +859,7 @@ impl Database {
                 write_special_index(
                     &mut writer,
                     &vector.index_type,
+                    vibesql_catalog::DEFAULT_SCHEMA,
                     &metadata.index_name,
                     &metadata.table_name,
                     column_name,
@@ -933,13 +934,19 @@ impl Database {
             writeln!(writer, ";")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
-        write_spatial_indexes(
-            &mut writer,
-            self.iter_spatial_index_metadata()
-                .filter(|metadata| metadata.schema.eq_ignore_ascii_case(schema_name)),
-        )?;
+        for meta in self
+            .iter_spatial_index_metadata()
+            .filter(|m| m.schema.eq_ignore_ascii_case(schema_name))
+        {
+            write_spatial_index(&mut writer, meta, vibesql_catalog::DEFAULT_SCHEMA)?;
+        }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+
+        // In an attachment's own file the target schema is main.
+        for meta in self.fulltext_indexes().filter(|m| m.schema.eq_ignore_ascii_case(schema_name)) {
+            write_fulltext_index(&mut writer, meta, vibesql_catalog::DEFAULT_SCHEMA)?;
+        }
 
         // Views owned by this attached schema (#6407). A view created as
         // `CREATE VIEW aux.v1 AS SELECT x FROM aux.t` is homed in the `aux`
@@ -1055,6 +1062,23 @@ impl Database {
     }
 }
 
+fn write_fulltext_index<W: Write>(
+    writer: &mut W,
+    meta: &crate::FulltextIndexMetadata,
+    schema: &str,
+) -> Result<(), StorageError> {
+    let fields: Vec<_> = meta.columns.iter().map(|c| quote_identifier(c)).collect();
+    writeln!(
+        writer,
+        "CREATE FULLTEXT INDEX {} ON {}.{} ({});",
+        quote_identifier(&meta.index_name),
+        quote_identifier(schema),
+        quote_identifier(&meta.table_name),
+        fields.join(", ")
+    )
+    .map_err(|e| StorageError::IoError(e.to_string()))
+}
+
 /// Emit `INSERT INTO ...` statements for a table's live (non-deleted) rows.
 ///
 /// Shared by the verbatim and reconstructed CREATE TABLE paths so that a table
@@ -1113,20 +1137,19 @@ fn write_table_data<W: Write>(
     Ok(())
 }
 
-fn write_spatial_indexes<'a, W: Write>(
+fn write_spatial_index<W: Write>(
     writer: &mut W,
-    indexes: impl Iterator<Item = &'a SpatialIndexMetadata>,
+    meta: &SpatialIndexMetadata,
+    schema: &str,
 ) -> Result<(), StorageError> {
-    for meta in indexes {
-        write_special_index(
-            writer,
-            &vibesql_catalog::IndexType::RTree,
-            &meta.index_name,
-            &meta.table_name,
-            &meta.column_name,
-        )?;
-    }
-    Ok(())
+    write_special_index(
+        writer,
+        &vibesql_catalog::IndexType::RTree,
+        schema,
+        &meta.index_name,
+        &meta.table_name,
+        &meta.column_name,
+    )
 }
 
 /// Emit the DDL of a spatial / IVFFlat / HNSW index through the catalog's
@@ -1134,13 +1157,14 @@ fn write_spatial_indexes<'a, W: Write>(
 fn write_special_index<W: Write>(
     writer: &mut W,
     index_type: &vibesql_catalog::IndexType,
+    schema: &str,
     index_name: &str,
     table_name: &str,
     column_name: &str,
 ) -> Result<(), StorageError> {
     let sql = index_type
         .special_create_sql(
-            &quote_identifier(index_name),
+            &quote_schema_object(schema, index_name),
             &quote_identifier(table_name),
             &quote_identifier(column_name),
         )
@@ -1291,6 +1315,15 @@ fn strip_schema_qualifier(sql: &str, schema_name: &str) -> String {
     }
 
     out
+}
+
+fn quote_schema_object(schema: &str, name: &str) -> String {
+    let name = quote_identifier(name);
+    if schema == vibesql_catalog::DEFAULT_SCHEMA {
+        name
+    } else {
+        format!("{}.{name}", quote_identifier(schema))
+    }
 }
 
 /// Quote an identifier if it contains special characters or starts with a digit.

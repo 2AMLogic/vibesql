@@ -989,7 +989,25 @@ impl RecoveryManager {
                             let parents = parent_column_lookup(db, &schema, &table_name);
                             rehydrate_constraints_from_sql_source(&mut schema, &parents)?;
 
-                            if let Err(e) = db.create_table(schema) {
+                            // CREATE SCHEMA has no WAL op. A durable table record
+                            // carries its owner even in a WAL-only database.
+                            let result = if let Some((owner, _)) = table_name.split_once('.') {
+                                if !db.catalog.schema_exists(owner) {
+                                    db.catalog
+                                        .create_schema(owner.to_string())
+                                        .map_err(|e| StorageError::CatalogError(e.to_string()))?;
+                                }
+                                let id = vibesql_catalog::TableIdentifier::qualified(
+                                    owner,
+                                    false,
+                                    &schema.name,
+                                    false,
+                                );
+                                db.create_table_with_identifier(schema, id)
+                            } else {
+                                db.create_table(schema)
+                            };
+                            if let Err(e) = result {
                                 log::warn!(
                                     "Failed to create table {} during recovery: {}",
                                     table_name,
@@ -1100,7 +1118,7 @@ impl RecoveryManager {
                 }
             },
             WalOp::DropIndex { index_id: _, index_name, owner } => match owner {
-                Some(owner) => replay_drop_index(db, &index_name, &owner),
+                Some(owner) => replay_drop_index(db, &index_name, &owner)?,
                 None => {
                     // Thin op (v5-or-earlier log, or an index dropped without
                     // catalog metadata): the owning schema is unknown, so a
@@ -1287,6 +1305,24 @@ fn replay_create_index(
         kind,
     } = definition;
 
+    if kind == WalIndexKind::Fulltext {
+        if unique
+            || where_clause.is_some()
+            || qualified_table_name != format!("{schema}.{table_name}")
+        {
+            return Err(StorageError::IoError(format!(
+                "Invalid WAL full-text definition '{index_name}'"
+            )));
+        }
+        db.restore_fulltext_index(crate::FulltextIndexMetadata::from_index_columns(
+            index_name.into(),
+            schema,
+            table_name,
+            columns,
+        )?)?;
+        return Ok(true);
+    }
+
     if db.get_table(&qualified_table_name).is_none() {
         log::warn!(
             "Skipping CreateIndex {} during recovery: table {} not found",
@@ -1416,7 +1452,9 @@ fn replay_create_spatial_or_vector_index(
         matches!(table.schema.columns[col_idx].data_type, vibesql_types::DataType::Vector { .. });
 
     let index_type = match kind {
-        WalIndexKind::BTree => unreachable!("B-tree replay is handled by the caller"),
+        WalIndexKind::BTree | WalIndexKind::Fulltext => {
+            unreachable!("handled by replay_create_index")
+        }
         WalIndexKind::Spatial => IndexType::RTree,
         WalIndexKind::IVFFlat { metric, lists } => {
             if !is_vector {
@@ -1600,11 +1638,7 @@ fn build_spatial_or_vector_body(
     result.map_err(|e| e.to_string())
 }
 
-/// Replay a WAL format v6+ `DropIndex` naming its owning schema and table
-/// (issue #6741): drop exactly that index from the catalog and the storage
-/// index manager, mirroring `DropIndexExecutor`. An index that is already
-/// absent (e.g. never captured by the loaded checkpoint) is a no-op.
-/// Re-register table `table_name`'s B-tree indexes from a `ReplaceTable`
+/// Re-register table `table_name`'s indexes from a `ReplaceTable`
 /// image: drop the ones replay currently holds for the table and create
 /// exactly the image's set. The image carries the definitions as the live
 /// engine held them after the ALTER, so an index retargeted by RENAME COLUMN
@@ -1615,6 +1649,16 @@ fn replay_table_index_images(
     table_name: &str,
     images: Vec<crate::wal::WalIndexImage>,
 ) -> Result<(), StorageError> {
+    for image in &images {
+        if image.definition.kind == WalIndexKind::Fulltext
+            && !image.definition.qualified_table_name.eq_ignore_ascii_case(table_name)
+        {
+            return Err(StorageError::IoError(format!(
+                "WAL full-text index '{}' does not belong to table image '{}'",
+                image.index_name, table_name
+            )));
+        }
+    }
     let bare = |t: &str| t.rsplit_once('.').map_or(t, |(_, b)| b).to_string();
     let (image_schema, image_table) = images
         .first()
@@ -1657,13 +1701,16 @@ fn replay_table_index_images(
             note(&meta.index_name, &meta.schema, &meta.table_name);
         }
     }
+    for meta in db.list_fulltext_indexes_for_table(table_name) {
+        note(&meta.index_name, &meta.schema, &meta.table_name);
+    }
     for meta in db.catalog.list_all_indexes() {
         if supersedes(&meta.name, &meta.schema, &meta.table_name) {
             note(&meta.name, &meta.schema, &meta.table_name);
         }
     }
     for (name, owner) in &existing {
-        replay_drop_index(db, name, owner);
+        replay_drop_index(db, name, owner)?;
     }
     for image in images {
         replay_create_index(db, &image.index_name, image.is_unique, image.definition)?;
@@ -1671,10 +1718,26 @@ fn replay_table_index_images(
     Ok(())
 }
 
-fn replay_drop_index(db: &mut Database, index_name: &str, owner: &WalIndexOwner) {
+/// Replay a WAL format v6+ `DropIndex` naming its owning schema and table
+/// (issue #6741): drop exactly that index from the catalog and the storage
+/// index manager, mirroring `DropIndexExecutor`. An index that is already
+/// absent (e.g. never captured by the loaded checkpoint) is a no-op.
+fn replay_drop_index(
+    db: &mut Database,
+    index_name: &str,
+    owner: &WalIndexOwner,
+) -> Result<(), StorageError> {
     let qualified_table = format!("{}.{}", owner.schema, owner.table_name);
     let qualified_index = format!("{}.{}", owner.schema, index_name);
 
+    if let Some(meta) = db.get_fulltext_index_metadata(&qualified_index) {
+        if !meta.table_name.eq_ignore_ascii_case(&owner.table_name) {
+            return Err(StorageError::IoError(format!(
+                "WAL drop of '{qualified_index}' has the wrong owning table '{qualified_table}'"
+            )));
+        }
+        return db.drop_fulltext_index(&qualified_index);
+    }
     if let Err(e) = db.catalog.drop_index(&qualified_table, index_name) {
         log::debug!("DropIndex {} during recovery: no catalog entry ({})", index_name, e);
     }
@@ -1689,6 +1752,7 @@ fn replay_drop_index(db: &mut Database, index_name: &str, owner: &WalIndexOwner)
             log::warn!("Failed to drop spatial index {} during recovery: {}", index_name, e);
         }
     }
+    Ok(())
 }
 
 /// Deserialize a table schema from the WAL format
@@ -1910,10 +1974,12 @@ fn parent_column_lookup(
             }
         };
 
-    for name in db.list_tables() {
-        if let Some(table) = db.get_table(&name) {
+    let owner = qualified_name.split_once('.').map_or(vibesql_catalog::DEFAULT_SCHEMA, |(s, _)| s);
+    for name in db.catalog.list_tables_in_schema(owner) {
+        let qualified = format!("{owner}.{name}");
+        if let Some(table) = db.get_table(&qualified) {
             let cols: Vec<String> = table.schema.columns.iter().map(|c| c.name.clone()).collect();
-            insert_keys(&mut parents, &name, &cols);
+            insert_keys(&mut parents, &qualified, &cols);
         }
     }
 

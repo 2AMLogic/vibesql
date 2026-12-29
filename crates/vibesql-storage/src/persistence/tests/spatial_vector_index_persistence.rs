@@ -238,6 +238,8 @@ fn v19_bytes(db: &Database) -> Vec<u8> {
     header[5] = 19;
     let mut catalog = Vec::new();
     write_catalog(&mut catalog, db).unwrap();
+    // This fixture has no full-text definitions (v22).
+    assert_eq!(catalog.split_off(catalog.len() - 4), [0; 4]);
     // Drop the trailing v21 complete-schema section first.
     let mut v21_section = Vec::new();
     crate::persistence::binary::catalog::write_full_schema_section(&mut v21_section, db).unwrap();

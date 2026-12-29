@@ -110,6 +110,8 @@ pub type JsonRow = HashMap<String, serde_json::Value>;
 /// Index representation
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JsonIndex {
+    #[serde(default, skip_serializing_if = "JsonIndexKind::is_btree")]
+    pub kind: JsonIndexKind,
     pub name: String,
     pub table: String,
     pub columns: Vec<JsonIndexColumn>,
@@ -117,10 +119,27 @@ pub struct JsonIndex {
     pub unique: bool,
 }
 
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonIndexKind {
+    #[default]
+    BTree,
+    Fulltext,
+}
+
+impl JsonIndexKind {
+    fn is_btree(&self) -> bool {
+        *self == Self::BTree
+    }
+}
+
 /// Index column with sort direction - supports both column references and expressions
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JsonIndexColumn {
+    /// Full-text columns are plain strings. Older readers reject this shape,
+    /// so they cannot silently reconstruct one as an ordered-key index.
+    FulltextField(String),
     /// Simple column reference
     Column {
         name: String,
@@ -237,18 +256,14 @@ impl Database {
     /// Convert Database to JSON representation
     fn to_json_database(&self, include_metadata: bool) -> Result<JsonDatabase, StorageError> {
         // Metadata
-        let vibesql = if include_metadata {
-            JsonMetadata {
-                version: "1.0".to_string(),
-                format: "json".to_string(),
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            JsonMetadata {
-                version: "1.0".to_string(),
-                format: "json".to_string(),
-                timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
-            }
+        let vibesql = JsonMetadata {
+            version: "1.1".into(),
+            format: "json".into(),
+            timestamp: if include_metadata {
+                chrono::Utc::now()
+            } else {
+                chrono::DateTime::from_timestamp(0, 0).unwrap()
+            },
         };
 
         // Schemas (excluding default and temp schemas which are auto-created)
@@ -271,7 +286,7 @@ impl Database {
 
         // Tables with data
         let mut tables = Vec::new();
-        for table_name in self.catalog.list_tables() {
+        for table_name in self.persistable_table_names() {
             if let Some(table) = self.get_table(&table_name) {
                 tables.push(table_to_json(&table_name, table)?);
             }
@@ -279,12 +294,13 @@ impl Database {
 
         // Indexes (skip auto-generated indexes which are recreated by constraints)
         // Indexes of TEMP and attached tables are session-scoped (#6310, #6967).
-        let indexes = self
+        let mut indexes: Vec<_> = self
             .persistable_indexes_with_export_names()
             .into_iter()
             .map(|(name, metadata)| JsonIndex {
+                kind: JsonIndexKind::BTree,
                 name,
-                table: metadata.table_name.clone(),
+                table: metadata.persisted_table_name().into_owned(),
                 columns: metadata
                     .columns
                     .iter()
@@ -321,6 +337,14 @@ impl Database {
                 unique: metadata.unique,
             })
             .collect();
+
+        indexes.extend(self.persistable_fulltext_indexes().map(|meta| JsonIndex {
+            kind: JsonIndexKind::Fulltext,
+            name: meta.index_name.clone(),
+            table: format!("{}.{}", meta.schema, meta.table_name),
+            columns: meta.columns.iter().cloned().map(JsonIndexColumn::FulltextField).collect(),
+            unique: false,
+        }));
 
         // Views - serialize view definitions. Iterate view definitions
         // directly rather than via `list_views()` + `get_view()`: views are
@@ -523,13 +547,19 @@ fn json_database_to_db(json_db: JsonDatabase) -> Result<Database, StorageError> 
 
         let table_schema = TableSchema::new(json_table.name.clone(), columns);
 
-        // Create table - Database::create_table() automatically qualifies with default schema
-        db.create_table(table_schema.clone())?;
+        // Version 1.0 always restored tables into main, including old files
+        // with the historical default schema spelling "public".
+        let owner = if json_db.vibesql.version == "1.0" {
+            vibesql_catalog::DEFAULT_SCHEMA
+        } else {
+            &json_table.schema
+        };
+        let identifier =
+            vibesql_catalog::TableIdentifier::qualified(owner, false, &json_table.name, false);
+        let qualified_name = identifier.canonical().to_owned();
+        db.create_table_with_identifier(table_schema.clone(), identifier)?;
 
-        // Insert rows using the default schema (since that's where create_table puts the table)
         if !json_table.rows.is_empty() {
-            let default_schema = db.catalog.get_current_schema();
-            let qualified_name = format!("{}.{}", default_schema, json_table.name);
             if let Some(table) = db.get_table_mut(&qualified_name) {
                 for json_row in json_table.rows {
                     let row = json_row_to_row(&json_row, &table_schema)?;
@@ -553,12 +583,43 @@ fn json_database_to_db(json_db: JsonDatabase) -> Result<Database, StorageError> 
 
     // Create indexes
     for json_index in json_db.indexes {
+        if json_index.kind == JsonIndexKind::Fulltext {
+            let (schema, table_name) = json_index.table.split_once('.').ok_or_else(|| {
+                StorageError::Other(format!(
+                    "Missing owning schema of full-text index '{}'",
+                    json_index.name
+                ))
+            })?;
+            if json_index.unique {
+                return Err(StorageError::Other("Full-text indexes cannot be unique".into()));
+            }
+            let columns = json_index
+                .columns
+                .into_iter()
+                .map(|c| match c {
+                    JsonIndexColumn::FulltextField(name) => Ok(name),
+                    _ => Err(StorageError::InvalidIndexColumn(
+                        "Expected a full-text field name".into(),
+                    )),
+                })
+                .collect::<Result<_, _>>()?;
+            db.restore_fulltext_index(crate::FulltextIndexMetadata {
+                index_name: json_index.name,
+                schema: schema.into(),
+                table_name: table_name.into(),
+                columns,
+            })?;
+            continue;
+        }
         let columns: Vec<vibesql_ast::IndexColumn> = json_index
             .columns
             .iter()
             .filter_map(|c| match c {
+                JsonIndexColumn::FulltextField(_) => Some(Err(StorageError::InvalidIndexColumn(
+                    "Unexpected full-text field in a B-tree definition".into(),
+                ))),
                 JsonIndexColumn::Column { name, direction, prefix_length, collation, is_quoted } => {
-                    Some(vibesql_ast::IndexColumn::Column {
+                    Some(Ok(vibesql_ast::IndexColumn::Column {
                         column_name: name.clone(),
                         direction: if direction == "DESC" {
                             OrderDirection::Desc
@@ -568,7 +629,7 @@ fn json_database_to_db(json_db: JsonDatabase) -> Result<Database, StorageError> 
                         prefix_length: *prefix_length,
                         collation: collation.clone(),
                         is_quoted: *is_quoted,
-                    })
+                    }))
                 }
                 JsonIndexColumn::Expression { expression: _, direction: _ } => {
                     // Expression indexes cannot be recreated without SQL parsing
@@ -576,7 +637,7 @@ fn json_database_to_db(json_db: JsonDatabase) -> Result<Database, StorageError> 
                     None
                 }
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         // Only create index if it has at least one column
         if !columns.is_empty() {
