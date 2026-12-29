@@ -8,7 +8,7 @@
 //! - VECTOR_DIMS
 
 use vibesql_catalog::{ColumnSchema, TableSchema};
-use vibesql_executor::SelectExecutor;
+use vibesql_executor::{PreparedStatement, SelectExecutor};
 use vibesql_parser::Parser;
 use vibesql_storage::{Database, Row};
 use vibesql_types::{DataType, SqlValue, StringValue};
@@ -428,4 +428,82 @@ fn test_multiple_vector_operations() {
     } else {
         panic!("Expected Double for distance");
     }
+}
+
+/// The SQL block under "Hybrid Search" in `docs/vector-search.md`, read from the
+/// document itself so that the example and this regression cannot drift apart.
+fn documented_hybrid_search_sql() -> &'static str {
+    include_str!("../docs/vector-search.md")
+        .split_once("### Hybrid Search")
+        .and_then(|(_, section)| section.split_once("```sql\n"))
+        .and_then(|(_, block)| block.split_once("```"))
+        .map(|(sql, _)| sql)
+        .expect("docs/vector-search.md should have a Hybrid Search SQL example")
+}
+
+/// Parse a SELECT with one `?` placeholder, bind the query vector, and execute it.
+fn execute_with_query_vector(db: &Database, sql: &str, query: Vec<f32>) -> Vec<Row> {
+    let stmt = Parser::parse_sql(sql).expect("documented SQL should parse");
+    let bound = PreparedStatement::new(sql.to_string(), stmt)
+        .bind(&[SqlValue::Vector(query)])
+        .expect("documented SQL should take exactly one parameter");
+    let vibesql_ast::Statement::Select(select) = bound else {
+        panic!("Expected SELECT statement");
+    };
+    SelectExecutor::new(db).execute(&select).expect("documented SQL should execute")
+}
+
+#[test]
+fn test_documented_hybrid_search_example() {
+    let schema = TableSchema::new(
+        "DOCUMENTS".to_string(),
+        vec![
+            ColumnSchema::new("ID".to_string(), DataType::Integer, false),
+            ColumnSchema::new(
+                "CONTENT".to_string(),
+                DataType::Varchar { max_length: Some(100) },
+                false,
+            ),
+            ColumnSchema::new("EMBEDDING".to_string(), DataType::Vector { dimensions: 2 }, false),
+        ],
+    );
+
+    let mut db = Database::new();
+    db.create_table(schema).unwrap();
+
+    // IDs 3 and 2 tie on distance and are inserted in reverse ID order. ID 4 does
+    // not match the keywords, but is closer to the query vector than any match.
+    for (id, content, embedding) in [
+        (1, "machine learning in production", vec![-1.0, 0.0]),
+        (3, "an introduction to machine learning", vec![0.0, 1.0]),
+        (2, "machine learning fundamentals", vec![0.0, -1.0]),
+        (4, "gardening for beginners", vec![1.0, 0.0]),
+    ] {
+        db.insert_row(
+            "DOCUMENTS",
+            Row::new(vec![
+                SqlValue::Integer(id),
+                SqlValue::Varchar(StringValue::from(content)),
+                SqlValue::Vector(embedding),
+            ]),
+        )
+        .unwrap();
+    }
+
+    let sql = documented_hybrid_search_sql();
+    let results = execute_with_query_vector(&db, sql, vec![1.0, 0.0]);
+
+    let ids: Vec<&SqlValue> = results.iter().map(|row| &row.values[0]).collect();
+    assert_eq!(ids, [&SqlValue::Integer(2), &SqlValue::Integer(3), &SqlValue::Integer(1)]);
+
+    for (row, expected) in results.iter().zip([1.0, 1.0, 2.0]) {
+        let SqlValue::Double(distance) = row.values[2] else {
+            panic!("Expected Double distance, got {:?}", row.values[2]);
+        };
+        assert_approx_equal(distance, expected, 1e-10);
+    }
+
+    let absent = sql.replace("'machine learning'", "'astronomy'");
+    assert_ne!(absent, sql, "keyword substitution should change the query");
+    assert!(execute_with_query_vector(&db, &absent, vec![1.0, 0.0]).is_empty());
 }

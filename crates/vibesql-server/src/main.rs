@@ -233,7 +233,9 @@ async fn async_main() -> Result<()> {
         .expect("Invalid server address");
 
     let listener = TcpListener::bind(&addr).await?;
-    info!("Server listening on {}", addr);
+    // Log the bound address, not the configured one: with `port = 0` this is
+    // the only way to learn which port the OS chose (#6923).
+    info!("Server listening on {}", listener.local_addr()?);
 
     // Share configuration and observability across handlers
     let config = Arc::new(config);
@@ -329,7 +331,8 @@ async fn async_main() -> Result<()> {
                 .await
                 .expect("Failed to bind HTTP server");
 
-            info!("HTTP REST API listening on http://{}", http_addr);
+            let bound_addr = listener.local_addr().expect("HTTP listener has no local address");
+            info!("HTTP REST API listening on http://{}", bound_addr);
 
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
