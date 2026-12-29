@@ -96,9 +96,8 @@ fn legacy_off_default_rewrites_trigger_view_and_fk() {
     );
 }
 
-/// `legacy_alter_table=ON`, `foreign_keys=OFF`: trigger, view, and both FKs
-/// are all suppressed — every dependent object keeps naming the table `t1`
-/// verbatim (SQLite's legacy pre-3.25.0 `ALTER TABLE RENAME` behavior).
+/// `legacy_alter_table=ON`, `foreign_keys=OFF`: view and FK rewrites are
+/// suppressed — those objects keep naming the table `t1` verbatim (SQLite's legacy pre-3.25.0 `ALTER TABLE RENAME` behavior).
 #[test]
 fn legacy_on_foreign_keys_off_suppresses_trigger_view_and_fk() {
     let mut db = Database::new();
@@ -111,12 +110,12 @@ fn legacy_on_foreign_keys_off_suppresses_trigger_view_and_fk() {
     let trigger = db.catalog.get_trigger("tr1").expect("trigger tr1 must survive the rename");
     assert_eq!(
         trigger.table_name.to_ascii_lowercase(),
-        "t1",
-        "trigger ON-target must be left naming the old table"
+        "e",
+        "the table's own trigger still moves with it (sqlite3 3.45.1)"
     );
     assert_eq!(
         trigger.sql_definition.as_deref(),
-        Some("CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN SELECT 1; END")
+        Some("CREATE TRIGGER tr1 AFTER INSERT ON \"e\" BEGIN SELECT 1; END")
     );
 
     let view = db.catalog.get_view("v1").expect("view v1 must survive the rename");
@@ -139,7 +138,7 @@ fn legacy_on_foreign_keys_off_suppresses_trigger_view_and_fk() {
     );
 }
 
-/// `legacy_alter_table=ON`, `foreign_keys=ON`: trigger and view rewrite stay
+/// `legacy_alter_table=ON`, `foreign_keys=ON`: view rewrites stay
 /// suppressed, but FK rewrite still fires — the one exception SQLite's
 /// `alter.c` codes explicitly (`legacy_alter_table==OFF || foreign_keys==ON`).
 #[test]
@@ -155,8 +154,8 @@ fn legacy_on_foreign_keys_on_fk_rewrite_still_fires() {
     let trigger = db.catalog.get_trigger("tr1").expect("trigger tr1 must survive the rename");
     assert_eq!(
         trigger.table_name.to_ascii_lowercase(),
-        "t1",
-        "trigger ON-target must still be suppressed under foreign_keys=ON"
+        "e",
+        "the table's own trigger still moves with it"
     );
 
     let view = db.catalog.get_view("v1").expect("view v1 must survive the rename");
