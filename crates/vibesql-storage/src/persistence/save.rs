@@ -20,7 +20,7 @@ use std::{
     path::Path,
 };
 
-use crate::{Database, StorageError};
+use crate::{Database, SpatialIndexMetadata, StorageError};
 
 impl Database {
     /// Save database state as SQL dump (human-readable, portable)
@@ -212,7 +212,9 @@ impl Database {
         // Export indexes (skip auto-generated indexes which are recreated by constraints)
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        for index_name in self.list_indexes() {
+        // Indexes of TEMP and attached tables are session-scoped and never
+        // reach the loop (#6310, #6967).
+        for (index_name, metadata, vector) in self.persistable_indexes_with_vector_metadata() {
             // Skip auto-generated indexes - these are automatically created by constraints:
             // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
@@ -226,32 +228,21 @@ impl Database {
             {
                 continue;
             }
-            let metadata = self.get_index(&index_name).unwrap();
-            // Skip indexes on tables in attached schemas - session-scoped (#6310).
-            // Filter on the owning schema resolved at CREATE INDEX time
-            // (`metadata.schema`, or the catalog's for vector indexes, #6908),
-            // not a qualifier embedded in `table_name`: an
-            // unqualified `CREATE INDEX i1 ON t(z)` that resolves to an attached
-            // table stores the bare `"t"` as table_name, so a name-prefix check
-            // would leak the index into the dump.
-            let vector = self.vector_index_catalog_entry(&index_name, metadata);
-            let owner = vector.map_or(metadata.schema.as_str(), |v| v.schema.as_str());
-            if self.catalog.is_attached_schema(owner) {
-                continue;
-            }
+            let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
+            let catalog_meta = vector.or_else(|| {
+                self.catalog
+                    .get_schema_indexes(owner)
+                    .into_iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
+            });
             // Emit the verbatim CREATE INDEX text when we captured it (issue
             // #6734), so sqlite_master.sql keeps the user's exact formatting
             // across a .vbsql save/reload round-trip — the reload path
             // re-stamps `sql_source` from this emitted text, mirroring the
             // CREATE TABLE `sql_source` handling above. The verbatim text names
             // the table unqualified, so it is only used for main-schema indexes.
-            if metadata.schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) {
-                let verbatim = self
-                    .catalog
-                    .get_schema_indexes(&metadata.schema)
-                    .into_iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
-                    .and_then(|m| m.sql_source.as_deref());
+            if owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) {
+                let verbatim = catalog_meta.and_then(|m| m.sql_source.as_deref());
                 if let Some(src) = verbatim {
                     writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -336,13 +327,11 @@ impl Database {
             // Emit WHERE clause for partial indexes so they round-trip through
             // the SQL-dump persistence path. The catalog-side IndexMetadata
             // carries the predicate; the storage-side metadata does not, so
-            // we look it up by name.
-            if let Some(catalog_meta) = self.catalog.find_index_by_name(&index_name) {
-                if let Some(where_expr) = catalog_meta.where_clause.as_deref() {
-                    use vibesql_ast::pretty_print::ToSql;
-                    write!(writer, " WHERE {}", where_expr.to_sql())
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
+            // we look it up by owning schema and name.
+            if let Some(where_expr) = catalog_meta.and_then(|m| m.where_clause.as_deref()) {
+                use vibesql_ast::pretty_print::ToSql;
+                write!(writer, " WHERE {}", where_expr.to_sql())
+                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
 
             writeln!(writer, ";")
@@ -350,8 +339,8 @@ impl Database {
         }
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
-        // #6890). Same attached-schema filter as above.
-        self.write_spatial_indexes(&mut writer, |schema| !self.catalog.is_attached_schema(schema))?;
+        // #6890). Session-scoped ones are left out, as above.
+        write_spatial_indexes(&mut writer, self.persistable_spatial_indexes())?;
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -739,55 +728,6 @@ fn write_create_table_ddl<W: Write>(
 }
 
 impl Database {
-    /// The catalog entry for `index_key` when it is an IVFFlat / HNSW index.
-    ///
-    /// Those bodies share the B-tree index manager, but their storage metadata
-    /// is always tagged `main`, so both the owning schema and the DDL have to
-    /// come from the catalog (issue #6908).
-    fn vector_index_catalog_entry(
-        &self,
-        index_key: &str,
-        metadata: &crate::database::IndexMetadata,
-    ) -> Option<&vibesql_catalog::IndexMetadata> {
-        use vibesql_catalog::IndexType;
-
-        use crate::database::IndexData;
-
-        if !matches!(
-            self.get_index_data(index_key),
-            Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. })
-        ) {
-            return None;
-        }
-        self.catalog.list_all_indexes().into_iter().find(|entry| {
-            matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
-                && entry.name.eq_ignore_ascii_case(&metadata.index_name)
-                && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
-        })
-    }
-
-    /// Emit `CREATE SPATIAL INDEX` for every spatial index whose owning schema
-    /// satisfies `owned_by`.
-    fn write_spatial_indexes<W: Write>(
-        &self,
-        writer: &mut W,
-        owned_by: impl Fn(&str) -> bool,
-    ) -> Result<(), StorageError> {
-        for meta in self.iter_spatial_index_metadata() {
-            if !owned_by(&meta.schema) {
-                continue;
-            }
-            write_special_index(
-                writer,
-                &vibesql_catalog::IndexType::RTree,
-                &meta.index_name,
-                &meta.table_name,
-                &meta.column_name,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Persist an attached schema's tables (definitions + live row data),
     /// indexes, views, and triggers to its own file, in the
     /// reconstructed-DDL SQL-dump format (#6362 Phase 2, #6407).
@@ -907,25 +847,7 @@ impl Database {
         // schema-relative and need no qualifier stripping.
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        for index_key in self.list_indexes() {
-            // Resolve the metadata FIRST and filter on `metadata.index_name`,
-            // never on the iterated value. `IndexManager::list_indexes()`
-            // yields storage *map keys*, and `make_index_key` prefixes every
-            // non-`main` schema onto the key — an attached schema's
-            // auto-generated index is keyed `aux.sqlite_autoindex_t_1`, so a
-            // `starts_with("sqlite_autoindex_")` test against the key is
-            // always false for exactly the indexes this filter exists to
-            // exclude. The main dump's loop (`write_sql_dump_to_file`) gets
-            // away with testing the key because main-schema keys are bare;
-            // that stops holding the moment the same loop is pointed at a
-            // non-`main` schema. Emitting an auto-index here is not cosmetic:
-            // `CREATE TABLE` already recreates it on reload, and the reserved
-            // `sqlite_autoindex_*` / WITHOUT ROWID PK name makes the replayed
-            // statement a hard error ("object name reserved for internal
-            // use"), so the attachment persists fine and can then never be
-            // re-ATTACHed.
-            let Some(metadata) = self.get_index(&index_key) else { continue };
-            let vector = self.vector_index_catalog_entry(&index_key, metadata);
+        for (_, metadata, vector) in self.indexes_with_vector_metadata() {
             let owner = vector.map_or(metadata.schema.as_str(), |v| v.schema.as_str());
             if !owner.eq_ignore_ascii_case(schema_name) {
                 continue;
@@ -936,6 +858,8 @@ impl Database {
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
+            // Use the unqualified name. The storage key includes the schema
+            // prefix (e.g. `aux.sqlite_autoindex_t_1`).
             let lower_name = metadata.index_name.to_lowercase();
             if lower_name.starts_with("pk_")
                 || lower_name.starts_with("sqlite_autoindex_")
@@ -1024,7 +948,11 @@ impl Database {
             writeln!(writer, ";")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
-        self.write_spatial_indexes(&mut writer, |schema| schema.eq_ignore_ascii_case(schema_name))?;
+        write_spatial_indexes(
+            &mut writer,
+            self.iter_spatial_index_metadata()
+                .filter(|metadata| metadata.schema.eq_ignore_ascii_case(schema_name)),
+        )?;
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -1197,6 +1125,22 @@ fn write_table_data<W: Write>(
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
     }
 
+    Ok(())
+}
+
+fn write_spatial_indexes<'a, W: Write>(
+    writer: &mut W,
+    indexes: impl Iterator<Item = &'a SpatialIndexMetadata>,
+) -> Result<(), StorageError> {
+    for meta in indexes {
+        write_special_index(
+            writer,
+            &vibesql_catalog::IndexType::RTree,
+            &meta.index_name,
+            &meta.table_name,
+            &meta.column_name,
+        )?;
+    }
     Ok(())
 }
 
@@ -1530,16 +1474,24 @@ pub(super) fn sql_value_to_literal(value: &vibesql_types::SqlValue) -> String {
         SqlValue::Timestamp(ts) => format!("TIMESTAMP '{}'", ts),
         SqlValue::Interval(i) => format!("INTERVAL '{}'", i),
         SqlValue::Vector(v) => {
-            // Format vector as space-separated values: [v1, v2, ...]
-            let formatted: Vec<String> = v.iter().map(|f| f.to_string()).collect();
-            format!("'{}'", formatted.join(","))
+            // Tag the little-endian f32 bytes so dump replay can recover the exact
+            // components (including signed zero and NaN payloads).
+            let blob = sql_blob_literal(v.iter().flat_map(|f| f.to_le_bytes()));
+            format!("vibesql_dump_vector({blob})")
         }
-        SqlValue::Blob(b) => {
-            // Format blob as hex literal
-            let hex: String = b.iter().map(|byte| format!("{:02X}", byte)).collect();
-            format!("x'{}'", hex)
-        }
+        SqlValue::Blob(b) => sql_blob_literal(b.iter().copied()),
     }
+}
+
+fn sql_blob_literal(bytes: impl Iterator<Item = u8>) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::from("x'");
+    for byte in bytes {
+        write!(literal, "{byte:02X}").expect("writing to a String cannot fail");
+    }
+    literal.push('\'');
+    literal
 }
 
 /// Format f64 for SQL literal with proper type preservation.

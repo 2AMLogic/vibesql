@@ -510,6 +510,7 @@ pub fn enforce_unique_indexes(
             if index_metadata.columns.iter().any(|col| col.is_expression()) {
                 enforce_unique_expression_index(
                     schema,
+                    &index_name,
                     index_metadata,
                     row_values,
                     table,
@@ -551,7 +552,7 @@ pub fn enforce_unique_indexes(
                 let columns_str = index_metadata
                     .columns
                     .iter()
-                    .map(|col| format!("{}.{}", table_name, col.expect_column_name()))
+                    .map(|col| format!("{}.{}", schema.name, col.expect_column_name()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(ExecutorError::SqliteCompatError(format!(
@@ -577,7 +578,7 @@ pub fn enforce_unique_indexes(
                         let columns_str = index_metadata
                             .columns
                             .iter()
-                            .map(|col| format!("{}.{}", table_name, col.expect_column_name()))
+                            .map(|col| format!("{}.{}", schema.name, col.expect_column_name()))
                             .collect::<Vec<_>>()
                             .join(", ");
                         // SQLite-compatible: output the message as-is without prefix
@@ -606,6 +607,7 @@ pub fn enforce_unique_indexes(
 /// format: `UNIQUE constraint failed: index 't1x1'` (upsert1-201).
 fn enforce_unique_expression_index(
     schema: &vibesql_catalog::TableSchema,
+    index_ref: &str,
     index_metadata: &vibesql_storage::database::indexes::IndexMetadata,
     row_values: &[vibesql_types::SqlValue],
     table: Option<&vibesql_storage::Table>,
@@ -631,7 +633,7 @@ fn enforce_unique_expression_index(
 
     // In-batch duplicate: an earlier row of this same statement already
     // claimed this expression key (issue #6346).
-    if batch_index_keys.contains(&index_metadata.index_name, &new_key) {
+    if batch_index_keys.contains(index_ref, &new_key) {
         return Err(ExecutorError::SqliteCompatError(format!(
             "UNIQUE constraint failed: index '{}'",
             index_metadata.index_name

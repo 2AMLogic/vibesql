@@ -51,7 +51,6 @@ impl TypeExecutor {
         let cascade = matches!(stmt.behavior, DropBehavior::Cascade);
 
         database
-            .catalog
             .drop_type(&stmt.type_name, cascade)
             .map_err(|e| ExecutorError::StorageError(format!("Catalog error: {:?}", e)))?;
 

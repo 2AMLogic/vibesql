@@ -166,12 +166,6 @@ impl SelectExecutor<'_> {
             return Ok(result);
         }
 
-        // Try covering index scan (index-only scan) for queries where all SELECT columns
-        // are in the index key - eliminates table fetches entirely
-        if let Some(result) = self.try_covering_index_scan_fast(table_name, alias, stmt)? {
-            return Ok(result);
-        }
-
         // Try PK range scan with early projection (#3799)
         // For simple range queries like `SELECT c FROM t WHERE pk BETWEEN ? AND ?`,
         // use streaming scan with early projection to avoid cloning unneeded columns.

@@ -2164,3 +2164,107 @@ fn test_failed_attached_create_table_keeps_database_openable() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains('2'));
 }
+
+// ----------------------------------------------------------------------------
+// Partial indexes on plain columns across a clean checkpoint reopen (#6915)
+// ----------------------------------------------------------------------------
+
+/// A partial index on a plain key, with true, false and NULL predicate rows,
+/// plus a partial UNIQUE index over the same predicate.
+#[cfg(unix)]
+const PARTIAL_INDEX_SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);\n\
+     INSERT INTO t VALUES (1,10,1),(2,10,0),(3,20,1),(4,10,NULL);\n\
+     CREATE INDEX p ON t(a) WHERE b=1;\n\
+     CREATE UNIQUE INDEX u ON t(a) WHERE b=1;\n";
+
+/// The query forced through `p`, filtering on the predicate column `col`,
+/// must return exactly IDs 1 and 3, matching the table scan.
+#[cfg(unix)]
+fn forced_partial_scan_script(col: &str) -> String {
+    format!("SELECT id FROM t INDEXED BY p WHERE {col}=1 ORDER BY id;\n")
+}
+
+#[cfg(unix)]
+const IDS_1_AND_3: &str = "1\u{1e}3\u{1e}";
+
+/// Assert, each check in a fresh process, that `p` is used and complete, that
+/// the table scan agrees, that the stored SQL names `col`, and that `u` still
+/// rejects a duplicate key.
+#[cfg(unix)]
+fn assert_partial_indexes_after_reopen(bin: &str, db_path: &Path, home: &Path, col: &str) {
+    let forced = query_raw(bin, db_path, home, &forced_partial_scan_script(col));
+    assert_eq!(forced, IDS_1_AND_3, "forced scan through p ({col}=1)");
+
+    let table_scan =
+        query_raw(bin, db_path, home, &format!("SELECT id FROM t WHERE {col}=1 ORDER BY id"));
+    assert_eq!(table_scan, IDS_1_AND_3, "table scan ({col}=1)");
+
+    let plan = query_raw(
+        bin,
+        db_path,
+        home,
+        &format!("EXPLAIN QUERY PLAN {}", forced_partial_scan_script(col)),
+    );
+    assert!(plan.contains("USING INDEX p"), "EXPLAIN must name p; got:\n{plan}");
+
+    let sql = query_raw(bin, db_path, home, "SELECT sql FROM sqlite_master WHERE name='p'");
+    assert!(sql.contains(&format!("WHERE {col}=1")), "stored SQL must name {col}; got:\n{sql}");
+
+    let (ok, text) = run_raw_script(bin, db_path, home, "INSERT INTO t VALUES (5,10,1);\n");
+    assert!(
+        !ok && text.contains("UNIQUE constraint failed"),
+        "u must reject a duplicate after reopen; got:\n{text}"
+    );
+}
+
+/// Issue #6915: the checkpoint loader left the body of a plain-column partial
+/// index empty, so a clean reopen silently lost rows. Also renames the
+/// predicate column after opening the checkpoint.
+#[cfg(unix)]
+#[test]
+fn test_partial_index_survives_checkpoint_reopen_and_later_rename_column() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("partial_checkpoint.vbsql");
+    let bin = vibesql_binary();
+
+    // Creation session.
+    let script = format!("{PARTIAL_INDEX_SETUP}{}", forced_partial_scan_script("b"));
+    let (ok, out) = run_raw_script(bin, &db_path, home.path(), &script);
+    assert!(ok, "session 1 failed:\n{out}");
+    assert_eq!(out, IDS_1_AND_3, "creation session");
+
+    // Clean checkpoint reopen, before any rename.
+    assert_partial_indexes_after_reopen(bin, &db_path, home.path(), "b");
+
+    // Rename in a session that opened the checkpoint.
+    let script = format!(
+        "ALTER TABLE t RENAME COLUMN b TO c;\n\
+         SELECT sql FROM sqlite_master WHERE name='p';\n{}",
+        forced_partial_scan_script("c")
+    );
+    let (ok, out) = run_raw_script(bin, &db_path, home.path(), &script);
+    assert!(ok, "rename session failed:\n{out}");
+    assert_eq!(out, format!("CREATE INDEX p ON t(a) WHERE c=1\u{1e}{IDS_1_AND_3}"));
+
+    assert_partial_indexes_after_reopen(bin, &db_path, home.path(), "c");
+}
+
+/// Issue #6915: the predicate column is renamed before the first close.
+#[cfg(unix)]
+#[test]
+fn test_partial_index_renamed_before_first_close_survives_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("partial_rename.vbsql");
+    let bin = vibesql_binary();
+
+    let script = format!(
+        "{PARTIAL_INDEX_SETUP}ALTER TABLE t RENAME COLUMN b TO c;\n\
+         SELECT sql FROM sqlite_master WHERE name='p';\n{}",
+        forced_partial_scan_script("c")
+    );
+    let (ok, out) = run_raw_script(bin, &db_path, home.path(), &script);
+    assert!(ok, "session 1 failed:\n{out}");
+    assert_eq!(out, format!("CREATE INDEX p ON t(a) WHERE c=1\u{1e}{IDS_1_AND_3}"));
+
+    assert_partial_indexes_after_reopen(bin, &db_path, home.path(), "c");
+}

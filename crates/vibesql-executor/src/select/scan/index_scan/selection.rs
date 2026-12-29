@@ -2434,8 +2434,10 @@ pub(crate) fn select_index_scan_method(
     //
     // `NOT INDEXED` intentionally remains a no-op here (falls through to the
     // normal cost-based selection below) — VibeSQL does not yet enforce it.
-    if let Some(vibesql_ast::IndexHint::IndexedBy(index_name)) = index_hint {
-        if let Some(choice) = forced_index_scan_choice(index_name, database) {
+    if let Some(vibesql_ast::IndexHint::IndexedBy(hint)) = index_hint {
+        let forced = crate::select::indexed_by_reference(database, table_name, hint)
+            .and_then(|name| Some((forced_index_scan_choice(&name, database)?, name)));
+        if let Some((choice, index_name)) = forced {
             // A partial index (`CREATE INDEX ... WHERE <predicate>`) only
             // contains rows matching its predicate. Forcing one whose
             // predicate the query WHERE clause does not imply would either
@@ -2450,10 +2452,16 @@ pub(crate) fn select_index_scan_method(
             // `true` for them).
             if !crate::optimizer::predicate_implication::partial_index_usable(
                 database,
-                index_name,
+                &index_name,
                 where_clause,
             ) {
                 return Err(ExecutorError::Other("no query solution".to_string()));
+            }
+            // A pending-rebuild index has no trustworthy body (reloaded from
+            // a snapshot and not rebuilt, or its rebuild failed). Forcing it
+            // would silently drop rows, so scan the table instead (#6915).
+            if database.is_index_pending_rebuild(&index_name) {
+                return Ok(None);
             }
             if crate::profiling::is_scan_debug_enabled() {
                 eprintln!(

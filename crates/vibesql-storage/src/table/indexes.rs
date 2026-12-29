@@ -4,9 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vibesql_types::SqlValue;
+use vibesql_types::{SqlValue, StringValue};
 
-use crate::Row;
+use crate::{blob::BLOB_METADATA_TABLE, Row};
 
 /// Represents different types of indexes that can be affected by column updates
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,14 @@ pub(crate) enum IndexType {
 pub(crate) struct IndexManager {
     primary_key_index: Option<HashMap<Vec<SqlValue>, usize>>,
     unique_indexes: Vec<HashMap<Vec<SqlValue>, usize>>,
+    /// Row positions by `id` text, kept only for the blob metadata table
+    /// (#6916). That table declares no key, and existing databases may hold
+    /// duplicate ids, so this is non-unique and imposes no constraint. It is
+    /// built from the table name alone, so every load path gets it.
+    ///
+    /// The positions are *candidates*: deletes and id changes leave entries
+    /// behind until the next rebuild, so readers must re-check each row.
+    blob_id_index: Option<HashMap<StringValue, Vec<usize>>>,
 }
 
 impl IndexManager {
@@ -35,7 +43,37 @@ impl IndexManager {
 
         let unique_indexes = (0..schema.unique_constraints.len()).map(|_| HashMap::new()).collect();
 
-        IndexManager { primary_key_index, unique_indexes }
+        let blob_id_index =
+            schema.name.eq_ignore_ascii_case(BLOB_METADATA_TABLE).then(HashMap::new);
+
+        IndexManager { primary_key_index, unique_indexes, blob_id_index }
+    }
+
+    /// Candidate row positions for blob `id`, or `None` when this table keeps
+    /// no blob id index.
+    #[inline]
+    pub(crate) fn blob_id_candidates(&self, id: &str) -> Option<&[usize]> {
+        self.blob_id_index.as_ref().map(|index| index.get(id).map_or(&[][..], Vec::as_slice))
+    }
+
+    /// Record `row`, stored at `row_index`, in the blob id index (if any).
+    #[inline]
+    pub(crate) fn index_blob_id(
+        &mut self,
+        schema: &vibesql_catalog::TableSchema,
+        row: &Row,
+        row_index: usize,
+    ) {
+        let Some(index) = self.blob_id_index.as_mut() else { return };
+        let Some(SqlValue::Varchar(id)) =
+            schema.get_column_index("id").and_then(|col| row.values.get(col))
+        else {
+            return;
+        };
+        let positions = index.entry(id.clone()).or_default();
+        if !positions.contains(&row_index) {
+            positions.push(row_index);
+        }
     }
 
     /// Get reference to primary key index
@@ -58,6 +96,8 @@ impl IndexManager {
         row: &Row,
         row_index: usize,
     ) {
+        self.index_blob_id(schema, row, row_index);
+
         // Update primary key index
         if let Some(ref mut pk_index) = self.primary_key_index {
             if let Some(pk_indices) = schema.get_primary_key_indices() {
@@ -93,6 +133,8 @@ impl IndexManager {
         new_row: &Row,
         row_index: usize,
     ) {
+        self.index_blob_id(schema, new_row, row_index);
+
         // Update primary key index
         if let Some(ref mut pk_index) = self.primary_key_index {
             if let Some(pk_indices) = schema.get_primary_key_indices() {
@@ -189,6 +231,8 @@ impl IndexManager {
         row_index: usize,
         affected_indexes: &[IndexType],
     ) {
+        self.index_blob_id(schema, new_row, row_index);
+
         for index_type in affected_indexes {
             match index_type {
                 IndexType::PrimaryKey => {
@@ -358,6 +402,9 @@ impl IndexManager {
         }
         for unique_index in &mut self.unique_indexes {
             unique_index.clear();
+        }
+        if let Some(ref mut blob_id_index) = self.blob_id_index {
+            blob_id_index.clear();
         }
     }
 }

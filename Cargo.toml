@@ -106,7 +106,7 @@ pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
 # — historically the root Cargo.toml drifted from the crates whenever dependabot
 # bumped rusqlite (see merged #4634 and #5170). Crates inherit via
 # `rusqlite = { workspace = true, ... }` and add `optional = true` where needed.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Test declarations for integration tests
 
@@ -250,6 +250,10 @@ path = "tests/functions/spatial_functions.rs"
 [[test]]
 name = "string_functions"
 path = "tests/functions/string_functions.rs"
+
+[[test]]
+name = "vector_distance_functions"
+path = "tests/vector_distance_functions.rs"
 
 # DDL tests - Data Definition Language
 [[test]]

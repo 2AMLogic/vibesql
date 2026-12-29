@@ -37,7 +37,7 @@ pub use backend::{OpfsFile, OpfsStorage};
 pub use backend::{StorageBackend, StorageFile};
 pub use blob::{
     BlobId, BlobMetadata, BlobMetadataLookup, BlobStorageConfig, BlobStorageService,
-    DatabaseBlobMetadataLookup,
+    DatabaseBlobMetadataLookup, REPLICATED_BLOB_TABLE,
 };
 pub use buffer::{BufferPool, BufferPoolStats};
 pub use change_events::{
@@ -47,8 +47,9 @@ pub use change_events::{
 pub use columnar::{ColumnData, ColumnarTable};
 pub use columnar_cache::{CacheStats, ColumnarCache};
 pub use database::{
-    print_delete_profile_summary, reset_delete_profile_stats, AccessSignalSnapshot, Database,
-    DatabaseConfig, DeferredFkViolation, DeferredFkViolationKind, DeleteProfileStats, IndexData,
+    index_display_name, print_delete_profile_summary, reset_delete_profile_stats,
+    AccessSignalSnapshot, Database, DatabaseConfig, DeferredFkViolation, DeferredFkViolationKind,
+    DeleteProfileStats, DetachedFulltextIndexes, FulltextIndexMetadata, FulltextLookup, IndexData,
     IndexManager, IndexMetadata, OwnedStreamingRangeScan, SpatialIndexMetadata, SpillPolicy,
     TransactionState, DELETE_PROFILE_STATS,
 };

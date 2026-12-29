@@ -4,6 +4,11 @@
 //! `[storage] data_dir` and ephemeral ports, writes through `POST /api/query`,
 //! stops the process (SIGTERM or SIGKILL), restarts it on the same data
 //! directory, and reads the rows back.
+//!
+//! Both listeners are configured with port 0, so the server itself picks the
+//! ports, and the harness reads them back from that child's own log. Probing
+//! for a free port up front would let another test or process take it before
+//! the server binds (#6923).
 #![cfg(unix)]
 
 use std::{
@@ -13,14 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::future::join_all;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 /// A test deployment: a config directory (the server's cwd) and a data dir.
 struct Deployment {
@@ -52,12 +54,10 @@ impl Deployment {
 
     /// Spawn the server process without waiting for readiness.
     fn spawn(&self) -> Server {
-        let pg_port = free_port();
-        let http_port = free_port();
         let config = format!(
-            "[server]\nhost = \"127.0.0.1\"\nport = {pg_port}\nmax_connections = 50\n\
+            "[server]\nhost = \"127.0.0.1\"\nport = 0\nmax_connections = 50\n\
              ssl_enabled = false\n{}\n\n[auth]\nmethod = \"trust\"\n\n[logging]\nlevel = \"info\"\n\n\
-             [http]\nenabled = true\nhost = \"127.0.0.1\"\nport = {http_port}\n\n{}\n{}",
+             [http]\nenabled = true\nhost = \"127.0.0.1\"\nport = 0\n\n{}\n{}",
             self.server_extra, self.storage, self.replication
         );
         fs::write(self.dir.path().join("vibesql-server.toml"), config).unwrap();
@@ -66,6 +66,8 @@ impl Deployment {
             .append(true)
             .open(self.dir.path().join("server.log"))
             .unwrap();
+        // The log is shared across restarts: this child's output starts here.
+        let log_start = log.metadata().unwrap().len() as usize;
         let child = Command::new(env!("CARGO_BIN_EXE_vibesql-server"))
             .current_dir(self.dir.path())
             .env_remove("RUST_LOG")
@@ -76,18 +78,22 @@ impl Deployment {
             .expect("spawn vibesql-server");
         Server {
             child: Some(child),
-            pg_port,
-            http_port,
+            pg_port: 0,
+            http_port: 0,
             log_path: self.dir.path().join("server.log"),
+            log_start,
         }
     }
 }
 
 struct Server {
     child: Option<Child>,
+    /// Zero until `wait_ready` has read the child's bound ports.
     pg_port: u16,
     http_port: u16,
     log_path: PathBuf,
+    /// Length of the log when this child was spawned.
+    log_start: usize,
 }
 
 impl Drop for Server {
@@ -108,17 +114,39 @@ impl Server {
         self.child.as_mut().expect("server already stopped")
     }
 
+    /// The `(pgwire, http)` ports this child has reported binding, once it has
+    /// reported both.
+    fn bound_ports(&self) -> Option<(u16, u16)> {
+        let log = fs::read(&self.log_path).ok()?;
+        let log = String::from_utf8_lossy(log.get(self.log_start..)?);
+        // Only complete lines, so a half-written port number is never read.
+        let (complete, _) = log.rsplit_once('\n')?;
+        let port_after = |prefix: &str| -> Option<u16> {
+            let (_, rest) = complete.split_once(prefix)?;
+            rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+        };
+        Some((
+            port_after("Server listening on 127.0.0.1:")?,
+            port_after("HTTP REST API listening on http://127.0.0.1:")?,
+        ))
+    }
+
+    /// Wait for the child to report its ports, then for `/health` to answer.
     async fn wait_ready(&mut self) {
-        let client = reqwest::Client::new();
-        let url = format!("http://127.0.0.1:{}/health", self.http_port);
+        // A per-request timeout keeps a hung `/health` inside the deadline.
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             if let Some(status) = self.child().try_wait().unwrap() {
                 panic!("server exited during startup ({status}):\n{}", self.log());
             }
-            if let Ok(resp) = client.get(&url).send().await {
-                if resp.status().is_success() {
-                    return;
+            if let Some((pg_port, http_port)) = self.bound_ports() {
+                let url = format!("http://127.0.0.1:{http_port}/health");
+                if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().is_success() {
+                        (self.pg_port, self.http_port) = (pg_port, http_port);
+                        return;
+                    }
                 }
             }
             assert!(Instant::now() < deadline, "server not ready:\n{}", self.log());
@@ -225,6 +253,39 @@ async fn assert_workload(server: &Server) {
     assert_eq!(by_index, vec![json!([2])]);
     assert!(server.rows("SELECT id FROM users WHERE email = 'b@x.io'").await.is_empty());
     assert!(server.rows("SELECT id FROM users WHERE email = 'a@x.io'").await.is_empty());
+}
+
+/// Servers started (and restarted) concurrently each serve their own data on
+/// both protocols: a harness that reached another child's listener would read
+/// the wrong rows (#6923).
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_use_their_own_endpoints() {
+    let deployments: Vec<_> =
+        (0..8).map(|_| Deployment::new("checkpoint_interval_secs = 0")).collect();
+
+    let servers = join_all(deployments.iter().map(Deployment::start)).await;
+    for (id, server) in servers.iter().enumerate() {
+        server.query("CREATE TABLE who (id INTEGER PRIMARY KEY)").await;
+        server.query(&format!("INSERT INTO who VALUES ({id})")).await;
+    }
+    for server in servers {
+        server.crash();
+    }
+
+    let servers = join_all(deployments.iter().map(Deployment::start)).await;
+    for (id, server) in servers.iter().enumerate() {
+        assert_eq!(server.rows("SELECT id FROM who").await, vec![json!([id])]);
+        let (client, _connection) = pg_connect(server).await;
+        let messages = client.simple_query("SELECT id FROM who").await.unwrap();
+        let ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![id.to_string()], "{}", server.log());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,12 +13,10 @@ pub fn execute_create_view(stmt: &CreateViewStmt, db: &mut Database) -> Result<(
     // Split off any schema qualifier (`<alias>.<name>`) so the view is homed
     // in the right schema instead of literally storing the dotted name in
     // the default schema (#6490).
-    let (schema, unqualified_name) =
-        crate::view_ddl::split_view_schema_qualifier(&stmt.view_name, stmt.temporary)?;
-    crate::view_ddl::validate_view_schema_qualifier(schema.as_deref(), db)?;
+    let (schema, unqualified_name) = crate::view_ddl::view_creation_target(stmt, db)?;
 
     // Check if view already exists
-    let view_exists = db.catalog.get_view(&stmt.view_name).is_some();
+    let view_exists = db.catalog.view_exists_in_schema(&unqualified_name, schema.as_deref());
 
     // If IF NOT EXISTS and view already exists, just return success
     if stmt.if_not_exists && view_exists {
@@ -176,7 +174,12 @@ pub fn execute_create_view(stmt: &CreateViewStmt, db: &mut Database) -> Result<(
     if stmt.or_replace || (stmt.if_not_exists && !view_exists) {
         // For OR REPLACE, drop the view if it exists, then CREATE
         if view_exists && stmt.or_replace {
-            let _ = db.catalog.drop_view(&stmt.view_name, false);
+            let qualified = format!(
+                "{}.{}",
+                view.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA),
+                view.name
+            );
+            db.catalog.drop_view(&qualified, false)?;
         }
         db.catalog.create_view(view)?;
     } else {

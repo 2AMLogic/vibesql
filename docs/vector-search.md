@@ -1,27 +1,102 @@
 # Vector Search
 
-VibeSQL supports vector data types and similarity search for AI/ML workloads including embeddings, semantic search, and recommendation systems.
+VibeSQL has a `VECTOR(n)` data type, distance functions and distance operators for
+similarity search over embeddings. In the local Rust executor, you can bind vector
+values to prepared statements for both writes and searches.
+
+## Current Support
+
+| Task | How |
+|------|-----|
+| Create `VECTOR(n)` columns and IVFFlat indexes | SQL |
+| Insert or update a vector | Local Rust executor: bind a dimension-matching `SqlValue::Vector` to `?` in an `INSERT` or `UPDATE` |
+| Search with a query vector | Rust: bind `SqlValue::Vector` to a `?` placeholder in a `SELECT` |
+
+The following are **not supported**:
+
+- Writing a vector in SQL text. Strings such as `'[0.1, 0.2]'`, `CAST` to
+  `VECTOR` and bracket literals such as `[0.1, 0.2]` all fail.
+- `$1`-style placeholders in `PreparedStatement`. Use `?`.
+- Sending a vector from the `vibesql` CLI, the HTTP API, the PostgreSQL wire
+  protocol, the Python bindings or the TypeScript client.
 
 ## Quick Start
 
-```sql
--- Create a table with vector columns
-CREATE TABLE documents (
-  id INTEGER PRIMARY KEY,
-  content TEXT,
-  embedding VECTOR(384)  -- 384-dimensional vector
-);
+This program inserts two vectors into a `VECTOR(4)` column, updates the second
+vector and searches for the closest match. Run [the example](../examples/vector_search.rs)
+with `cargo run -p vibesql --example vector_search`.
 
--- Insert vectors
-INSERT INTO documents (id, content, embedding)
-VALUES (1, 'Hello world', '[0.1, 0.2, 0.3, ...]');
+```rust
+use vibesql::{
+    ast::Statement,
+    executor::{CreateTableExecutor, PreparedExecutionResult, Session, SessionMut},
+    parser::Parser,
+    storage::Database,
+    types::SqlValue,
+};
 
--- Find similar documents
-SELECT id, content, vector_distance(embedding, '[0.15, 0.25, 0.35, ...]') as distance
-FROM documents
-ORDER BY distance
-LIMIT 10;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = Database::new();
+
+    let ddl = "CREATE TABLE documents (
+        id INTEGER PRIMARY KEY,
+        content TEXT,
+        category TEXT,
+        embedding VECTOR(4) NOT NULL
+    )";
+    let Statement::CreateTable(create) = Parser::parse_sql(ddl).map_err(|e| e.message)? else {
+        return Err("expected CREATE TABLE".into());
+    };
+    CreateTableExecutor::execute(&create, &mut db)?;
+
+    let mut writer = SessionMut::new(&mut db);
+    let insert = writer.prepare(
+        "INSERT INTO documents (id, content, category, embedding) VALUES (?, ?, 'technology', ?)",
+    )?;
+    for (id, content, embedding) in
+        [(1, "Hello world", vec![0.1, 0.2, 0.3, 0.4]), (2, "Goodbye", vec![0.9, 0.1, 0.0, 0.0])]
+    {
+        writer.execute_prepared_mut(
+            &insert,
+            &[
+                SqlValue::Integer(id),
+                SqlValue::Varchar(content.into()),
+                SqlValue::Vector(embedding),
+            ],
+        )?;
+    }
+
+    let update = writer.prepare("UPDATE documents SET embedding = ? WHERE id = ?")?;
+    writer.execute_prepared_mut(
+        &update,
+        &[SqlValue::Vector(vec![0.15, 0.25, 0.35, 0.45]), SqlValue::Integer(2)],
+    )?;
+
+    // Search by binding the query vector to `?`.
+    let session = Session::new(&db);
+    let search = session.prepare(
+        "SELECT id, content, COSINE_DISTANCE(embedding, ?) AS distance
+         FROM documents
+         ORDER BY distance, id
+         LIMIT 10",
+    )?;
+    let query = SqlValue::Vector(vec![0.15, 0.25, 0.35, 0.45]);
+    let result = session.execute_prepared(&search, &[query])?;
+    let PreparedExecutionResult::Select(found) = result else {
+        return Err("expected rows".into());
+    };
+    for row in &found.rows {
+        println!("{:?}", row.values);
+    }
+    assert_eq!(found.rows.len(), 2);
+    assert_eq!(found.rows[0].values[0], SqlValue::Integer(2));
+
+    Ok(())
+}
 ```
+
+The SQL examples below use this `documents` table. A `?` stands for a query
+vector bound from Rust, as in the program above.
 
 ## Vector Data Type
 
@@ -31,6 +106,14 @@ Vectors are fixed-dimension arrays of 32-bit floats:
 
 ```sql
 -- Specify dimensions in the type
+CREATE TABLE documents (
+  id INTEGER PRIMARY KEY,
+  content TEXT,
+  category TEXT,
+  embedding VECTOR(4) NOT NULL
+);
+
+-- Real embeddings are longer
 CREATE TABLE items (
   id INTEGER PRIMARY KEY,
   embedding VECTOR(1536)  -- OpenAI ada-002 embeddings
@@ -44,82 +127,65 @@ CREATE TABLE items (
 -- VECTOR(3072)  - OpenAI text-embedding-3-large
 ```
 
-### Inserting Vectors
+### Storing Vectors
 
-Vectors can be inserted as JSON arrays:
+In the local Rust executor, prepare an `INSERT` or `UPDATE` with `SessionMut` and
+bind a `SqlValue::Vector` to the embedding's `?` placeholder. For a `VECTOR(n)`
+column, the vector must contain exactly `n` values. The [Quick Start](#quick-start)
+shows both writes.
 
-```sql
--- JSON array format
-INSERT INTO items (id, embedding) VALUES (1, '[0.1, 0.2, 0.3, 0.4]');
+You can also insert a row through the Rust storage API with `Database::insert_row`.
+Supply one value per column in table order. This method checks the number of values,
+`NOT NULL` and the vector dimension. For example, inserting a 2-dimensional vector
+in the `VECTOR(4)` column produces this error.
 
--- With explicit cast
-INSERT INTO items (id, embedding) VALUES (2, CAST('[0.5, 0.6, 0.7, 0.8]' AS VECTOR(4)));
+```text
+Type mismatch in column 'embedding': expected VECTOR(4), got VECTOR(2)
 ```
 
-### Vector Validation
-
-VibeSQL validates vector dimensions at insert time:
-
-```sql
--- This will fail: dimension mismatch
-INSERT INTO items (id, embedding) VALUES (1, '[0.1, 0.2]');
--- ERROR: Vector has 2 dimensions, expected 1536
-```
+`insert_row` does **not** reject a duplicate `PRIMARY KEY`, so keep IDs unique in
+your application when using this method.
 
 ## Distance Functions
 
-### Cosine Distance (Default)
-
 ```sql
 -- Cosine distance (0 = identical, 2 = opposite)
-SELECT vector_distance(v1, v2) FROM ...;
+SELECT id, COSINE_DISTANCE(embedding, ?) FROM documents;
 
--- Explicit cosine distance
-SELECT vector_cosine_distance(embedding, query_vector) FROM documents;
+-- Euclidean (L2) distance
+SELECT id, L2_DISTANCE(embedding, ?) FROM documents;
+
+-- Inner (dot) product: positive, so larger means more similar
+SELECT id, INNER_PRODUCT(embedding, ?) FROM documents;
 ```
 
-### L2 (Euclidean) Distance
-
-```sql
--- Euclidean distance
-SELECT vector_l2_distance(embedding, query_vector) FROM documents;
-```
-
-### Inner Product
-
-```sql
--- Negative inner product (for maximum inner product search)
-SELECT vector_inner_product(embedding, query_vector) FROM documents;
-```
+Both arguments must be vectors of the same dimension. If either is `NULL`, the
+result is `NULL`.
 
 ## Distance Operators
 
-For more concise queries, use distance operators:
-
 ```sql
--- Cosine distance
-SELECT * FROM documents ORDER BY embedding <-> query_vector LIMIT 10;
-
--- L2 distance
-SELECT * FROM documents ORDER BY embedding <=> query_vector LIMIT 10;
-
--- Negative inner product
-SELECT * FROM documents ORDER BY embedding <#> query_vector LIMIT 10;
+SELECT id,
+       embedding <-> ? AS cosine_distance,
+       embedding <=> ? AS l2_distance,
+       embedding <#> ? AS negative_inner_product
+FROM documents;
 ```
+
+Note that `<->` and `<=>` are the other way round from pgvector, where `<->` is L2
+distance and `<=>` is cosine distance.
+
+`<#>` is the *negative* of `INNER_PRODUCT`, so ascending order puts the most
+similar rows first.
 
 ## Utility Functions
 
 ```sql
--- Get vector dimensions
-SELECT vector_dims(embedding) FROM documents;
--- Returns: 384
-
--- Get L2 norm
-SELECT vector_norm(embedding) FROM documents;
-
--- Normalize vector to unit length
-SELECT vector_normalize(embedding) FROM documents;
+-- Number of dimensions, and L2 norm
+SELECT id, VECTOR_DIMS(embedding), VECTOR_NORM(embedding) FROM documents;
 ```
+
+There is no SQL function to normalize a vector.
 
 ## Similarity Search Patterns
 
@@ -127,21 +193,24 @@ SELECT vector_normalize(embedding) FROM documents;
 
 ```sql
 SELECT id, content,
-       vector_distance(embedding, $1) as distance
+       COSINE_DISTANCE(embedding, ?) AS distance
 FROM documents
-ORDER BY distance
+ORDER BY distance, id
 LIMIT 10;
 ```
+
+`NULL` sorts first in ascending order. If your vector column is nullable, add
+`WHERE embedding IS NOT NULL` so that rows without a vector do not fill the result.
 
 ### Filtered Search
 
 ```sql
 -- Semantic search within a category
 SELECT id, content,
-       vector_distance(embedding, $1) as distance
+       COSINE_DISTANCE(embedding, ?) AS distance
 FROM documents
 WHERE category = 'technology'
-ORDER BY distance
+ORDER BY distance, id
 LIMIT 10;
 ```
 
@@ -170,179 +239,73 @@ determines the ranking, and `id` breaks ties so that `LIMIT` is deterministic.
 ### Threshold-Based Search
 
 ```sql
--- Find all documents within distance threshold
+-- Find all documents within a distance threshold; bind the same vector twice
 SELECT id, content
 FROM documents
-WHERE vector_distance(embedding, $1) < 0.5
-ORDER BY vector_distance(embedding, $1);
+WHERE COSINE_DISTANCE(embedding, ?) < 0.5
+ORDER BY COSINE_DISTANCE(embedding, ?);
 ```
 
 ## Indexing (IVFFlat)
 
-For large datasets, create an IVFFlat index for approximate nearest neighbor search:
-
 ```sql
--- Create IVFFlat index
 CREATE INDEX idx_embedding ON documents
   USING ivfflat (embedding vector_cosine_ops)
   WITH (lists = 100);
-
--- The index is used automatically for ORDER BY ... LIMIT queries
-SELECT id, content
-FROM documents
-ORDER BY embedding <-> query_vector
-LIMIT 10;
 ```
 
-### Index Parameters
+The operator class is `vector_cosine_ops`, `vector_l2_ops` or `vector_ip_ops`.
 
-- **lists** - Number of clusters (recommended: sqrt(rows))
-- **probes** - Clusters to search at query time (default: 1)
+**SQL queries do not use this index.** `ORDER BY ... LIMIT` computes the distance
+for every row that passes the `WHERE` clause, so results are exact and query time
+grows with the table.
 
-```sql
--- Set probes for better recall (at query time)
-SET ivfflat.probes = 10;
-```
+The index is searched only through the Rust storage API:
 
-### Index Types
+- `Database::search_ivfflat_index(index_name, &query, k)` takes the query as
+  `f64` values and returns up to `k` approximate neighbors as
+  `(row position, distance)` pairs. A row position is not the primary key.
+- `Database::set_ivfflat_probes(index_name, probes)` sets the number of clusters
+  searched (default: 1). More probes give better recall and slower searches.
+  There is no SQL setting for this; `SET ivfflat.probes` is a parse error.
 
-| Index | Speed | Recall | Memory | Use Case |
-|-------|-------|--------|--------|----------|
-| None (brute force) | Slow | 100% | Low | Small datasets (<10K) |
-| IVFFlat | Fast | ~95% | Medium | Medium datasets |
-| HNSW (future) | Fastest | ~99% | High | Large datasets |
+`lists` is the number of clusters; `sqrt(rows)` is a common starting point. There
+is no minimum row count for creating the index. Clusters are computed from the
+rows present at creation, so load your data first.
 
-## Integration Examples
+## Normalization
 
-### With OpenAI Embeddings
+VibeSQL does not normalize vectors. If you want unit vectors, normalize them in
+your application before storing them, and normalize the query vector too. For unit
+vectors, `<#>` ranks rows in the same order as cosine distance and is cheaper to
+compute.
 
-```typescript
-import OpenAI from 'openai';
-import { VibeSqlClient } from '@vibesql/client';
+## Integrations
 
-const openai = new OpenAI();
-const db = new VibeSqlClient({ host: 'localhost' });
+The Python bindings, the TypeScript client, the HTTP API and the PostgreSQL wire
+protocol **cannot store or search vectors**:
 
-// Generate embedding
-const response = await openai.embeddings.create({
-  model: 'text-embedding-ada-002',
-  input: 'What is machine learning?',
-});
-const embedding = response.data[0].embedding;
+- Python rejects a `list` parameter, and `str(embedding)` is bound as text.
+- The TypeScript client sends parameters as SQL text, so a vector arrives as a
+  string.
+- The HTTP API rejects array parameters.
+- Wire protocol parameters are not converted to vectors.
 
-// Search similar documents
-const results = await db.query(
-  `SELECT id, content, vector_distance(embedding, $1) as distance
-   FROM documents
-   ORDER BY distance
-   LIMIT 10`,
-  [JSON.stringify(embedding)]
-);
-```
-
-### With Sentence Transformers (Python)
-
-```python
-from sentence_transformers import SentenceTransformer
-import vibesql
-
-model = SentenceTransformer('all-MiniLM-L6-v2')
-db = vibesql.connect()
-cursor = db.cursor()
-
-# Generate embedding
-text = "What is machine learning?"
-embedding = model.encode(text).tolist()
-
-# Search
-cursor.execute("""
-    SELECT id, content, vector_distance(embedding, ?) as distance
-    FROM documents
-    ORDER BY distance
-    LIMIT 10
-""", [str(embedding)])
-
-for row in cursor.fetchall():
-    print(f"{row[0]}: {row[1]} (distance: {row[2]:.4f})")
-```
-
-### RAG (Retrieval-Augmented Generation)
-
-```typescript
-async function ragQuery(question: string) {
-  // 1. Generate query embedding
-  const queryEmbedding = await generateEmbedding(question);
-
-  // 2. Find relevant documents
-  const docs = await db.query(
-    `SELECT content FROM documents
-     ORDER BY embedding <-> $1
-     LIMIT 5`,
-    [JSON.stringify(queryEmbedding)]
-  );
-
-  // 3. Build context
-  const context = docs.map(d => d.content).join('\n\n');
-
-  // 4. Generate answer with LLM
-  const answer = await llm.complete({
-    prompt: `Context:\n${context}\n\nQuestion: ${question}\n\nAnswer:`,
-  });
-
-  return answer;
-}
-```
+For retrieval-augmented generation (RAG), generate embeddings with your model,
+then store and search them from a Rust process as in [Quick Start](#quick-start).
 
 ## Best Practices
 
-### Choosing Dimensions
-
 - Use the native dimension of your embedding model
 - Don't truncate or pad vectors - this hurts accuracy
-- Higher dimensions = more accurate but slower
-
-### Normalization
-
-- Normalize vectors before storing if using cosine similarity
-- This allows using inner product (faster) instead of cosine distance
-
-```sql
--- Store normalized vectors
-INSERT INTO documents (embedding)
-VALUES (vector_normalize('[0.1, 0.2, 0.3, ...]'));
-
--- Then use inner product for similarity (faster than cosine)
-SELECT * FROM documents ORDER BY embedding <#> query_vector LIMIT 10;
-```
-
-### Index Tuning
-
-- **lists**: Start with `sqrt(num_rows)`, increase for better recall
-- **probes**: Start with 1, increase if recall is too low
-
-```sql
--- For 1M rows: lists = 1000, probes = 10-50
-CREATE INDEX idx ON docs USING ivfflat (embedding vector_cosine_ops)
-  WITH (lists = 1000);
-
-SET ivfflat.probes = 20;
-```
-
-### Batch Operations
-
-```sql
--- Bulk insert with COPY (faster than individual INSERTs)
-COPY documents (id, content, embedding) FROM STDIN;
-```
+- Higher dimensions make each distance computation slower
 
 ## Limitations
 
-- Maximum vector dimensions: 16,000
-- IVFFlat index requires at least `lists * 10` rows to build
+- Vector parameters for `INSERT`, `UPDATE` and `SELECT` are supported only in the
+  local Rust executor. SQL text and client SDKs cannot supply vector values
+  (see [Current Support](#current-support)).
+- `n` in `VECTOR(n)` must be at least 1. The only upper bound enforced is that `n` fits
+  in 32 bits
 - Vectors are stored as 32-bit floats (not 64-bit)
-
-## See Also
-
-- [HTTP API](http-api.md) - REST endpoints for vector operations
-- [Python Bindings](PYTHON_BINDINGS.md) - Python integration
-- [TypeScript SDK](../packages/vibesql-client-ts/README.md) - TypeScript/JavaScript client
+- SQL queries always scan; they do not use IVFFlat indexes

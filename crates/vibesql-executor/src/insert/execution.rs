@@ -466,7 +466,7 @@ fn execute_insert_internal(
         if let Some(ref target) = on_conflict.conflict_target {
             super::on_conflict_update::validate_conflict_target(
                 db,
-                table_name,
+                &storage_table_name,
                 &schema,
                 target,
                 on_conflict.target_where.as_ref(),
@@ -1069,7 +1069,7 @@ fn execute_insert_internal(
                 // aware; checks earlier batch rows too — upsert1-320).
                 super::on_conflict_update::row_conflicts_on_target(
                     db,
-                    table_name,
+                    &storage_table_name,
                     &schema,
                     &full_row_values,
                     target,
@@ -1297,14 +1297,16 @@ fn execute_insert_internal(
         let optimizer = DmlOptimizer::new(db, table_name);
         let optimal_batch_size = optimizer.optimal_insert_batch_size(validated_rows.len());
 
-        // Track initial row count for expression index maintenance
-        let initial_row_count =
-            db.get_table(&storage_table_name).map(|t| t.row_count()).unwrap_or(0);
+        // Physical position of the first appended row, for expression and
+        // partial index maintenance. Not the live count, which skips
+        // tombstones awaiting compaction (#6963).
+        let start_position =
+            db.get_table(&storage_table_name).map(|t| t.physical_row_count()).unwrap_or(0);
 
         // If optimal batch size is smaller than total rows, insert in batches
         if optimal_batch_size < validated_rows.len() {
             // Chunked batch insert for high-cost tables
-            let mut row_offset = initial_row_count;
+            let mut row_offset = start_position;
             for chunk in validated_rows.chunks(optimal_batch_size) {
                 let rows: Vec<vibesql_storage::Row> =
                     chunk.iter().map(|(v, rowid, _, _)| make_row((v.clone(), *rowid))).collect();
@@ -1376,13 +1378,13 @@ fn execute_insert_internal(
                     db,
                     &storage_table_name,
                     row,
-                    initial_row_count + i,
+                    start_position + i,
                 );
                 partial_index_maintenance::maintain_partial_indexes_for_insert(
                     db,
                     &storage_table_name,
                     row,
-                    initial_row_count + i,
+                    start_position + i,
                 );
             }
         }
@@ -1607,11 +1609,12 @@ fn execute_insert_internal(
                 }
             }
 
-            // Get physical row count before insert to enable rollback and rowid calculation
+            // Capture the physical position the row will be appended at, for
+            // expression and partial index maintenance (#6963)
             let table_ref = db
                 .get_table(&storage_table_name)
                 .ok_or_else(|| ExecutorError::TableNotFound(full_table_name.clone()))?;
-            let row_count_before = table_ref.row_count();
+            let insert_position = table_ref.physical_row_count();
 
             // SQLite REPLACE semantics: Check if the rowid we're about to use is reserved.
             // During REPLACE, the rowid for the new row is allocated BEFORE firing triggers.
@@ -1733,13 +1736,13 @@ fn execute_insert_internal(
                 db,
                 &storage_table_name,
                 &row,
-                row_count_before,
+                insert_position,
             );
             partial_index_maintenance::maintain_partial_indexes_for_insert(
                 db,
                 &storage_table_name,
                 &row,
-                row_count_before,
+                insert_position,
             );
 
             // Fire AFTER INSERT triggers only if triggers exist.

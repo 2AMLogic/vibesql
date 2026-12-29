@@ -267,14 +267,15 @@ impl Database {
     /// Register a partial index (`CREATE INDEX ... WHERE predicate`) whose body
     /// cannot be built here because storage cannot evaluate the predicate.
     ///
-    /// Used by crash recovery (WAL replay of a `CreateIndex`, issue #6741),
-    /// which has no expression evaluator. The index metadata (including the
+    /// Used by checkpoint/snapshot loading (issue #6915) and by crash recovery
+    /// (WAL replay of a `CreateIndex`, issue #6741), neither of which has an
+    /// expression evaluator. The index metadata (including the
     /// predicate) is registered with an **empty body** and marked
     /// pending-rebuild — the same deferred-rebuild contract snapshot-reloaded
     /// expression indexes use (issue #5784): the planner declines a
     /// pending-rebuild index (falling back to a table scan), and the
     /// executor's `rebuild_pending_expression_indexes`, which every CLI open
-    /// path runs after recovery, evaluates the predicate (and any key
+    /// path runs after loading and recovery, evaluates the predicate (and any key
     /// expressions) over the live rows and populates the body.
     pub fn create_index_partial_deferred_for_table(
         &mut self,
@@ -363,9 +364,36 @@ impl Database {
         )
     }
 
+    /// The `<owning schema>.<table>` form of a statement's table name, used to
+    /// pick the indexes it reads or maintains. See
+    /// [`owning_table_name`](super::operations::owning_table_name).
+    fn index_table_name<'a>(&self, table_name: &'a str) -> std::borrow::Cow<'a, str> {
+        super::operations::owning_table_name(&self.catalog, table_name)
+    }
+
     /// Check if an index exists
     pub fn index_exists(&self, index_name: &str) -> bool {
         self.operations.index_exists(index_name)
+    }
+
+    /// Whether a catalog or storage index occupies this schema's object namespace.
+    /// Unlike `index_exists`, this includes spatial and full-text registrations.
+    pub fn index_name_exists_in_schema(&self, schema: &str, name: &str) -> bool {
+        let schema = self.catalog.canonical_schema_name(schema);
+        self.operations.index_name_taken(&schema, name)
+            || self.catalog.index_name_exists_in_schema(&schema, name)
+    }
+
+    /// Tables and views share the per-schema namespace with indexes.
+    pub fn table_or_view_exists_in_schema(&self, schema: &str, name: &str) -> bool {
+        // Views use the SQL spelling "temp"; physical tables use the session's schema.
+        let view_schema = if schema.eq_ignore_ascii_case(self.catalog.temp_schema_name()) {
+            vibesql_catalog::TEMP_SCHEMA
+        } else {
+            schema
+        };
+        self.catalog.table_exists(&format!("{schema}.{name}"))
+            || self.catalog.view_exists_in_schema(name, Some(view_schema))
     }
 
     /// Get index metadata
@@ -422,6 +450,7 @@ impl Database {
         row_index: usize,
         changed_columns: Option<&std::collections::HashSet<usize>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_indexes_for_update(
             &self.catalog,
@@ -435,6 +464,7 @@ impl Database {
 
     /// Update user-defined indexes for delete operation
     pub fn update_indexes_for_delete(&mut self, table_name: &str, row: &Row, row_index: usize) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_indexes_for_delete(&self.catalog, table_name, row, row_index);
     }
@@ -448,6 +478,7 @@ impl Database {
         table_name: &str,
         rows_to_delete: &[(usize, &Row)],
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.batch_update_indexes_for_delete(&self.catalog, table_name, rows_to_delete);
     }
@@ -474,7 +505,11 @@ impl Database {
     /// alone is invisible in the CLI. The other indexes are rebuilt normally.
     pub fn try_rebuild_indexes(&mut self, table_name: &str) -> Result<(), StorageError> {
         self.snapshot_operations_for_mutation();
-        let unresolvable = self.operations.rebuild_indexes(&self.catalog, &self.tables, table_name);
+        let unresolvable = self.operations.rebuild_indexes(
+            &self.catalog,
+            &self.tables,
+            &self.index_table_name(table_name),
+        );
         if unresolvable.is_empty() {
             return Ok(());
         }
@@ -510,6 +545,7 @@ impl Database {
     /// executor's `rebuild_pending_expression_indexes` repopulates them, and
     /// until then the planner declines them (issue #5784).
     pub fn mark_expression_and_partial_indexes_pending(&mut self, table_name: &str) -> usize {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.mark_expression_and_partial_indexes_pending(table_name)
     }
@@ -545,7 +581,9 @@ impl Database {
         new_column: &str,
     ) -> usize {
         self.snapshot_operations_for_mutation();
-        self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
+        let fulltext = self.rename_column_in_fulltext_indexes(table_name, old_column, new_column);
+        fulltext
+            + self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
     }
 
     /// Detach and return the physical indexes belonging to `table_name`,
@@ -561,7 +599,7 @@ impl Database {
         table_name: &str,
     ) -> Vec<(super::indexes::IndexMetadata, super::indexes::IndexData)> {
         self.snapshot_operations_for_mutation();
-        self.operations.take_indexes_for_table(table_name)
+        self.operations.take_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Reattach indexes previously detached by [`Self::take_indexes_for_table`]
@@ -582,6 +620,7 @@ impl Database {
 
     /// List all indexes for a specific table
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.list_indexes_for_table(table_name)
     }
 
@@ -591,12 +630,30 @@ impl Database {
     /// Returns true if any user-defined index (B-tree or spatial) includes this column.
     #[inline]
     pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_index_on_column(table_name, column_name)
     }
 
     // ============================================================================
     // Partial Index Methods
     // ============================================================================
+
+    /// The partial-index predicate of the index that `index_name` resolves to,
+    /// or `None` if it indexes every row.
+    ///
+    /// Falls back to the catalog definition in the index's own schema, never a
+    /// lookup by name alone, which can return a same-named index's predicate
+    /// (issue #6979).
+    pub fn index_predicate(&self, index_name: &str) -> Option<&vibesql_ast::Expression> {
+        let index = self.get_index(index_name)?;
+        if let Some(predicate) = index.where_clause.as_deref() {
+            return Some(predicate);
+        }
+        self.catalog
+            .get_index(&format!("{}.{}", index.schema, index.table_name), &index.index_name)?
+            .where_clause
+            .as_deref()
+    }
 
     /// Maintain partial indexes after inserting a row.
     ///
@@ -610,6 +667,7 @@ impl Database {
         row_index: usize,
         included_partial_indexes: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.add_to_partial_indexes_for_insert(
             &self.catalog,
@@ -630,6 +688,7 @@ impl Database {
         old_included: &std::collections::HashSet<String>,
         new_included: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_partial_indexes_for_update(
             &self.catalog,
@@ -650,6 +709,7 @@ impl Database {
         row_index: usize,
         included_partial_indexes: &std::collections::HashSet<String>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_partial_indexes_for_delete_with_values(
             &self.catalog,
@@ -673,6 +733,7 @@ impl Database {
 
     /// Whether the given table has any partial indexes.
     pub fn has_partial_indexes(&self, table_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_partial_indexes(table_name)
     }
 
@@ -683,6 +744,7 @@ impl Database {
         &self,
         table_name: &str,
     ) -> Vec<(String, &super::indexes::IndexMetadata)> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.get_partial_indexes_for_table(table_name)
     }
 
@@ -700,6 +762,7 @@ impl Database {
         row_index: usize,
         expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.add_to_expression_indexes_for_insert(
             table_name,
@@ -716,6 +779,7 @@ impl Database {
         old_expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
         new_expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_expression_indexes_for_update(
             table_name,
@@ -732,6 +796,7 @@ impl Database {
         row_index: usize,
         expression_keys: &std::collections::HashMap<String, Vec<vibesql_types::SqlValue>>,
     ) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.update_expression_indexes_for_delete(
             table_name,
@@ -748,16 +813,19 @@ impl Database {
         &self,
         table_name: &str,
     ) -> Vec<(String, &crate::database::indexes::IndexMetadata)> {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.get_expression_indexes_for_table(table_name)
     }
 
     /// Check if a table has any expression indexes
     pub fn has_expression_indexes(&self, table_name: &str) -> bool {
+        let table_name = &*self.index_table_name(table_name);
         self.operations.has_expression_indexes(table_name)
     }
 
     /// Clear expression index data for a table (for rebuilding after compaction)
     pub fn clear_expression_index_data(&mut self, table_name: &str) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.clear_expression_index_data(table_name);
     }
@@ -770,6 +838,7 @@ impl Database {
     /// partial index's WHERE predicate against the post-compaction rows and
     /// repopulates the body via `add_to_partial_indexes_for_insert`.
     pub fn clear_partial_index_data(&mut self, table_name: &str) {
+        let table_name = &*self.index_table_name(table_name);
         self.snapshot_operations_for_mutation();
         self.operations.clear_partial_index_data(table_name);
     }
@@ -1016,7 +1085,7 @@ impl Database {
     /// Drop all spatial indexes associated with a table (CASCADE behavior)
     pub fn drop_spatial_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
         self.snapshot_operations_for_mutation();
-        self.operations.drop_spatial_indexes_for_table(table_name)
+        self.operations.drop_spatial_indexes_for_table(&self.catalog, table_name)
     }
 
     /// Metadata of every spatial index, one entry per physical index, with no
@@ -1495,9 +1564,10 @@ impl Database {
         // This must happen before we move ownership of values to WAL
         let phase_start = start.map(|_| Instant::now());
         self.snapshot_operations_for_mutation();
+        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
         self.operations.update_indexes_for_delete_with_values(
             &self.catalog,
-            table_name,
+            &index_table,
             &values,
             row_index,
         );

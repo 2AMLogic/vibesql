@@ -36,6 +36,6 @@ pub fn execute_create_type(stmt: &CreateTypeStmt, db: &mut Database) -> Result<(
 /// Execute DROP TYPE statement (comprehensive implementation with CASCADE/RESTRICT)
 pub fn execute_drop_type(stmt: &DropTypeStmt, db: &mut Database) -> Result<(), ExecutorError> {
     let cascade = matches!(stmt.behavior, DropBehavior::Cascade);
-    db.catalog.drop_type(&stmt.type_name, cascade)?;
+    db.drop_type(&stmt.type_name, cascade)?;
     Ok(())
 }

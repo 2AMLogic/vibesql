@@ -13,6 +13,10 @@ pub mod validation;
 pub mod wal;
 
 #[cfg(test)]
+mod namesake_index_tests;
+#[cfg(test)]
+mod temp_index_tests;
+#[cfg(test)]
 mod tests;
 
 pub struct SqlExecutor {
@@ -622,10 +626,10 @@ impl SqlExecutor {
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to open WAL-backed database at {}: {}", db_path, e)
                 })?;
-                // Rebuild expression-index bodies that the snapshot loader left
-                // empty (it cannot evaluate index expressions). Without this an
-                // expression index would silently return zero rows after reopen.
-                // See issue #5784.
+                // Rebuild expression- and partial-index bodies that the snapshot
+                // loader left empty (it cannot evaluate expressions). Until then
+                // the planner scans the table and a partial UNIQUE index is not
+                // enforced. See issues #5784 and #6915.
                 let warnings = vibesql_executor::rebuild_pending_expression_indexes(&mut db)
                     .map_err(|e| {
                         anyhow::anyhow!(
