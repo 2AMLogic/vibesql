@@ -163,7 +163,7 @@ fn null_is_accepted_and_non_vector_values_are_rejected() {
     run(&mut db, "UPDATE items SET emb = ? WHERE id = 2", &[SqlValue::Null]).unwrap();
     assert_eq!(embeddings(&mut db, "items"), [SqlValue::Null, SqlValue::Null]);
 
-    for value in [text("[1.0, 2.0, 3.0, 4.0]"), SqlValue::Integer(7)] {
+    for value in [text("[1.0, 2.0, 3.0, 4.0]"), text("1,2,3,4"), SqlValue::Integer(7)] {
         for sql in [
             "INSERT INTO items (id, tag, emb) VALUES (3, 'c', ?)",
             "UPDATE items SET emb = ? WHERE id = 1",
@@ -187,4 +187,47 @@ fn inserted_vector_survives_save_and_reload() {
     let mut reloaded = Database::load(&path).expect("reload should succeed");
 
     assert_eq!(embeddings(&mut reloaded, "items"), [vector([0.1, -2.5, 3.0, 1.0e-6])]);
+}
+
+#[test]
+fn vectors_round_trip_twice_through_sql_dump() {
+    let mut db = setup();
+    let vectors = [
+        Some([-0.0, 0.125, -3.75, 1.0]),
+        Some([f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX, f32::MIN]),
+        Some([f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7fc0_1234), 1e-27]),
+        None,
+    ];
+    for (id, components) in vectors.iter().enumerate() {
+        insert(&mut db, id as i64 + 1, "1,2", components.map_or(SqlValue::Null, vector));
+    }
+
+    // An untyped column can also hold a vector, including one with zero components.
+    create_table(&mut db, "CREATE TABLE extra (v)");
+    let empty = SqlValue::Vector(vec![]);
+    run(&mut db, "INSERT INTO extra VALUES (?)", std::slice::from_ref(&empty)).unwrap();
+
+    let dump = tempfile::NamedTempFile::new().unwrap();
+    for _ in 0..2 {
+        db.save_sql_dump(dump.path()).unwrap();
+        db = vibesql_executor::load_sql_dump(dump.path()).unwrap();
+
+        assert_eq!(column(&mut db, "SELECT v FROM extra"), std::slice::from_ref(&empty));
+        let ids = column(&mut db, "SELECT id FROM items ORDER BY id");
+        assert_eq!(ids, (1..=4).map(SqlValue::Integer).collect::<Vec<_>>());
+        assert_eq!(column(&mut db, "SELECT tag FROM items ORDER BY id"), vec![text("1,2"); 4]);
+
+        for (value, expected) in embeddings(&mut db, "items").iter().zip(vectors) {
+            match (value, expected) {
+                (SqlValue::Vector(actual), Some(expected)) => {
+                    assert_eq!(
+                        actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        expected.map(f32::to_bits)
+                    );
+                }
+                (SqlValue::Null, None) => {}
+                _ => panic!("unexpected embedding {value:?}, expected {expected:?}"),
+            }
+        }
+    }
 }
