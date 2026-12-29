@@ -265,12 +265,11 @@ impl Database {
     /// `RENAME TO` / `RENAME COLUMN` rewrote, in the same transaction as the
     /// parent's own image, so recovery does not restore a child that still
     /// references the old parent name ("foreign key mismatch").
-    pub fn emit_wal_replace_table_schema(&self, table_name: &str) {
-        if let Err(e) =
-            self.emit_wal_table_image(table_name, false, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
-        {
-            log::warn!("Cannot log schema of '{}': {}", table_name, e);
-        }
+    ///
+    /// Held to the same size limit as the parent's image, and errors the same
+    /// way: a child image that cannot be logged must fail the parent's ALTER.
+    pub fn emit_wal_replace_table_schema(&self, table_name: &str) -> Result<(), StorageError> {
+        self.emit_wal_table_image(table_name, false, self.wal_image_size_limit)
     }
 
     /// Log `table_name`'s image, refusing one larger than `max_entry_size`.

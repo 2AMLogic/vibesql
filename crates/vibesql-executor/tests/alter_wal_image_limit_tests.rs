@@ -3,7 +3,15 @@
 //! recovery. The size check before the ALTER only sees the old image, so these
 //! tests use a limit between the old and the new one.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use vibesql_ast::Statement;
 use vibesql_executor::{
@@ -12,7 +20,7 @@ use vibesql_executor::{
 };
 use vibesql_parser::Parser;
 use vibesql_storage::{
-    wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager},
+    wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager, WalSink},
     Database,
 };
 use vibesql_types::SqlValue;
@@ -70,6 +78,51 @@ fn assert_too_large(db: &mut Database, sql: &str) {
     assert!(err.to_string().contains("exceeds the maximum entry size"), "{err}");
 }
 
+/// A file-backed WAL sink that allows `syncs_left` more storage syncs, then
+/// rejects every write and sync.
+struct FailingSink {
+    file: File,
+    syncs_left: Arc<AtomicUsize>,
+}
+
+impl FailingSink {
+    fn check(&self) -> io::Result<()> {
+        match self.syncs_left.load(Ordering::SeqCst) {
+            0 => Err(io::Error::other("injected WAL failure")),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Write for FailingSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for FailingSink {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl WalSink for FailingSink {
+    fn sync_durable(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.syncs_left.fetch_sub(1, Ordering::SeqCst);
+        self.file.sync_data()
+    }
+
+    fn provides_durable_sync(&self) -> bool {
+        true
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     db: Database,
@@ -99,8 +152,34 @@ impl Fixture {
         Self { dir, db }
     }
 
+    /// Log through a sink that can be told to fail, over the same files.
+    fn with_failing_wal(setup: &[&str]) -> (Self, Arc<AtomicUsize>) {
+        let dir = tempfile::tempdir().unwrap();
+        let syncs_left = Arc::new(AtomicUsize::new(usize::MAX));
+        let sink = FailingSink {
+            file: File::create(wal_path(dir.path())).unwrap(),
+            syncs_left: syncs_left.clone(),
+        };
+        let mut db = Database::new();
+        db.enable_persistence(
+            PersistenceEngine::with_writer(sink, PersistenceConfig::default()).expect("engine"),
+        );
+        for sql in setup {
+            exec(&mut db, sql);
+        }
+        db.sync_persistence().unwrap();
+        // Recovery needs a checkpoint to start from: an empty one, so that it
+        // replays the whole WAL.
+        CheckpointWriter::new(checkpoint_dir(dir.path()))
+            .unwrap()
+            .create_checkpoint(0, &Database::new().to_uncompressed_bytes().unwrap(), 0)
+            .unwrap();
+        (Self { dir, db }, syncs_left)
+    }
+
     fn crash_and_recover(self) -> Database {
-        self.db.sync_persistence().unwrap();
+        // Fails when a test broke the WAL writer; recovery reads what got out.
+        let _ = self.db.sync_persistence();
         drop(self.db);
         RecoveryManager::new(checkpoint_dir(self.dir.path()))
             .with_wal(wal_path(self.dir.path()))
@@ -245,4 +324,88 @@ fn autocommit_alter_keeps_defer_foreign_keys() {
     assert!(f.db.defer_foreign_keys());
     assert_too_large(&mut f.db, &add_big_column());
     assert!(f.db.defer_foreign_keys());
+}
+
+#[test]
+fn rename_to_a_name_a_temp_table_holds_logs_the_main_table() {
+    for (new_name, fits) in [("u".to_string(), true), (long_name(), false)] {
+        let mut f = Fixture::new(SETUP);
+        let expected = rows_and_columns(&f.db, "main.t");
+        exec(&mut f.db, &format!("CREATE TEMP TABLE {new_name}(other TEXT)"));
+        let sql = format!("ALTER TABLE main.t RENAME TO {new_name}");
+        let kept = if fits {
+            exec(&mut f.db, &sql);
+            format!("main.{new_name}")
+        } else {
+            assert_too_large(&mut f.db, &sql);
+            "main.t".to_string()
+        };
+
+        let recovered = f.crash_and_recover();
+        let table = recovered.get_table(&kept).expect("table recovered");
+        assert_eq!(table.scan_live().count(), expected.1.len(), "{kept}");
+    }
+}
+
+#[test]
+fn child_image_over_limit_rolls_back_the_parent_rename() {
+    let child = format!(
+        "CREATE TABLE c({0}_1 INTEGER REFERENCES p(a), {0}_2 INTEGER REFERENCES p(a), \
+         {0}_3 INTEGER REFERENCES p(a))",
+        "col".repeat(40)
+    );
+    let setup = ["CREATE TABLE p(a INTEGER PRIMARY KEY)", child.as_str()];
+    for alter in [
+        format!("ALTER TABLE p RENAME TO {}", "r".repeat(150)),
+        format!("ALTER TABLE p RENAME COLUMN a TO {}", "r".repeat(150)),
+    ] {
+        let mut f = Fixture::new(&setup);
+        let before = (state(&f.db, "p").unwrap(), state(&f.db, "c").unwrap());
+
+        assert_too_large(&mut f.db, &alter);
+        assert_eq!((state(&f.db, "p").unwrap(), state(&f.db, "c").unwrap()), before);
+
+        let recovered = f.crash_and_recover();
+        assert_eq!(rows_and_columns(&recovered, "p").0, ["a"], "{alter}");
+        let parents = &recovered.get_table("c").unwrap().schema.foreign_keys;
+        assert!(parents.iter().all(|fk| fk.parent_table.eq_ignore_ascii_case("p")), "{alter}");
+    }
+}
+
+#[test]
+fn wal_write_failure_fails_the_alter_and_changes_nothing() {
+    for in_transaction in [false, true] {
+        let (mut f, syncs_left) = Fixture::with_failing_wal(SETUP);
+        if in_transaction {
+            exec(&mut f.db, "BEGIN");
+        }
+        let before = state(&f.db, "t").unwrap();
+        let expected = rows_and_columns(&f.db, "t");
+        syncs_left.store(0, Ordering::SeqCst);
+
+        // The second attempt meets a writer that has already reported failure.
+        for _ in 0..2 {
+            let err = try_exec(&mut f.db, "ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7")
+                .expect_err("the WAL cannot be written");
+            assert!(err.to_string().contains("injected WAL failure"), "{err}");
+            assert_eq!(f.db.in_transaction(), in_transaction);
+            assert_eq!(state(&f.db, "t").unwrap(), before);
+        }
+
+        let recovered = f.crash_and_recover();
+        assert_eq!(rows_and_columns(&recovered, "t"), expected);
+    }
+}
+
+#[test]
+fn failed_commit_barrier_reports_an_unknown_outcome() {
+    let (mut f, syncs_left) = Fixture::with_failing_wal(SETUP);
+    // The statement's own barrier succeeds; the commit record's fails.
+    syncs_left.store(1, Ordering::SeqCst);
+
+    let err = try_exec(&mut f.db, "ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7")
+        .expect_err("the commit record cannot be made durable");
+    assert!(err.to_string().contains("outcome unknown"), "{err}");
+    assert!(!f.db.in_transaction());
+    try_exec(&mut f.db, "ALTER TABLE t ADD COLUMN d INTEGER").expect_err("writer has failed");
 }
