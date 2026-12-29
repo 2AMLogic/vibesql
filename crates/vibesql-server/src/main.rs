@@ -119,6 +119,10 @@ async fn async_main() -> Result<()> {
     info!("    Max connections: {}", config.server.max_connections);
     info!("    SSL enabled: {}", config.server.ssl_enabled);
     info!("    Writer busy timeout: {} ms", config.server.busy_timeout_ms);
+    info!(
+        "    Idle-in-transaction timeout: {} ms (0 = disabled)",
+        config.server.idle_in_transaction_timeout_ms
+    );
     info!("  HTTP REST API:");
     info!("    Enabled: {}", config.http.enabled);
     if config.http.enabled {

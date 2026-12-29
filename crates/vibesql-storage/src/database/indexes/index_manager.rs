@@ -401,6 +401,12 @@ impl IndexManager {
         None
     }
 
+    /// Whether `schema` itself holds an index called `index_name`, with no
+    /// temp-shadows-main resolution.
+    pub(crate) fn index_exists_in_schema(&self, schema: &str, index_name: &str) -> bool {
+        self.indexes.contains_key(&super::index_metadata::make_index_key(schema, index_name))
+    }
+
     /// Check if an index exists
     pub fn index_exists(&self, index_name: &str) -> bool {
         self.resolve_index_key(index_name).is_some()

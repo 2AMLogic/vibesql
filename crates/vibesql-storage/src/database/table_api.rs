@@ -78,6 +78,9 @@ impl Database {
         schema: vibesql_catalog::TableSchema,
         identifier: TableIdentifier,
     ) -> Result<(), StorageError> {
+        let owner =
+            identifier.schema_canonical().unwrap_or_else(|| self.catalog.get_current_schema());
+        self.operations.check_fulltext_name(owner, identifier.table_canonical())?;
         self.catalog
             .create_table_with_identifier(schema.clone(), identifier.clone())
             .map_err(|e| StorageError::CatalogError(e.to_string()))?;
@@ -112,8 +115,7 @@ impl Database {
             });
         }
 
-        let table = Table::new(schema);
-        self.tables.insert(qualified_name, table);
+        self.install_new_table(qualified_name, schema);
 
         Ok(())
     }
@@ -126,6 +128,7 @@ impl Database {
     ) -> Result<(), StorageError> {
         let table_name = schema.name.clone();
 
+        self.operations.check_fulltext_name(self.catalog.get_current_schema(), &table_name)?;
         self.operations.create_table(&mut self.catalog, schema.clone())?;
 
         // Normalize table name for storage (matches catalog normalization)
@@ -150,10 +153,19 @@ impl Database {
             schema_data,
         });
 
-        let table = Table::new(schema);
-        self.tables.insert(qualified_name, table);
+        self.install_new_table(qualified_name, schema);
 
         Ok(())
+    }
+
+    fn install_new_table(&mut self, key: String, schema: TableSchema) {
+        // A catalog-only removal can leave old physical storage behind. A
+        // newly created table must never inherit that table's registrations.
+        if self.tables.contains_key(&key) {
+            self.snapshot_operations_for_mutation();
+            self.operations.fulltext.drop_table(&key);
+        }
+        self.tables.insert(key, Table::new(schema));
     }
 
     /// Get a table by identifier using SQL:1999 case semantics.
@@ -390,7 +402,7 @@ impl Database {
 
     /// Resolve `name` to its key in `self.tables` using the write-path lookup
     /// rules of [`Self::get_table_mut`].
-    fn resolve_table_key_for_write(&self, name: &str) -> Option<String> {
+    pub(super) fn resolve_table_key_for_write(&self, name: &str) -> Option<String> {
         // For qualified names with "temp" schema, resolve to session's temp schema
         // This enables `UPDATE temp.t1 SET ...` syntax
         let resolved_name = if let Some((schema_part, table_part)) = name.split_once('.') {
@@ -487,10 +499,43 @@ impl Database {
         None
     }
 
-    /// Drop a table
-    ///
-    /// Temporary tables (in the "temp" schema) are not persisted to WAL.
-    pub fn drop_table(&mut self, name: &str) -> Result<(), StorageError> {
+    /// Drop a schema and discard storage for any tables removed by CASCADE.
+    pub fn drop_schema(
+        &mut self,
+        name: &str,
+        cascade: bool,
+    ) -> Result<(), vibesql_catalog::CatalogError> {
+        let schema = name.to_ascii_lowercase();
+        let tables = self.catalog.get_schema(name).map(|s| s.list_tables()).unwrap_or_default();
+        self.catalog.drop_schema(name, cascade)?;
+        self.remove_cascaded_tables(tables.into_iter().map(|table| format!("{schema}.{table}")));
+        Ok(())
+    }
+
+    /// Drop a user-defined type together with storage for its dependent tables.
+    pub fn drop_type(
+        &mut self,
+        name: &str,
+        cascade: bool,
+    ) -> Result<(), vibesql_catalog::CatalogError> {
+        let tables = self.catalog.drop_type_returning_tables(name, cascade)?;
+        self.remove_cascaded_tables(tables.into_iter());
+        Ok(())
+    }
+
+    fn remove_cascaded_tables(&mut self, tables: impl Iterator<Item = String>) {
+        for table in tables {
+            self.prepare_table_drop(&table);
+            self.operations.remove_dropped_table(
+                &mut self.catalog,
+                &mut self.tables,
+                &table,
+                &table,
+            );
+        }
+    }
+
+    fn prepare_table_drop(&mut self, name: &str) {
         // Emit WAL entry for persistence before dropping (skip for temp tables)
         if !self.is_temp_table(name) {
             self.emit_wal_op(WalOp::DropTable {
@@ -502,6 +547,13 @@ impl Database {
         // Invalidate columnar cache before dropping
         self.columnar_cache.invalidate(name);
         self.snapshot_operations_for_mutation();
+    }
+
+    /// Drop a table
+    ///
+    /// Temporary tables (in the "temp" schema) are not persisted to WAL.
+    pub fn drop_table(&mut self, name: &str) -> Result<(), StorageError> {
+        self.prepare_table_drop(name);
         self.operations.drop_table(&mut self.catalog, &mut self.tables, name)
     }
 

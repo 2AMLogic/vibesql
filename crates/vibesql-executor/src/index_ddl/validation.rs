@@ -236,10 +236,15 @@ pub fn validate_create_index(
 
     // Check if index already exists (scoped to the target schema — #5540: a
     // temp index and a main index can share a name, so existence is per-schema).
-    check_index_exists(stmt, database, &schema_name)?;
-
-    // Check SQLite namespace (tables and indexes share namespace)
-    check_namespace_collision(&stmt.index_name, database)?;
+    if !stmt.if_not_exists && database.index_name_exists_in_schema(&schema_name, &stmt.index_name) {
+        return Err(ExecutorError::IndexAlreadyExists(stmt.index_name.clone()));
+    }
+    if database.table_or_view_exists_in_schema(&schema_name, &stmt.index_name) {
+        return Err(ExecutorError::SqliteCompatError(format!(
+            "there is already a table named {}",
+            stmt.index_name
+        )));
+    }
 
     Ok(ValidationResult { table_name, qualified_table_name, table_schema })
 }
@@ -426,53 +431,6 @@ fn validate_prefix_lengths(
     Ok(())
 }
 
-/// Check if an index with the same name already exists in the target schema.
-///
-/// Schema-aware (#5540 B-tree, #5558 spatial): existence is scoped to
-/// `schema_name` (the resolved owning schema of the target table) so a `temp.i`
-/// index can be created while a `main.i` index already exists, matching SQLite.
-fn check_index_exists(
-    stmt: &CreateIndexStmt,
-    database: &Database,
-    schema_name: &str,
-) -> Result<(), ExecutorError> {
-    let index_name = &stmt.index_name;
-    // Probe the exact schema's index via a schema-qualified lookup. A
-    // main-schema index keeps a bare storage key, which the storage resolver
-    // also reaches through the `main.i` qualifier. Spatial indexes are
-    // schema-aware too (#5558), so scope their check to the same qualifier.
-    let qualified = format!("{}.{}", schema_name, index_name);
-    let index_exists =
-        database.get_index(&qualified).is_some() || database.spatial_index_exists(&qualified);
-
-    if index_exists {
-        if stmt.if_not_exists {
-            // IF NOT EXISTS is handled by returning early with success message
-            // The caller should check this case
-            return Ok(());
-        } else {
-            return Err(ExecutorError::IndexAlreadyExists(index_name.clone()));
-        }
-    }
-    Ok(())
-}
-
-/// Check that the index name doesn't collide with existing table names.
-fn check_namespace_collision(index_name: &str, database: &Database) -> Result<(), ExecutorError> {
-    let normalized_index_name = index_name.to_lowercase();
-    for schema in database.catalog.list_schemas() {
-        let qualified_name = format!("{}.{}", schema, normalized_index_name);
-        if database.catalog.table_exists(&qualified_name) {
-            // Use SQLite-compatible error message (exact format required for TCL tests)
-            return Err(ExecutorError::SqliteCompatError(format!(
-                "there is already a table named {}",
-                index_name
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Check if an index already exists (for IF NOT EXISTS handling).
 ///
 /// Schema-aware (#5540): scoped to the target table's owning schema so a temp
@@ -482,8 +440,7 @@ fn check_namespace_collision(index_name: &str, database: &Database) -> Result<()
 pub fn index_already_exists(stmt: &CreateIndexStmt, database: &Database) -> bool {
     let index_name = &stmt.index_name;
     let schema_name = resolve_index_target_schema(stmt, database);
-    let qualified = format!("{}.{}", schema_name, index_name);
-    database.get_index(&qualified).is_some() || database.spatial_index_exists(&qualified)
+    database.index_name_exists_in_schema(&schema_name, index_name)
 }
 
 /// Validate that all column references in an expression exist in the table schema.

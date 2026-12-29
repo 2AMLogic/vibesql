@@ -217,6 +217,7 @@ pub fn test_config() -> Config {
             ssl_key: None,
             graphql_allow_raw_where: false,
             busy_timeout_ms: 5_000,
+            idle_in_transaction_timeout_ms: 0,
         },
         auth: AuthConfig { method: "trust".to_string(), password_file: None },
         logging: LoggingConfig {

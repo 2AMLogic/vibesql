@@ -376,6 +376,26 @@ impl Database {
         self.operations.index_exists(index_name)
     }
 
+    /// Whether a catalog or storage index occupies this schema's object namespace.
+    /// Unlike `index_exists`, this includes spatial and full-text registrations.
+    pub fn index_name_exists_in_schema(&self, schema: &str, name: &str) -> bool {
+        let schema = self.catalog.canonical_schema_name(schema);
+        self.operations.index_name_taken(&schema, name)
+            || self.catalog.index_name_exists_in_schema(&schema, name)
+    }
+
+    /// Tables and views share the per-schema namespace with indexes.
+    pub fn table_or_view_exists_in_schema(&self, schema: &str, name: &str) -> bool {
+        // Views use the SQL spelling "temp"; physical tables use the session's schema.
+        let view_schema = if schema.eq_ignore_ascii_case(self.catalog.temp_schema_name()) {
+            vibesql_catalog::TEMP_SCHEMA
+        } else {
+            schema
+        };
+        self.catalog.table_exists(&format!("{schema}.{name}"))
+            || self.catalog.view_exists_in_schema(name, Some(view_schema))
+    }
+
     /// Get index metadata
     pub fn get_index(&self, index_name: &str) -> Option<&super::indexes::IndexMetadata> {
         self.operations.get_index(index_name)
@@ -561,7 +581,9 @@ impl Database {
         new_column: &str,
     ) -> usize {
         self.snapshot_operations_for_mutation();
-        self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
+        let fulltext = self.rename_column_in_fulltext_indexes(table_name, old_column, new_column);
+        fulltext
+            + self.operations.rename_column_in_table_indexes(table_name, old_column, new_column)
     }
 
     /// Detach and return the physical indexes belonging to `table_name`,
