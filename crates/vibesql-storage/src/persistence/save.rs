@@ -227,12 +227,15 @@ impl Database {
                 continue;
             }
             // Skip indexes on tables in attached schemas - session-scoped (#6310).
-            // Filter on `metadata.schema` (the owning schema resolved at CREATE
-            // INDEX time), not a qualifier embedded in `table_name`: an
+            // Filter on the owning schema resolved at CREATE INDEX time
+            // (`metadata.schema`, or the catalog's for vector indexes, #6908),
+            // not a qualifier embedded in `table_name`: an
             // unqualified `CREATE INDEX i1 ON t(z)` that resolves to an attached
             // table stores the bare `"t"` as table_name, so a name-prefix check
             // would leak the index into the dump.
-            if self.catalog.is_attached_schema(&metadata.schema) {
+            let vector = self.vector_index_catalog_entry(metadata);
+            let owner = vector.map_or(metadata.schema.as_str(), |v| v.schema.as_str());
+            if self.catalog.is_attached_schema(owner) {
                 continue;
             }
             // Emit the verbatim CREATE INDEX text when we captured it (issue
@@ -253,22 +256,17 @@ impl Database {
             // IVFFlat / HNSW indexes share the B-tree index manager but need
             // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
             // recreates them as B-trees (issue #6890).
-            // Vector bodies are always tagged `main` in storage, so one owned
-            // by another schema is only found by the unscoped fallback.
-            if let ([vibesql_ast::IndexColumn::Column { column_name, .. }], Some(catalog_meta)) = (
-                metadata.columns.as_slice(),
-                self.index_catalog_entry(metadata)
-                    .or_else(|| self.catalog.get_index(&metadata.table_name, &metadata.index_name)),
-            ) {
-                if let Some(sql) = catalog_meta.index_type.special_create_sql(
-                    &quote_identifier(&metadata.index_name),
-                    &quote_identifier(&metadata.table_name),
-                    &quote_identifier(column_name),
-                ) {
-                    writeln!(writer, "{};", sql)
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                    continue;
-                }
+            if let (Some(vector), [vibesql_ast::IndexColumn::Column { column_name, .. }]) =
+                (vector, metadata.columns.as_slice())
+            {
+                write_special_index(
+                    &mut writer,
+                    &vector.index_type,
+                    &metadata.index_name,
+                    &metadata.table_name,
+                    column_name,
+                )?;
+                continue;
             }
             write!(writer, "CREATE")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -348,21 +346,7 @@ impl Database {
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
         // #6890). Same attached-schema filter as above.
-        for index_key in self.list_spatial_indexes() {
-            let Some(meta) = self.get_spatial_index_metadata(&index_key) else { continue };
-            if self.catalog.is_attached_schema(&meta.schema) {
-                continue;
-            }
-            let sql = vibesql_catalog::IndexType::RTree
-                .special_create_sql(
-                    &quote_identifier(&meta.index_name),
-                    &quote_identifier(&meta.table_name),
-                    &quote_identifier(&meta.column_name),
-                )
-                .expect("RTree has spatial DDL");
-            writeln!(writer, "{};", sql)
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-        }
+        self.write_spatial_indexes(&mut writer, |schema| !self.catalog.is_attached_schema(schema))?;
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -750,6 +734,56 @@ fn write_create_table_ddl<W: Write>(
 }
 
 impl Database {
+    /// The catalog entry for a physical IVFFlat / HNSW index.
+    ///
+    /// Those bodies share the B-tree index manager, but their storage metadata
+    /// is always tagged `main`, so both the owning schema and the DDL have to
+    /// come from the catalog (issue #6908).
+    fn vector_index_catalog_entry(
+        &self,
+        metadata: &crate::database::IndexMetadata,
+    ) -> Option<&vibesql_catalog::IndexMetadata> {
+        use vibesql_catalog::IndexType;
+
+        use crate::database::IndexData;
+
+        // Qualify even main indexes so a TEMP or attached namesake cannot shadow the body.
+        let qualified_name = format!("{}.{}", metadata.schema, metadata.index_name);
+        if !matches!(
+            self.get_index_data(&qualified_name),
+            Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. })
+        ) {
+            return None;
+        }
+        self.catalog.list_all_indexes().into_iter().find(|entry| {
+            matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
+                && entry.name.eq_ignore_ascii_case(&metadata.index_name)
+                && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
+        })
+    }
+
+    /// Emit `CREATE SPATIAL INDEX` for every spatial index whose owning schema
+    /// satisfies `owned_by`.
+    fn write_spatial_indexes<W: Write>(
+        &self,
+        writer: &mut W,
+        owned_by: impl Fn(&str) -> bool,
+    ) -> Result<(), StorageError> {
+        for meta in self.iter_spatial_index_metadata() {
+            if !owned_by(&meta.schema) {
+                continue;
+            }
+            write_special_index(
+                writer,
+                &vibesql_catalog::IndexType::RTree,
+                &meta.index_name,
+                &meta.table_name,
+                &meta.column_name,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Persist an attached schema's tables (definitions + live row data),
     /// indexes, views, and triggers to its own file, in the
     /// reconstructed-DDL SQL-dump format (#6362 Phase 2, #6407).
@@ -870,7 +904,9 @@ impl Database {
         writeln!(writer, "-- Indexes")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         for metadata in self.iter_index_metadata() {
-            if !metadata.schema.eq_ignore_ascii_case(schema_name) {
+            let vector = self.vector_index_catalog_entry(metadata);
+            let owner = vector.map_or(metadata.schema.as_str(), |v| v.schema.as_str());
+            if !owner.eq_ignore_ascii_case(schema_name) {
                 continue;
             }
             // Skip auto-generated indexes - these are automatically created by constraints:
@@ -889,6 +925,19 @@ impl Database {
                 || lower_name.starts_with("sqlite_autoindex_")
                 || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             {
+                continue;
+            }
+
+            if let (Some(vector), [vibesql_ast::IndexColumn::Column { column_name, .. }]) =
+                (vector, metadata.columns.as_slice())
+            {
+                write_special_index(
+                    &mut writer,
+                    &vector.index_type,
+                    &metadata.index_name,
+                    &metadata.table_name,
+                    column_name,
+                )?;
                 continue;
             }
 
@@ -959,6 +1008,7 @@ impl Database {
             writeln!(writer, ";")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
+        self.write_spatial_indexes(&mut writer, |schema| schema.eq_ignore_ascii_case(schema_name))?;
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -1132,6 +1182,26 @@ fn write_table_data<W: Write>(
     }
 
     Ok(())
+}
+
+/// Emit the DDL of a spatial / IVFFlat / HNSW index through the catalog's
+/// shared renderer, quoting each identifier.
+fn write_special_index<W: Write>(
+    writer: &mut W,
+    index_type: &vibesql_catalog::IndexType,
+    index_name: &str,
+    table_name: &str,
+    column_name: &str,
+) -> Result<(), StorageError> {
+    let sql = index_type
+        .special_create_sql(
+            &quote_identifier(index_name),
+            &quote_identifier(table_name),
+            &quote_identifier(column_name),
+        )
+        .expect("spatial and vector index kinds have special DDL");
+    writeln!(writer, "{};", sql)
+        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))
 }
 
 /// Strip an unquoted `<schema_name>.` qualifier from every position it

@@ -2800,6 +2800,117 @@ fn test_attach_reattach_view_on_view_binds_to_the_attached_schema() {
 }
 
 #[test]
+fn test_attach_reattach_round_trips_spatial_and_vector_indexes() {
+    // Each file must preserve its own index definitions on re-ATTACH (#6908, #6962).
+    // Both schemas have a spatial index named sp. The main_iv index is IVFFlat
+    // in main and a B-tree in the attachment.
+    use vibesql_catalog::{IndexType, VectorDistanceMetric};
+
+    let dir = tempfile::tempdir().unwrap();
+    let main_path = dir.path().join("main.vbsql");
+    let main_path_str = main_path.to_str().unwrap().to_string();
+    let aux_path = dir.path().join("aux_special.vbsql");
+    let aux_path_str = aux_path.to_str().unwrap().to_string();
+
+    {
+        let mut ex = SqlExecutor::new(Some(main_path_str.clone())).unwrap();
+        ex.execute(&format!("ATTACH '{}' AS aux", aux_path_str)).unwrap();
+        ex.execute("CREATE TABLE main_t (g TEXT, v VECTOR(3))").unwrap();
+        ex.execute("CREATE SPATIAL INDEX sp ON main_t(g)").unwrap();
+        ex.execute("CREATE INDEX main_iv ON main_t USING ivfflat (v vector_l2_ops)").unwrap();
+        ex.execute("CREATE TABLE aux.attached_t (g TEXT, v VECTOR(3))").unwrap();
+        ex.execute("INSERT INTO aux.attached_t (g) VALUES ('POINT(1 1)')").unwrap();
+        ex.execute("INSERT INTO aux.attached_t (g) VALUES ('POINT(2 2)')").unwrap();
+        ex.execute("CREATE SPATIAL INDEX sp ON aux.attached_t(g)").unwrap();
+        ex.execute("CREATE INDEX main_iv ON aux.attached_t(g)").unwrap();
+        ex.execute(
+            "CREATE INDEX iv ON aux.attached_t USING ivfflat (v vector_cosine_ops) \
+             WITH (lists = 7)",
+        )
+        .unwrap();
+        ex.execute(
+            "CREATE INDEX hn ON aux.attached_t USING hnsw (v vector_ip_ops) \
+             WITH (m = 8, ef_construction = 32)",
+        )
+        .unwrap();
+        ex.save_database(&main_path_str).unwrap();
+    }
+
+    let index_lines = |path: &std::path::Path| {
+        let mut lines: Vec<String> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("CREATE") && l.contains(" INDEX "))
+            .map(str::to_string)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let aux_lines = index_lines(&aux_path);
+    assert_eq!(aux_lines.len(), 4, "attachment dump index DDL: {:?}", aux_lines);
+    assert!(aux_lines.iter().all(|l| !l.contains("aux.")), "not schema-relative: {:?}", aux_lines);
+    assert!(aux_lines[0].starts_with("CREATE INDEX hn ON attached_t USING hnsw"));
+    assert!(aux_lines[0].contains("vector_ip_ops) WITH (m = 8, ef_construction = 32)"));
+    assert!(aux_lines[1].starts_with("CREATE INDEX iv ON attached_t USING ivfflat"));
+    assert!(aux_lines[1].contains("vector_cosine_ops) WITH (lists = 7)"));
+    assert_eq!(aux_lines[2], "CREATE INDEX main_iv ON attached_t (g);");
+    assert!(aux_lines[3].starts_with("CREATE SPATIAL INDEX sp ON attached_t"));
+
+    let main_lines = index_lines(&main_path);
+    assert_eq!(main_lines.len(), 2, "main dump index DDL: {:?}", main_lines);
+    assert!(main_lines.iter().all(|l| l.contains(" ON main_t")), "{:?}", main_lines);
+
+    {
+        // Opening the main file on its own must succeed, then re-ATTACH under
+        // a different alias.
+        let mut ex = SqlExecutor::new(Some(main_path_str.clone())).unwrap();
+        ex.execute(&format!("ATTACH '{}' AS other", aux_path_str)).unwrap();
+
+        let kind = |name: &str| {
+            let meta = ex.db.catalog.get_index("other.attached_t", name).expect(name);
+            assert_eq!(meta.schema, "other", "{name} must belong to the new alias");
+            meta.index_type.clone()
+        };
+        assert_eq!(kind("sp"), IndexType::RTree);
+        assert_eq!(kind("main_iv"), IndexType::BTree);
+        assert!(matches!(
+            ex.db.get_index_data("main.main_iv"),
+            Some(vibesql_storage::IndexData::IVFFlat { .. })
+        ));
+        assert_eq!(
+            kind("iv"),
+            IndexType::IVFFlat { metric: VectorDistanceMetric::Cosine, lists: 7 }
+        );
+        assert_eq!(
+            kind("hn"),
+            IndexType::Hnsw {
+                metric: VectorDistanceMetric::InnerProduct,
+                m: 8,
+                ef_construction: 32
+            }
+        );
+
+        let spatial = ex.db.get_spatial_index_metadata("other.sp").expect("spatial registry");
+        assert_eq!(spatial.schema, "other");
+        assert_eq!(ex.db.get_spatial_index("other.sp").unwrap().len(), 2);
+        assert!(matches!(
+            ex.db.get_index_data("iv"),
+            Some(vibesql_storage::IndexData::IVFFlat { .. })
+        ));
+        assert!(matches!(
+            ex.db.get_index_data("hn"),
+            Some(vibesql_storage::IndexData::Hnsw { .. })
+        ));
+
+        ex.save_database(&main_path_str).unwrap();
+    }
+
+    // A second round trip keeps the same ownership.
+    assert_eq!(index_lines(&aux_path), aux_lines);
+    assert_eq!(index_lines(&main_path), main_lines);
+}
+
+#[test]
 fn test_attach_reattach_round_trips_partial_and_expression_index() {
     // Partial (WHERE-predicate) and expression indexes on an attached
     // schema's table must round-trip — including the physical index body,
