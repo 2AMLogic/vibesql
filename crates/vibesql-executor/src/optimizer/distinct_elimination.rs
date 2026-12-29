@@ -91,13 +91,15 @@ pub fn can_eliminate_distinct(stmt: &SelectStmt, database: &Database) -> bool {
     }
 
     // Check user-defined UNIQUE indexes
-    for index_name in database.list_indexes() {
-        let Some(index) = database.get_index(&index_name) else {
-            continue;
-        };
-
-        // Skip if not for this table or not unique
-        if !index.table_name.eq_ignore_ascii_case(table_name) || !index.unique {
+    let table_schema_name = database.catalog.resolve_table_schema_name(table_name);
+    for index in database.iter_index_metadata() {
+        // Skip if not for this table or not unique. The schema check keeps a
+        // UNIQUE index on a same-named table elsewhere from proving anything
+        // about this one.
+        if !index.table_name.eq_ignore_ascii_case(table_name)
+            || !table_schema_name.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&index.schema))
+            || !index.unique
+        {
             continue;
         }
 
@@ -110,8 +112,7 @@ pub fn can_eliminate_distinct(stmt: &SelectStmt, database: &Database) -> bool {
         // `optimizer::predicate_implication`: DISTINCT elimination needs a
         // uniqueness guarantee over every row the query can return, which
         // structural implication alone does not establish here (future work).
-        if database.catalog.find_index_by_name(&index_name).map(|m| m.is_partial()).unwrap_or(false)
-        {
+        if database.index_catalog_entry(index).is_some_and(|m| m.is_partial()) {
             continue;
         }
 

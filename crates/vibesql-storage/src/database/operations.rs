@@ -1221,6 +1221,12 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Metadata of every index, one entry per physical index. See
+    /// [`IndexManager::iter_index_metadata`].
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.index_manager.iter_index_metadata()
+    }
+
     /// Every index as `(storage key, metadata, data)`, with no name resolution.
     pub(crate) fn iter_indexes(
         &self,
@@ -1235,39 +1241,6 @@ impl Operations {
     /// table name and returns references that resolve back to the listed indexes.
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         self.index_manager.list_indexes_for_table(table_name)
-    }
-
-    /// Check if a column has any user-defined index (B-tree or spatial)
-    /// Note: Expression indexes are NOT checked here - they don't have named columns
-    #[inline]
-    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
-        let normalized_table = table_name.to_lowercase();
-        let normalized_column = column_name.to_lowercase();
-
-        // Check B-tree indexes
-        for index_name in self.index_manager.list_indexes_for_table(&normalized_table) {
-            if let Some(metadata) = self.index_manager.get_index(&index_name) {
-                if metadata
-                    .columns
-                    .iter()
-                    .filter_map(IndexColumn::column_name)
-                    .any(|name| name.to_lowercase() == normalized_column)
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Check spatial indexes
-        for (metadata, _) in self.spatial_indexes.values() {
-            if metadata.is_on_table(&normalized_table)
-                && metadata.column_name.to_lowercase() == normalized_column
-            {
-                return true;
-            }
-        }
-
-        false
     }
 
     // ========================================================================

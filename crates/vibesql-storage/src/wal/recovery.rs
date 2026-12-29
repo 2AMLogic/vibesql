@@ -1650,13 +1650,11 @@ fn replay_table_index_images(
                 .iter()
                 .any(|(s, n)| s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name))
     };
-    for key in db.list_indexes() {
-        if let Some(meta) = db.get_index(&key) {
-            if meta.matches_table(table_name)
-                || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
-            {
-                note(&meta.index_name, &meta.schema, &meta.table_name);
-            }
+    for meta in db.iter_index_metadata() {
+        if meta.matches_table(table_name)
+            || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
+        {
+            note(&meta.index_name, &meta.schema, &meta.table_name);
         }
     }
     for meta in db.catalog.list_all_indexes() {

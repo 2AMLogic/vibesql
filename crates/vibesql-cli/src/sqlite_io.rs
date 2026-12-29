@@ -527,11 +527,7 @@ fn sql_value_to_sqlite(value: &SqlValue) -> SqliteValue {
 fn export_indexes(db: &Database, conn: &Connection, warnings: &mut Vec<String>) {
     // Indexes of TEMP and attached tables are session-scoped, like the tables
     // themselves, and are not exported (#6310, #6967).
-    for (index_name, metadata) in db.persistable_indexes() {
-        let lower_name = index_name.to_lowercase();
-        if lower_name.starts_with("pk_") || lower_name.starts_with("sqlite_autoindex_") {
-            continue;
-        }
+    for (index_name, metadata) in db.persistable_indexes_with_export_names() {
         let unique = if metadata.unique { "UNIQUE " } else { "" };
         let cols: Vec<String> = metadata
             .columns

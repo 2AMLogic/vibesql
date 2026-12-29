@@ -214,27 +214,17 @@ impl Database {
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         // Indexes of TEMP and attached tables are session-scoped and never
         // reach the loop (#6310, #6967).
-        for (index_name, metadata, vector) in self.persistable_indexes_with_vector_metadata() {
+        for (_, metadata, vector) in self.persistable_indexes_with_vector_metadata() {
             // Skip auto-generated indexes - these are automatically created by constraints:
-            // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
-            let lower_name = index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if self.is_constraint_generated_index(metadata) {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
-            let catalog_meta = vector.or_else(|| {
-                self.catalog
-                    .get_schema_indexes(owner)
-                    .into_iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name))
-            });
+            let catalog_meta = vector.or_else(|| self.index_catalog_entry(metadata));
             // Emit the verbatim CREATE INDEX text when we captured it (issue
             // #6734), so sqlite_master.sql keeps the user's exact formatting
             // across a .vbsql save/reload round-trip — the reload path
@@ -270,9 +260,9 @@ impl Database {
                 write!(writer, " UNIQUE")
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
-            // Emit the index name with its original case (#5579). `index_name`
-            // here is the IndexManager's *storage key*, which is normalized to
-            // lowercase for case-insensitive lookup (see `make_index_key`).
+            // Emit the index name with its original case (#5579). The
+            // IndexManager's *storage key* is normalized to lowercase for
+            // case-insensitive lookup (see `make_index_key`), whereas
             // `metadata.index_name` preserves the name exactly as the user wrote
             // it in `CREATE INDEX`, matching sqlite3 — whose `.dump` and
             // `sqlite_master.name`/`.sql` retain the original spelling while
@@ -853,18 +843,13 @@ impl Database {
                 continue;
             }
             // Skip auto-generated indexes - these are automatically created by constraints:
-            // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
             // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
             //   constraints (follows SQLite naming convention for implicit indexes)
             // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the CREATE
             //   TABLE DDL on reload, so it must not be dumped as a CREATE INDEX
             // Use the unqualified name. The storage key includes the schema
             // prefix (e.g. `aux.sqlite_autoindex_t_1`).
-            let lower_name = metadata.index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if self.is_constraint_generated_index(metadata) {
                 continue;
             }
 
