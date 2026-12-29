@@ -7,7 +7,7 @@ use vibesql_storage::Database;
 use crate::{
     errors::ExecutorError,
     trigger_rename::{
-        rewrite_column_refs_in_trigger_sql_with_quote, rewrite_table_refs_in_trigger_sql,
+        rewrite_column_refs_in_trigger_sql_with_quote, rewrite_table_refs_in_trigger_definition,
         rewrite_table_refs_in_view_sql,
     },
 };
@@ -44,6 +44,85 @@ fn renamed_autoindex_name(
         return None;
     }
     Some(format!("sqlite_autoindex_{new_table_name}_{ordinal}"))
+}
+
+/// The table a `RENAME TO` is moving, and which dependent objects refer to it.
+///
+/// Dependents name a table bare, and a bare name binds per schema, as in
+/// SQLite: a temp object resolves temp-first, while a main or ATTACHed object
+/// sees only its own schema. A same-named table elsewhere therefore keeps its
+/// own triggers, views and references. The `ALTER TABLE` source may be
+/// schema-qualified (`main.t`); dependents are still matched on the bare name
+/// (issue #6961).
+///
+/// Must be built before the drop+create, while the old name still resolves.
+struct RenameScope {
+    /// Canonical name of the schema holding the renamed table.
+    schema: String,
+    /// The table's unqualified name.
+    bare_name: String,
+    visible_to_temp: bool,
+    visible_to_main: bool,
+    /// `(schema, name)` of each trigger defined ON the table.
+    triggers_on_table: Vec<(Option<String>, String)>,
+}
+
+impl RenameScope {
+    fn new(database: &Database, schema: &str, bare_name: &str) -> Self {
+        let catalog = &database.catalog;
+        let in_main = schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA);
+        Self {
+            schema: schema.to_string(),
+            bare_name: bare_name.to_string(),
+            // A temp table or view of the same name shadows this one.
+            visible_to_temp: catalog
+                .resolve_table_schema_name(bare_name)
+                .is_none_or(|resolved| resolved.eq_ignore_ascii_case(schema))
+                && !catalog
+                    .iter_views()
+                    .any(|v| v.is_temp() && v.name.eq_ignore_ascii_case(bare_name)),
+            // A non-default current schema (`SET SCHEMA`) has no namespace of
+            // its own in an unlabelled object, so `main.<name>` wins if it
+            // exists.
+            visible_to_main: in_main
+                || (schema.eq_ignore_ascii_case(catalog.get_current_schema())
+                    && !catalog
+                        .table_exists(&format!("{}.{bare_name}", vibesql_catalog::DEFAULT_SCHEMA))),
+            triggers_on_table: catalog
+                .triggers_on_table(&format!("{schema}.{bare_name}"))
+                .map(|t| (t.schema.clone(), t.name.clone()))
+                .collect(),
+        }
+    }
+
+    /// Does a bare reference to the old name, written in an object that lives
+    /// in `dependent_schema` (`None` = main), mean the renamed table?
+    fn visible_to(&self, dependent_schema: Option<&str>) -> bool {
+        match dependent_schema {
+            Some(s) if s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) => self.visible_to_temp,
+            Some(s) if !s.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) => {
+                s.eq_ignore_ascii_case(&self.schema)
+            }
+            _ => self.visible_to_main,
+        }
+    }
+
+    /// Is `trigger` defined ON the renamed table?
+    fn is_trigger_target(
+        &self,
+        catalog: &vibesql_catalog::Catalog,
+        trigger: &TriggerDefinition,
+    ) -> bool {
+        // A TEMP trigger on an ATTACHed table stores a qualified target
+        // (`aux.t`).
+        if let Some((qualifier, bare)) = trigger.table_name.split_once('.') {
+            return bare.eq_ignore_ascii_case(&self.bare_name)
+                && catalog.canonical_schema_name(qualifier).eq_ignore_ascii_case(&self.schema);
+        }
+        self.triggers_on_table
+            .iter()
+            .any(|(schema, name)| *schema == trigger.schema && *name == trigger.name)
+    }
 }
 
 /// Execute RENAME TABLE
@@ -145,8 +224,8 @@ pub(super) fn execute_rename_table(
     // single object namespace for tables and indexes, so a RENAME TO collision
     // against either reports the same SQLite-compatible message
     // (`there is already another table or index with this name: <name>`).
-    if database.get_table(&qualified_new_table_name).is_some()
-        || database.index_exists(&stmt.new_table_name)
+    if database.table_or_view_exists_in_schema(&rename_seq_schema, &stmt.new_table_name)
+        || database.index_name_exists_in_schema(&rename_seq_schema, &stmt.new_table_name)
     {
         // Report the target as the user qualified it (never the internal
         // canonical temp-schema name).
@@ -156,6 +235,18 @@ pub(super) fn execute_rename_table(
         };
         return Err(ExecutorError::RenameTargetExists(reported));
     }
+
+    // If the new bare name is already visible in another schema, a bare
+    // lookup after creation could restore rows or postings to that table.
+    let qualified_new_table_name = if database
+        .catalog
+        .resolve_table_schema_name(&qualified_new_table_name)
+        .is_some_and(|schema| !schema.eq_ignore_ascii_case(&rename_seq_schema))
+    {
+        format!("{rename_seq_schema}.{}", stmt.new_table_name)
+    } else {
+        qualified_new_table_name
+    };
 
     // Get the old table to ensure it exists
     let old_table = database
@@ -192,23 +283,11 @@ pub(super) fn execute_rename_table(
         super::drop_column_checks::precheck_schema_objects(database, &stmt.table_name)?;
     }
 
-    // Renaming a TEMP table only touches temp-schema dependents: SQLite runs
-    // its `sqlite_rename_table` rewrite over the renamed table's own schema
-    // (plus the temp schema when that is a different one), and a main-schema
-    // trigger or view can never see a temp table — its `<name>` reference
-    // binds to `main.<name>` even when a same-named temp table shadows it
-    // (altertab.test 5.0/5.1: `temp.t9` alongside `main.t9`). For such a
-    // table the dependent-object passes below match on its *bare* name (an
-    // explicit `temp.` qualifier never appears in a dependent's references to
-    // it) and skip non-temp objects. Every other table keeps matching on
-    // `stmt.table_name` exactly as before.
-    let renamed_table_is_temp = database
-        .catalog
-        .resolve_table_schema_name(&stmt.table_name)
-        .as_deref()
-        .is_some_and(vibesql_catalog::Catalog::is_temp_schema);
-    let dependent_old_name: &str =
-        if renamed_table_is_temp { rename_seq_old_bare_name } else { stmt.table_name.as_str() };
+    // Which views, triggers and foreign keys mean this table when they name it.
+    // E.g. a main-schema trigger or view can never see a temp table: its
+    // `<name>` reference binds to `main.<name>` even when a same-named temp
+    // table shadows it (altertab.test 5.0/5.1: `temp.t9` alongside `main.t9`).
+    let scope = RenameScope::new(database, &rename_seq_schema, rename_seq_old_bare_name);
 
     // SQLite re-parses the schema again *after* the rename ("after rename"
     // pass of `renameTestSchema`), so a dependent view whose rewritten body
@@ -219,13 +298,7 @@ pub(super) fn execute_rename_table(
     if !database.legacy_alter_table() && !database.writable_schema() {
         let old_columns: Vec<String> =
             old_table.schema.columns.iter().map(|c| c.name.clone()).collect();
-        check_views_after_table_rename(
-            database,
-            dependent_old_name,
-            &stmt.new_table_name,
-            renamed_table_is_temp,
-            old_columns,
-        )?;
+        check_views_after_table_rename(database, &scope, &stmt.new_table_name, old_columns)?;
     }
 
     // The table's own bare (unqualified, exact-case) name as it was created —
@@ -279,9 +352,9 @@ pub(super) fn execute_rename_table(
     // implemented here as drop-old + create-new, and SQLite's RENAME TABLE does
     // *not* drop such triggers — it rewrites their `ON`-target (and any body
     // references) to the new name and keeps them (issue #6174, alter-21.2/21.4).
-    // Snapshot those triggers before the drop so they can be restored into the
-    // catalog afterward, before `rewrite_triggers_for_rename` runs (which
-    // performs the actual on-target/body rewrite over whatever triggers are in
+    // Snapshot those triggers (the exact set the cascade removes) before the
+    // drop so they can be restored into the catalog afterward, before `rewrite_triggers_for_rename`
+    // runs (which performs the actual on-target/body rewrite over whatever triggers are in
     // the catalog at that point).
     //
     // Each trigger's original `sqlite_master` creation ordinal is captured
@@ -297,13 +370,7 @@ pub(super) fn execute_rename_table(
     // restored in this same pass deterministic, regardless of `HashMap` order.
     let triggers_on_renamed_table: Vec<(TriggerDefinition, Option<u64>)> = database
         .catalog
-        .iter_triggers()
-        .filter(|t| {
-            t.table_name.eq_ignore_ascii_case(&stmt.table_name)
-                || (renamed_table_is_temp
-                    && t.is_temp()
-                    && t.table_name.eq_ignore_ascii_case(dependent_old_name))
-        })
+        .triggers_on_table(&stmt.table_name)
         .map(|t| {
             let trigger_schema =
                 t.schema.clone().unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
@@ -361,7 +428,10 @@ pub(super) fn execute_rename_table(
             (idx, seq)
         })
         .collect();
-    let mut physical_indexes_on_renamed_table = database.take_indexes_for_table(&stmt.table_name);
+    let mut physical_indexes_on_renamed_table =
+        database.take_indexes_for_table(&format!("{rename_seq_schema}.{rename_seq_old_bare_name}"));
+    let fulltext_indexes_on_renamed_table =
+        database.take_fulltext_indexes_for_table(&stmt.table_name);
     // Regenerate implicit `sqlite_autoindex_<table>_<n>` names to match the new
     // table identity, mirroring SQLite's `sqlite_rename_table` (issue #6607,
     // gap 1). Only implicit autoindex names minted for the *old* table name
@@ -403,6 +473,9 @@ pub(super) fn execute_rename_table(
     // metadata) under the new table identity, retargeting each index's
     // `table_name` and restoring its original `sqlite_master` ordinal.
     database.restore_indexes_for_table(physical_indexes_on_renamed_table, &stmt.new_table_name);
+    database
+        .restore_fulltext_indexes(&fulltext_indexes_on_renamed_table, &qualified_new_table_name)
+        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     for (mut index_meta, seq) in indexes_on_renamed_table {
         index_meta.table_name = stmt.new_table_name.clone();
         // Splice the new (double-quoted) table name into the index's verbatim
@@ -555,19 +628,17 @@ pub(super) fn execute_rename_table(
     // for every dependent object, so skipping them wholesale would silently
     // leave healthy triggers/views dangling at the old table name.
     let legacy = database.legacy_alter_table();
-    if !legacy {
-        // Propagate the rename into any trigger definitions that reference the
-        // old table name. Rewrites table references inside trigger bodies and
-        // the trigger's ON-target, and keeps the stored `sqlite_master.sql`
-        // text consistent. See `crate::trigger_rename`.
-        rewrite_triggers_for_rename(
-            database,
-            dependent_old_name,
-            &stmt.new_table_name,
-            renamed_table_is_temp,
-            &broken_before_rename,
-        );
-    }
+    // Propagate the rename into trigger definitions. The table's own triggers
+    // always follow it (their `ON` target); under `legacy_alter_table=OFF`
+    // references in `WHEN` clauses and bodies are rewritten too. See
+    // `crate::trigger_rename`.
+    rewrite_triggers_for_rename(
+        database,
+        &scope,
+        &stmt.new_table_name,
+        &broken_before_rename,
+        !legacy,
+    );
 
     if !legacy || database.foreign_keys_enabled() {
         // Re-bind every child table's foreign key that referenced the old parent
@@ -580,7 +651,7 @@ pub(super) fn execute_rename_table(
         // after the drop+create above, so the renamed table already exists
         // under its new name — self-referential FKs on it are picked up by
         // the same loop.
-        rebind_child_foreign_keys(database, &stmt.table_name, &stmt.new_table_name);
+        rebind_child_foreign_keys(database, &scope, &stmt.new_table_name)?;
     }
 
     if !legacy {
@@ -597,9 +668,8 @@ pub(super) fn execute_rename_table(
         // trigger-rewrite call above.
         rewrite_views_for_table_rename(
             database,
-            dependent_old_name,
+            &scope,
             &stmt.new_table_name,
-            renamed_table_is_temp,
             &broken_before_rename,
         );
     }
@@ -610,13 +680,25 @@ pub(super) fn execute_rename_table(
     database.invalidate_columnar_cache(&stmt.table_name);
     database.invalidate_columnar_cache(&qualified_new_table_name);
 
+    // The rename logs DropTable + CreateTable but re-inserts the rows below the
+    // logged paths: log the renamed table's full image so crash recovery
+    // restores its rows (issue #6900). Name the destination with its schema: a
+    // bare name resolves to a same-named TEMP table first, which is never
+    // logged, so the rows would be silently left out.
+    let logged_name =
+        TableIdentifier::qualified(&rename_seq_schema, false, &stmt.new_table_name, false);
+    database
+        .emit_wal_replace_table(logged_name.canonical())
+        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+
     Ok(format!("Table '{}' renamed to '{}'", stmt.table_name, stmt.new_table_name))
 }
 
 /// Re-bind foreign keys that referenced a just-renamed parent table.
 ///
-/// For every table in the database, any `ForeignKeyConstraint` whose
-/// `parent_table` matches `old_name` (case-insensitively) is repointed to
+/// For every table in the renamed parent's schema (a foreign key cannot cross
+/// schemas), any `ForeignKeyConstraint` whose `parent_table` matches the old
+/// name (case-insensitively) is repointed to
 /// `new_name`, and the table's verbatim `sql_source` `REFERENCES <old_name>`
 /// text is rewritten to `REFERENCES "<new_name>"` so `sqlite_master.sql` and any
 /// future reload (which rehydrates constraints from `sql_source`) stay
@@ -628,8 +710,17 @@ pub(super) fn execute_rename_table(
 /// `alter/mod.rs`). If the `REFERENCES` text cannot be rewritten cleanly, the
 /// stale `sql_source` is invalidated so it is reconstructed from the (already
 /// re-bound) schema on next serialization — never left pointing at the old name.
-fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: &str) {
-    for tbl in database.list_tables() {
+fn rebind_child_foreign_keys(
+    database: &mut Database,
+    scope: &RenameScope,
+    new_name: &str,
+) -> Result<(), ExecutorError> {
+    let old_name = scope.bare_name.as_str();
+    for tbl in database.catalog.list_tables_in_schema(&scope.schema) {
+        // Always qualified: the catalog replacement and the WAL filter both
+        // need the owning schema (a bare name is not looked up in, or
+        // recognized as belonging to, an ATTACHed database).
+        let tbl = format!("{}.{tbl}", scope.schema);
         // Mutate the storage copy in place, returning the updated schema to sync
         // into the catalog. The `continue` short-circuits tables with no matching
         // FK so untouched tables are neither cloned nor re-inserted.
@@ -659,8 +750,11 @@ fn rebind_child_foreign_keys(database: &mut Database, old_name: &str, new_name: 
         database.catalog.replace_table_schema(&tbl, updated_schema);
         // Log the rewritten child schema with the parent's rename, or crash
         // recovery restores a child still referencing the old parent name.
-        database.emit_wal_replace_table_schema(&tbl);
+        database
+            .emit_wal_replace_table_schema(&tbl)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
+    Ok(())
 }
 
 /// Rewrite `old_name.` qualifiers inside the renamed table's own verbatim
@@ -705,15 +799,19 @@ fn rewrite_own_table_qualifiers(
     }
 }
 
-/// Rewrite all trigger definitions in the catalog that reference `old_name`,
-/// replacing table references with `new_name`.
+/// Rewrite all trigger definitions in the catalog that reference the renamed
+/// table (per `scope`), replacing table references with `new_name`.
 ///
-/// This keeps three pieces of trigger state consistent with SQLite's
+/// With `rewrite_references` off (`legacy_alter_table=ON`), only the ON-target
+/// of the renamed table's own triggers moves.
+///
+/// This keeps these pieces of trigger state consistent with SQLite's
 /// `legacy_alter_table=OFF` behavior:
 /// - `table_name`: the trigger's ON-target, if it was the renamed table;
 /// - `triggered_action` (the raw body SQL used when the trigger fires);
 /// - `sql_definition` (the verbatim `CREATE TRIGGER` text shown in
-///   `sqlite_master`/`sqlite_schema`).
+///   `sqlite_master`/`sqlite_schema`);
+/// - `when_condition`: the parsed `WHEN` clause evaluated when the trigger fires.
 ///
 /// A trigger listed in `broken` (only ever non-empty under `PRAGMA
 /// writable_schema=ON`) is left entirely untouched — including its ON-target —
@@ -722,11 +820,12 @@ fn rewrite_own_table_qualifiers(
 /// still rewritten normally.
 fn rewrite_triggers_for_rename(
     database: &mut Database,
-    old_name: &str,
+    scope: &RenameScope,
     new_name: &str,
-    only_temp: bool,
     broken: &super::drop_column_checks::BrokenSchemaObjects,
+    rewrite_references: bool,
 ) {
+    let old_name = scope.bare_name.as_str();
     // Snapshot trigger definitions up front. Triggers are keyed per schema, so a
     // name-only `get_trigger` resolves temp-first and would rewrite a `temp`
     // trigger twice while leaving its `main` namesake untouched (issue #6296).
@@ -740,20 +839,31 @@ fn rewrite_triggers_for_rename(
         if broken.is_trigger_broken(&existing) {
             continue;
         }
-        // A renamed TEMP table is invisible to main-schema triggers.
-        if only_temp && !existing.is_temp() {
+        // Does this trigger reference the renamed table anywhere?
+        let on_target_match = scope.is_trigger_target(&database.catalog, &existing);
+        let body_sees_table = rewrite_references && scope.visible_to(existing.schema.as_deref());
+        if !on_target_match && !body_sees_table {
             continue;
         }
-        // Does this trigger reference the renamed table anywhere?
-        let on_target_match = existing.table_name.eq_ignore_ascii_case(old_name);
         let body_text = match &existing.triggered_action {
             TriggerAction::RawSql(sql) => sql.clone(),
         };
-        let new_body = rewrite_table_refs_in_trigger_sql(&body_text, old_name, new_name);
-        let new_sql_definition = existing
-            .sql_definition
-            .as_ref()
-            .map(|sql| rewrite_table_refs_in_trigger_sql(sql, old_name, new_name));
+        let new_body = if body_sees_table {
+            // The body has no header: its first `ON` is a join condition
+            // or `ON CONFLICT`.
+            rewrite_table_refs_in_view_sql(&body_text, old_name, new_name)
+        } else {
+            body_text.clone()
+        };
+        let new_sql_definition = existing.sql_definition.as_ref().map(|sql| {
+            rewrite_table_refs_in_trigger_definition(
+                sql,
+                old_name,
+                new_name,
+                on_target_match,
+                body_sees_table,
+            )
+        });
 
         let body_changed = new_body != body_text;
         let sql_def_changed = new_sql_definition.as_deref() != existing.sql_definition.as_deref();
@@ -764,10 +874,22 @@ fn rewrite_triggers_for_rename(
 
         let mut updated = existing.clone();
         if on_target_match {
-            updated.table_name = new_name.to_string();
+            updated.table_name = match existing.table_name.split_once('.') {
+                Some((qualifier, _)) => format!("{qualifier}.{new_name}"),
+                None => new_name.to_string(),
+            };
         }
         if body_changed {
             updated.triggered_action = TriggerAction::RawSql(new_body);
+        }
+        // The trigger fires from the parsed `WHEN` expression, not from the
+        // text: take it from the rewritten definition.
+        if body_sees_table && sql_def_changed && updated.when_condition.is_some() {
+            if let Some(Ok(vibesql_ast::Statement::CreateTrigger(parsed))) =
+                new_sql_definition.as_deref().map(vibesql_parser::parse_with_arena_fallback)
+            {
+                updated.when_condition = parsed.when_condition;
+            }
         }
         updated.sql_definition = new_sql_definition;
 
@@ -789,8 +911,8 @@ fn view_definition_text(view: &vibesql_catalog::ViewDefinition) -> String {
 }
 
 /// SQLite's "after rename" schema re-parse for `ALTER TABLE ... RENAME TO`,
-/// restricted to dependent views: each view whose body references `old_name`
-/// is rewritten exactly as [`rewrite_views_for_table_rename`] will rewrite it,
+/// restricted to dependent views: each view whose body references the renamed
+/// table is rewritten exactly as [`rewrite_views_for_table_rename`] will rewrite it,
 /// then re-resolved with the renamed table simulated under `new_name` (owning
 /// `columns`). A reference that has become ambiguous aborts the ALTER with
 /// `error in view <v> after rename: ambiguous column name: <ref>`
@@ -799,19 +921,18 @@ fn view_definition_text(view: &vibesql_catalog::ViewDefinition) -> String {
 ///
 /// Runs before any mutation, so nothing needs rolling back. Views are visited
 /// main schema first, then temp (the order `renameTestSchema` scans
-/// `sqlite_schema` then `sqlite_temp_schema`), each in creation order; a
-/// renamed TEMP table only affects temp views (`only_temp`).
+/// `sqlite_schema` then `sqlite_temp_schema`), each in creation order; only
+/// views that can see the renamed table (`scope`) are affected.
 fn check_views_after_table_rename(
     database: &Database,
-    old_name: &str,
+    scope: &RenameScope,
     new_name: &str,
-    only_temp: bool,
     columns: Vec<String>,
 ) -> Result<(), ExecutorError> {
     let mut views: Vec<(bool, u64, &vibesql_catalog::ViewDefinition)> = database
         .catalog
         .iter_views()
-        .filter(|view| !only_temp || view.is_temp())
+        .filter(|view| scope.visible_to(view.schema.as_deref()))
         .map(|view| {
             let seq = super::drop_column_checks::object_creation_seq(
                 database,
@@ -827,7 +948,7 @@ fn check_views_after_table_rename(
 
     for (_, _, view) in views {
         let old_text = view_definition_text(view);
-        let new_text = rewrite_table_refs_in_view_sql(&old_text, old_name, new_name);
+        let new_text = rewrite_table_refs_in_view_sql(&old_text, &scope.bare_name, new_name);
         if new_text == old_text {
             continue;
         }
@@ -851,9 +972,9 @@ fn check_views_after_table_rename(
     Ok(())
 }
 
-/// Rewrite all VIEW definitions in the catalog that reference `old_name` as a
-/// table, replacing table references with `new_name`, when
-/// `ALTER TABLE <old_name> RENAME TO <new_name>` runs.
+/// Rewrite all VIEW definitions in the catalog that reference the renamed table
+/// (per `scope`), replacing table references with `new_name`, when
+/// `ALTER TABLE <table> RENAME TO <new_name>` runs.
 ///
 /// SQLite (`legacy_alter_table=OFF`) rewrites references to a renamed table
 /// inside dependent view bodies and updates the stored `sqlite_master.sql`
@@ -880,29 +1001,26 @@ fn check_views_after_table_rename(
 /// re-parse/re-resolve fails. Every other view is still rewritten normally.
 fn rewrite_views_for_table_rename(
     database: &mut Database,
-    old_name: &str,
+    scope: &RenameScope,
     new_name: &str,
-    only_temp: bool,
     broken: &super::drop_column_checks::BrokenSchemaObjects,
 ) {
-    let view_names = database.catalog.list_views();
+    // Views are collected under schema-qualified names: a bare name resolves to
+    // only one of several same-named views.
     let mut pending: Vec<(String, String)> = Vec::new();
-    for name in view_names {
-        let Some(view) = database.catalog.get_view(&name) else {
+    for view in database.catalog.iter_views() {
+        if !scope.visible_to(view.schema.as_deref()) {
             continue;
-        };
+        }
         // Already-broken view + writable_schema ON: leave its stored SQL alone.
         if broken.is_view_broken(view) {
             continue;
         }
-        // A renamed TEMP table is invisible to main-schema views.
-        if only_temp && !view.is_temp() {
-            continue;
-        }
         let old_text = view_definition_text(view);
-        let new_text = rewrite_table_refs_in_view_sql(&old_text, old_name, new_name);
+        let new_text = rewrite_table_refs_in_view_sql(&old_text, &scope.bare_name, new_name);
         if new_text != old_text {
-            pending.push((name, new_text));
+            let schema = view.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA);
+            pending.push((format!("{schema}.{}", view.name), new_text));
         }
     }
 
@@ -1167,7 +1285,7 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
     old_column: &str,
     new_column: &str,
     force_quote: bool,
-) {
+) -> Result<(), ExecutorError> {
     for tbl in database.list_tables() {
         let updated_schema = {
             let Some(table) = database.get_table_mut(&tbl) else {
@@ -1210,8 +1328,11 @@ pub(super) fn rewrite_child_foreign_keys_for_column_rename(
         database.catalog.replace_table_schema(&tbl, updated_schema);
         // Log the rewritten child schema with the parent's ALTER, or crash
         // recovery restores a child still referencing the old column.
-        database.emit_wal_replace_table_schema(&tbl);
+        database
+            .emit_wal_replace_table_schema(&tbl)
+            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
+    Ok(())
 }
 
 /// Rewrite dependent VIEW definitions that reference a renamed column, when

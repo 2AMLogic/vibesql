@@ -7,7 +7,10 @@
 
 use vibesql_catalog::TriggerDefinition;
 
-use super::Database;
+use super::{
+    indexes::{IndexData, IndexMetadata},
+    Database,
+};
 use crate::{
     persistence::binary::catalog::{decode_trigger_image, encode_trigger_image},
     wal::{PersistenceEngine, WalIndexDefinition, WalIndexOwner, WalOp},
@@ -218,9 +221,17 @@ impl Database {
     ///
     /// Errors (and logs nothing) when the image cannot be logged: it is larger
     /// than a WAL entry can be ([`crate::wal::writer::MAX_WAL_ENTRY_SIZE`]) or
-    /// its schema cannot be encoded. The ALTER executor fails the statement.
+    /// its schema cannot be encoded. The ALTER executor then fails the
+    /// statement and rolls the in-memory change back (#6912).
     pub fn emit_wal_replace_table(&self, table_name: &str) -> Result<(), StorageError> {
-        self.emit_wal_table_image(table_name, true, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
+        self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
+    }
+
+    /// Lower the size limit on ALTER table images, so tests can reach the
+    /// "image too large to log" paths without a 4 GiB table.
+    #[doc(hidden)]
+    pub fn set_wal_image_size_limit_for_testing(&mut self, bytes: usize) {
+        self.wal_image_size_limit = bytes;
     }
 
     /// Check, before an ALTER mutates anything, that `table_name`'s current
@@ -228,7 +239,7 @@ impl Database {
     /// logged fails up front instead of after changing the table.
     pub fn check_wal_table_image_fits(&self, table_name: &str) -> Result<(), StorageError> {
         match self.wal_table_image_entry_len(table_name)? {
-            Some(len) => checked_wal_entry_len(len, crate::wal::writer::MAX_WAL_ENTRY_SIZE),
+            Some(len) => checked_wal_entry_len(len, self.wal_image_size_limit),
             None => Ok(()),
         }
     }
@@ -260,12 +271,11 @@ impl Database {
     /// `RENAME TO` / `RENAME COLUMN` rewrote, in the same transaction as the
     /// parent's own image, so recovery does not restore a child that still
     /// references the old parent name ("foreign key mismatch").
-    pub fn emit_wal_replace_table_schema(&self, table_name: &str) {
-        if let Err(e) =
-            self.emit_wal_table_image(table_name, false, crate::wal::writer::MAX_WAL_ENTRY_SIZE)
-        {
-            log::warn!("Cannot log schema of '{}': {}", table_name, e);
-        }
+    ///
+    /// Held to the same size limit as the parent's image, and errors the same
+    /// way: a child image that cannot be logged must fail the parent's ALTER.
+    pub fn emit_wal_replace_table_schema(&self, table_name: &str) -> Result<(), StorageError> {
+        self.emit_wal_table_image(table_name, false, self.wal_image_size_limit)
     }
 
     /// Log `table_name`'s image, refusing one larger than `max_entry_size`.
@@ -607,6 +617,58 @@ impl Database {
     /// database schema) and therefore never persisted to WAL (#6310).
     fn is_session_scoped_schema(&self, schema: &str) -> bool {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
+    }
+
+    /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
+    /// exported image of the database, as `(storage key, metadata)` in
+    /// creation order.
+    ///
+    /// Indexes of TEMP and ATTACHed tables are left out: their tables are not
+    /// written, so reloading such an index fails, or binds it to a same-named
+    /// `main` table (issue #6967).
+    pub fn persistable_indexes(&self) -> impl Iterator<Item = (&str, &IndexMetadata)> {
+        self.persistable_indexes_with_vector_metadata().map(|(key, metadata, _)| (key, metadata))
+    }
+
+    /// Include the vector catalog entry so the SQL writer can render its DDL
+    /// using the same metadata that determined ownership.
+    pub(crate) fn persistable_indexes_with_vector_metadata(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
+        self.indexes_with_vector_metadata().filter(|(_, metadata, vector)| {
+            let schema = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
+            !self.is_session_scoped_schema(schema)
+        })
+    }
+
+    /// The spatial counterpart of [`Self::persistable_indexes`].
+    pub fn persistable_spatial_indexes(
+        &self,
+    ) -> impl Iterator<Item = &super::operations::SpatialIndexMetadata> {
+        self.iter_spatial_index_metadata()
+            .filter(|metadata| !self.is_session_scoped_schema(&metadata.schema))
+    }
+
+    /// Vector bodies have globally unique storage keys tagged `main`. Their
+    /// owning schema and DDL parameters come from the catalog (#6908).
+    pub(crate) fn indexes_with_vector_metadata(
+        &self,
+    ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
+        use vibesql_catalog::IndexType;
+
+        self.operations.iter_indexes().map(|(key, metadata, data)| {
+            let vector = if matches!(data, Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. }))
+            {
+                self.catalog.list_all_indexes().into_iter().find(|entry| {
+                    matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
+                        && entry.name.eq_ignore_ascii_case(&metadata.index_name)
+                        && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
+                })
+            } else {
+                None
+            };
+            (key, metadata, vector)
+        })
     }
 
     // ============================================================================

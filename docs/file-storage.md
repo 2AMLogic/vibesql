@@ -316,6 +316,9 @@ GROUP BY content_type
 ORDER BY total_bytes DESC;
 ```
 
+A replicated server stores uploaded blobs in the `__vibesql_blobs` table
+instead. `STORAGE_SIZE` works in both modes.
+
 ## Best Practices
 
 ### Use Transactions

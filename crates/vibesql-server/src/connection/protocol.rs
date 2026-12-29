@@ -119,15 +119,14 @@ pub async fn send_empty_query_response(
     flush_write_buffer(write_half, write_buf).await
 }
 
-/// Send subscription data message (initial results or updates)
-pub async fn send_subscription_data(
-    write_half: &mut OwnedWriteHalf,
+/// Encode subscription data message (initial results or updates)
+pub fn encode_subscription_data(
     write_buf: &mut BytesMut,
     observability: &Arc<ObservabilityProvider>,
     subscription_id: &[u8; 16],
     update_type: SubscriptionUpdateType,
     rows: Vec<Vec<Option<Vec<u8>>>>,
-) -> Result<()> {
+) {
     // Record subscription update metrics
     if let Some(metrics) = observability.metrics() {
         let type_str = match update_type {
@@ -147,20 +146,18 @@ pub async fn send_subscription_data(
 
     BackendMessage::SubscriptionData { subscription_id: *subscription_id, update_type, rows }
         .encode(write_buf);
-    flush_write_buffer(write_half, write_buf).await
 }
 
-/// Send subscription partial data message (for selective column updates)
+/// Encode subscription partial data message (for selective column updates)
 ///
 /// Uses the SubscriptionPartialData (0xF7) message format to send only
 /// changed columns plus primary key columns, reducing wire traffic.
-pub async fn send_subscription_partial_data(
-    write_half: &mut OwnedWriteHalf,
+pub fn encode_subscription_partial_data(
     write_buf: &mut BytesMut,
     observability: &Arc<ObservabilityProvider>,
     subscription_id: &[u8; 16],
     rows: Vec<PartialRowUpdate>,
-) -> Result<()> {
+) {
     // Record subscription update metrics
     if let Some(metrics) = observability.metrics() {
         metrics.record_subscription_update("selective", rows.len() as u64);
@@ -168,22 +165,19 @@ pub async fn send_subscription_partial_data(
 
     BackendMessage::SubscriptionPartialData { subscription_id: *subscription_id, rows }
         .encode(write_buf);
-    flush_write_buffer(write_half, write_buf).await
 }
 
-/// Send subscription error message
-pub async fn send_subscription_error(
-    write_half: &mut OwnedWriteHalf,
+/// Encode subscription error message
+pub fn encode_subscription_error(
     write_buf: &mut BytesMut,
     subscription_id: &[u8; 16],
     message: &str,
-) -> Result<()> {
+) {
     BackendMessage::SubscriptionError {
         subscription_id: *subscription_id,
         message: message.to_string(),
     }
     .encode(write_buf);
-    flush_write_buffer(write_half, write_buf).await
 }
 
 /// Send query result to client

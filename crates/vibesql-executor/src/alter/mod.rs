@@ -108,6 +108,22 @@ impl AlterTableExecutor {
             .check_wal_table_image_fits(table_name)
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
 
+        // The ALTER itself can grow the image past that limit, which is only
+        // known once the table has been changed (issue #6912).
+        if database.persistence_enabled() {
+            run_atomically(database, |db| Self::apply(stmt, db, table_name, alter_sql))
+        } else {
+            Self::apply(stmt, database, table_name, alter_sql)
+        }
+    }
+
+    /// Change `table_name` as `stmt` asks, then log its new image.
+    fn apply(
+        stmt: &AlterTableStmt,
+        database: &mut Database,
+        table_name: &str,
+        alter_sql: Option<&str>,
+    ) -> Result<String, ExecutorError> {
         // RENAME TO / RENAME COLUMN rewrite triggers in the catalog directly;
         // the changes are logged below by comparing against this (#6914).
         let triggers_before = database.wal_trigger_snapshot();
@@ -143,15 +159,8 @@ impl AlterTableExecutor {
                     // since the cache key is based on table name
                     database.invalidate_columnar_cache(old_name);
                     database.invalidate_columnar_cache(new_name);
-                    // The rename logs DropTable + CreateTable but re-inserts
-                    // the rows below the logged paths: log the renamed
-                    // table's full image so crash recovery restores its rows
-                    // (issue #6900).
-                    database
-                        .emit_wal_replace_table(new_name)
-                        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-                    // After the DropTable above, whose replay removes the
-                    // table's triggers (#6914).
+                    // Rename has logged the schema-qualified table image. Restore
+                    // the triggers that replay of its DropTable removes (#6914).
                     database.emit_wal_trigger_changes(&triggers_before, &[old_name, new_name]);
                 }
                 return result;
@@ -193,6 +202,62 @@ impl AlterTableExecutor {
             database.emit_wal_trigger_changes(&triggers_before, &[]);
         }
 
+        result
+    }
+}
+
+/// Run a persisted ALTER as one unit: on any error, including a failure to log
+/// its table image or to write what it logged to the WAL, restore the pre-statement catalog, tables
+/// and indexes, and leave crash recovery to discard the WAL ops the statement already emitted.
+///
+/// Inside a transaction this is a statement savepoint, so earlier work stays
+/// committable and durability waits for COMMIT. In autocommit it is an implicit
+/// transaction, so a crash mid-statement cannot replay half of a RENAME TO.
+///
+/// The statement's ops pass a durability barrier while the rollback snapshot is
+/// still held, because logging them does not report a write failure. In
+/// autocommit a second barrier covers the commit record. If that one fails the
+/// record may or may not be on disk, so the change is neither undone nor
+/// reported as done: the error says the outcome is unknown. The WAL writer
+/// rejects everything after a failure, so later ALTERs fail until the database
+/// is reopened and recovery settles it.
+fn run_atomically<T>(
+    database: &mut Database,
+    statement: impl FnOnce(&mut Database) -> Result<T, ExecutorError>,
+) -> Result<T, ExecutorError> {
+    let storage = |e: vibesql_storage::StorageError| ExecutorError::StorageError(e.to_string());
+    let logged = |db: &mut Database| {
+        let value = statement(db)?;
+        db.sync_persistence().map_err(storage)?;
+        Ok(value)
+    };
+
+    if database.in_transaction() {
+        database.arm_statement_savepoint();
+        let result = logged(database);
+        if result.is_ok() {
+            database.release_statement_savepoint();
+        } else {
+            database.rollback_statement_savepoint();
+        }
+        result
+    } else {
+        // Ending a transaction resets this pragma; the implicit one must not.
+        let defer_foreign_keys = database.defer_foreign_keys();
+        database.begin_transaction().map_err(storage)?;
+        let result = logged(database);
+        let closed = if result.is_ok() {
+            database.commit_transaction().and_then(|()| database.sync_persistence()).map_err(|e| {
+                ExecutorError::StorageError(format!(
+                    "ALTER TABLE outcome unknown, reopen the database to see whether it was \
+                     applied: {e}"
+                ))
+            })
+        } else {
+            database.rollback_transaction().map_err(storage)
+        };
+        database.set_defer_foreign_keys(defer_foreign_keys);
+        closed?;
         result
     }
 }

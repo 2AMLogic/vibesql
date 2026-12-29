@@ -278,10 +278,10 @@ impl Database {
         }
 
         // Indexes (skip auto-generated indexes which are recreated by constraints)
+        // Indexes of TEMP and attached tables are session-scoped (#6310, #6967).
         let indexes = self
-            .list_indexes()
-            .into_iter()
-            .filter(|index_name| {
+            .persistable_indexes()
+            .filter(|(index_name, _)| {
                 // Skip auto-generated indexes - these are automatically created by constraints:
                 // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
                 // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
@@ -293,54 +293,43 @@ impl Database {
                     && !lower_name.starts_with("sqlite_autoindex_")
                     && !lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
             })
-            // Skip indexes on tables in ATTACHed schemas — session-scoped
-            // (#6310). Filter on `metadata.schema` (the owning schema resolved
-            // at CREATE INDEX time): an unqualified `CREATE INDEX i1 ON t(z)`
-            // that resolves to an attached table stores the bare `"t"` as
-            // table_name, so only the schema tag identifies it reliably.
-            .filter(|index_name| {
-                self.get_index(index_name)
-                    .is_none_or(|metadata| !self.catalog.is_attached_schema(&metadata.schema))
-            })
-            .filter_map(|index_name| {
-                self.get_index(&index_name).map(|metadata| JsonIndex {
-                    name: index_name,
-                    table: metadata.table_name.clone(),
-                    columns: metadata
-                        .columns
-                        .iter()
-                        .map(|col| {
-                            let direction = match col.direction() {
-                                OrderDirection::Desc => "DESC".to_string(),
-                                OrderDirection::Asc => "ASC".to_string(),
-                            };
-                            if let Some(name) = col.column_name() {
-                                JsonIndexColumn::Column {
-                                    name: name.to_string(),
-                                    direction,
-                                    prefix_length: col.prefix_length(),
-                                    collation: col.collation().map(str::to_string),
-                                    is_quoted: col.is_quoted(),
-                                }
-                            } else if let Some(expr) = col.get_expression() {
-                                JsonIndexColumn::Expression {
-                                    expression: format!("{:?}", expr),
-                                    direction,
-                                }
-                            } else {
-                                // Fallback - shouldn't happen
-                                JsonIndexColumn::Column {
-                                    name: "unknown".to_string(),
-                                    direction,
-                                    prefix_length: None,
-                                    collation: None,
-                                    is_quoted: false,
-                                }
+            .map(|(index_name, metadata)| JsonIndex {
+                name: index_name.to_string(),
+                table: metadata.table_name.clone(),
+                columns: metadata
+                    .columns
+                    .iter()
+                    .map(|col| {
+                        let direction = match col.direction() {
+                            OrderDirection::Desc => "DESC".to_string(),
+                            OrderDirection::Asc => "ASC".to_string(),
+                        };
+                        if let Some(name) = col.column_name() {
+                            JsonIndexColumn::Column {
+                                name: name.to_string(),
+                                direction,
+                                prefix_length: col.prefix_length(),
+                                collation: col.collation().map(str::to_string),
+                                is_quoted: col.is_quoted(),
                             }
-                        })
-                        .collect(),
-                    unique: metadata.unique,
-                })
+                        } else if let Some(expr) = col.get_expression() {
+                            JsonIndexColumn::Expression {
+                                expression: format!("{:?}", expr),
+                                direction,
+                            }
+                        } else {
+                            // Fallback - shouldn't happen
+                            JsonIndexColumn::Column {
+                                name: "unknown".to_string(),
+                                direction,
+                                prefix_length: None,
+                                collation: None,
+                                is_quoted: false,
+                            }
+                        }
+                    })
+                    .collect(),
+                unique: metadata.unique,
             })
             .collect();
 

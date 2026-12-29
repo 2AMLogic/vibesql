@@ -86,7 +86,7 @@ pub async fn execute_query(
                     write_buf,
                     query,
                 )
-                .await;
+                .await?;
 
                 // Then, broadcast to other connections for cross-connection notifications
                 broadcast_mutation(mutation_broadcast_tx, query);

@@ -20,7 +20,7 @@ use crate::{
 /// Name of the system table used to persist blob metadata (id, size,
 /// content_type, created_at, custom metadata JSON). Auto-created on first
 /// `store_metadata()` call. See issue #3482 / #6443.
-pub(super) const BLOB_METADATA_TABLE: &str = "vibesql_storage";
+pub(crate) const BLOB_METADATA_TABLE: &str = "vibesql_storage";
 
 /// Blob storage service for file/blob operations
 ///
@@ -315,13 +315,7 @@ impl BlobStorageService {
             return Err(StorageError::Other(format!("blob metadata not found: {}", id)));
         };
 
-        let id_str = id.to_string();
-        for row in table.scan() {
-            let Some(SqlValue::Varchar(row_id)) = row.get(0) else { continue };
-            if row_id.as_str() != id_str {
-                continue;
-            }
-
+        if let Some(row) = table.find_row_by_text_id(&id.to_string()) {
             let size = match row.get(1) {
                 Some(SqlValue::Bigint(s)) => *s,
                 _ => return Err(StorageError::Other("invalid blob metadata: size".to_string())),
@@ -500,13 +494,39 @@ impl BlobStorageService {
     /// error, matching the idempotent semantics of blob byte deletion. Public
     /// for the same lock-scope-control reason as [`Self::store_metadata`].
     pub fn delete_metadata(&self, db: &mut Database, id: &BlobId) {
+        let Some(table) = db.get_table(BLOB_METADATA_TABLE) else {
+            return;
+        };
+        let table_name = table.schema.name.clone();
+        let doomed: Vec<(usize, Row)> = table
+            .live_positions_by_text_id(&id.to_string())
+            .into_iter()
+            .map(|position| (position, table.scan()[position].clone()))
+            .collect();
+        if doomed.is_empty() {
+            return;
+        }
+
+        // Same order as the DELETE executor: log and unindex while the rows are
+        // still in place, then delete through the table so its own indexes and
+        // deletion bitmap stay consistent.
+        for (position, row) in &doomed {
+            db.emit_wal_delete(&table_name, *position as u64, row.values.to_vec());
+        }
+        let rows: Vec<(usize, &Row)> = doomed.iter().map(|(i, row)| (*i, row)).collect();
+        db.batch_update_indexes_for_delete(&table_name, &rows);
+
+        let positions: Vec<usize> = doomed.iter().map(|(position, _)| *position).collect();
         let Some(table) = db.get_table_mut(BLOB_METADATA_TABLE) else {
             return;
         };
-        let id_str = id.to_string();
-        table.rows_mut().retain(|row| {
-            !matches!(row.get(0), Some(SqlValue::Varchar(row_id)) if row_id.as_str() == id_str)
-        });
+        if table.delete_by_indices(&positions).compacted {
+            db.rebuild_indexes(&table_name);
+        }
+        // Storage cannot evaluate expressions or predicates, so any such index
+        // a user added is set aside rather than left pointing at deleted rows.
+        db.mark_expression_and_partial_indexes_pending(&table_name);
+        db.invalidate_columnar_cache(&table_name);
     }
 
     /// Generate a URL for accessing a blob

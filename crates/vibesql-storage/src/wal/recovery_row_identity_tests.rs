@@ -511,3 +511,118 @@ fn test_schema_blob_trailer_v1_still_parses() {
     assert_eq!(decoded.columns.len(), 2);
     assert!(decoded.columns.iter().all(|c| c.default_value.is_none()));
 }
+
+/// `(k, effective rowid)` of every live row, sorted by k.
+fn key_rowids(db: &Database) -> Vec<(i64, u64)> {
+    live_rows(db).into_iter().map(|(k, _)| (k, rowid_of(db, k))).collect()
+}
+
+/// Every `Insert` op in the flushed WAL as `(k, logged position, logged rowid)`.
+fn logged_inserts(wal_path: &Path) -> Vec<(i64, u64, Option<u64>)> {
+    let file = std::fs::File::open(wal_path).unwrap();
+    let mut reader = crate::wal::reader::WalReader::open(std::io::BufReader::new(file)).unwrap();
+    reader
+        .read_all()
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.op {
+            WalOp::Insert { row_id, values, rowid, .. } => match values[0] {
+                SqlValue::Integer(k) => Some((k, row_id, rowid)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #6963: insert keys 5.. while a tombstone is retained and check that
+/// change events, the WAL and replay all identify the appended slots.
+fn check_inserts_after_tombstone(keys: &[i64], batch: bool) {
+    let temp = TempDir::new().unwrap();
+    let checkpoint_dir = temp.path().join("checkpoints");
+    let wal_path = temp.path().join("t.wal");
+    let mut db = persisted_db(&wal_path, 4);
+
+    delete_k(&mut db, 1);
+    let table = db.get_table("main.t").unwrap();
+    assert_eq!(
+        (table.row_count(), table.physical_row_count()),
+        (3, 4),
+        "a tombstone must remain before the append"
+    );
+
+    let mut events = db.enable_change_events(16);
+    let rows: Vec<Row> = keys
+        .iter()
+        .map(|&k| Row::new(vec![SqlValue::Integer(k), text(&format!("r{k}"))]))
+        .collect();
+    if batch {
+        db.insert_rows_batch("t", rows).unwrap();
+    } else {
+        for row in rows {
+            db.insert_row("t", row).unwrap();
+        }
+    }
+
+    let positions: Vec<usize> = (4..4 + keys.len()).collect();
+    for (&k, &position) in keys.iter().zip(&positions) {
+        let row = db.get_table("main.t").unwrap().get_row(position).expect("appended slot");
+        assert_eq!(row.values[0], SqlValue::Integer(k));
+    }
+    let event_positions: Vec<usize> =
+        events.recv_all().iter().map(|event| event.row_index()).collect();
+    assert_eq!(event_positions, positions, "change events must name the appended slots");
+
+    db.flush_persistence().unwrap();
+    db.sync_persistence().unwrap();
+    let logged: Vec<_> =
+        logged_inserts(&wal_path).into_iter().filter(|(k, _, _)| keys.contains(k)).collect();
+    let expected_log: Vec<_> = keys
+        .iter()
+        .zip(&positions)
+        .map(|(&k, &position)| (k, position as u64, Some(k as u64)))
+        .collect();
+    assert_eq!(logged, expected_log, "WAL inserts must carry the appended slot and its rowid");
+
+    let expected = key_rowids(&db);
+    let recovered = crash_and_recover(db, &checkpoint_dir, &wal_path);
+    assert_eq!(key_rowids(&recovered), expected, "replay must keep every row's rowid");
+}
+
+#[test]
+fn test_insert_row_after_tombstone_logs_appended_slot() {
+    check_inserts_after_tombstone(&[5], false);
+}
+
+#[test]
+fn test_insert_rows_batch_after_tombstone_logs_appended_slots() {
+    check_inserts_after_tombstone(&[5, 6], true);
+}
+
+/// Issue #6916: deleting blob metadata is logged, so the deleted blobs stay
+/// deleted (and the others resolvable) after a crash.
+#[test]
+fn test_deleted_blob_metadata_stays_deleted_after_crash() {
+    use crate::{
+        BlobId, BlobMetadata, BlobMetadataLookup, BlobStorageConfig, BlobStorageService,
+        DatabaseBlobMetadataLookup,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let checkpoint_dir = temp.path().join("checkpoints");
+    let wal_path = temp.path().join("t.wal");
+    let mut db = persisted_db(&wal_path, 0);
+    let blobs = BlobStorageService::new(BlobStorageConfig::default());
+    let ids: Vec<BlobId> = (0..3).map(|_| BlobId::new()).collect();
+    for (id, size) in ids.iter().zip(10..) {
+        let metadata = BlobMetadata::new(id.clone(), size, "text/plain".to_string());
+        blobs.store_metadata(&mut db, &metadata).unwrap();
+    }
+    checkpoint(&db, &checkpoint_dir);
+    blobs.delete_metadata(&mut db, &ids[1]);
+
+    let recovered = crash_and_recover(db, &checkpoint_dir, &wal_path);
+    let lookup = DatabaseBlobMetadataLookup::new(&recovered);
+    let sizes: Vec<_> = ids.iter().map(|id| lookup.blob_size(id)).collect();
+    assert_eq!(sizes, vec![Some(10), None, Some(12)]);
+}

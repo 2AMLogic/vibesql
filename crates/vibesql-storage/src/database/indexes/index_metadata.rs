@@ -52,6 +52,22 @@ pub(super) fn make_index_key(schema: &str, index_name: &str) -> String {
     }
 }
 
+/// A `schema.index` reference that name resolution reads as exactly that
+/// schema's index, including `main`, whose storage key is bare.
+pub(super) fn make_qualified_reference(schema: &str, index_name: &str) -> String {
+    format!("{schema}.{index_name}")
+}
+
+/// The name to show for an index reference returned by
+/// `list_indexes_for_table`: drops the `main.` qualifier that only serves to
+/// keep a `main` index apart from a same-named one (issue #6979).
+pub fn index_display_name(reference: &str) -> &str {
+    reference
+        .strip_prefix(DEFAULT_INDEX_SCHEMA)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(reference)
+}
+
 /// Split a possibly schema-qualified object name into `(schema, bare_name)`.
 ///
 /// Returns `None` for an unqualified name, or for a degenerate form where
@@ -144,66 +160,76 @@ impl IndexMetadata {
         self.where_clause.is_some()
     }
 
-    /// The schema that owns the table this index is defined on.
+    /// For index enumeration and cleanup, a bare table name historically also
+    /// finds qualified metadata. A qualified request selects only its owner.
+    pub(super) fn matches_table_lookup(&self, table_name: &str) -> bool {
+        self.matches_table(table_name)
+            || (!table_name.contains('.')
+                && split_schema_qualifier(&self.table_name)
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table_name)))
+    }
+
+    /// Whether this index is defined on exactly the table `schema.table`, for
+    /// DDL that moves or destroys a table's indexes (RENAME TO, DROP TABLE).
     ///
-    /// `table_name` is stored exactly as the DDL named it — bare (`t`) when
-    /// `CREATE INDEX ... ON t(x)` was written unqualified, qualified
-    /// (`aux.t`) when it was not. The authoritative owning schema is therefore
-    /// the qualifier embedded in `table_name` when present, and the separately
-    /// recorded [`IndexMetadata::schema`] otherwise.
-    #[inline]
-    fn owning_table_schema(&self) -> &str {
-        match split_schema_qualifier(&self.table_name) {
-            Some((schema, _)) => schema,
-            None => self.schema.as_str(),
-        }
+    /// `schema` must already be resolved to the internal schema name stored in
+    /// [`IndexMetadata::schema`], including the session's `temp_<n>` schema.
+    pub(super) fn is_on_table(&self, schema: &str, table: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema)
+            && (self.table_name.eq_ignore_ascii_case(table)
+                || split_schema_qualifier(&self.table_name)
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table)))
     }
 
     /// Whether this index is defined on the table named by `table_name`.
     ///
-    /// `table_name` is the name a DML statement resolved to, which may be
-    /// bare (`t`) or schema-qualified (`aux.t`) depending on how the statement
-    /// spelled it. The index's own `table_name` is likewise bare or qualified
-    /// depending on how its `CREATE INDEX` spelled it, so a plain string
-    /// compare misses whenever the two spellings disagree.
-    ///
-    /// That mismatch is exactly the ATTACH bug in issue #6474: `CREATE INDEX
-    /// aux_idx ON t(x)` inside an attached-schema session stores
-    /// `table_name = "t"`, `schema = "aux"`, while `INSERT INTO aux.t ...`
-    /// arrives here as `"aux.t"` — so DML silently maintained no index at all
-    /// and the index body went stale.
-    ///
-    /// Matching rule (deliberately *additive* — it never removes a match that
-    /// the previous exact compare made, so no existing behaviour regresses):
-    ///
-    /// 1. Exact, case-insensitive match on the stored name — the historical rule.
-    /// 2. Otherwise, a **schema-qualified** probe matches a differently-spelled stored name only
-    ///    when the bare table names agree *and* the probe's schema is this index's owning schema.
-    ///    Requiring the schema to agree is what keeps `INSERT INTO aux.t` from maintaining a
-    ///    same-named `main.t` index (and vice versa).
-    ///
-    /// An **unqualified** probe still matches on the stored name alone. The
-    /// storage layer has no catalog and so cannot resolve which schema a bare
-    /// name refers to; when a bare name is ambiguous across schemas
-    /// (`main.t` and `aux.t` both exist and DML says `INSERT INTO t`) both
-    /// indexes still match, exactly as before this fix.
+    /// See [`table_identity_matches`] for the matching rule.
     pub(crate) fn matches_table(&self, table_name: &str) -> bool {
-        if self.table_name.eq_ignore_ascii_case(table_name) {
-            return true;
-        }
-
-        let Some((probe_schema, probe_table)) = split_schema_qualifier(table_name) else {
-            return false;
-        };
-
-        let stored_table = match split_schema_qualifier(&self.table_name) {
-            Some((_, bare)) => bare,
-            None => self.table_name.as_str(),
-        };
-
-        stored_table.eq_ignore_ascii_case(probe_table)
-            && self.owning_table_schema().eq_ignore_ascii_case(probe_schema)
+        table_identity_matches(&self.table_name, &self.schema, table_name)
     }
+}
+
+/// Whether an index recorded as `(stored_table, stored_schema)` is defined on
+/// the table named by `probe`.
+///
+/// `stored_table` is the name as the index's creator spelled it, usually bare
+/// (`t`) with the owning schema recorded separately (`main`, `aux`, or a
+/// session temp schema such as `temp_42`). `probe` may be bare or
+/// schema-qualified, so a plain string compare misses whenever the two
+/// spellings disagree (issues #6474, #6978).
+///
+/// 1. Exact, case-insensitive match on the stored name.
+/// 2. Otherwise a **schema-qualified** probe matches only when the bare table names agree *and* the
+///    probe's schema is the index's owning schema, so DML on `aux.t` never maintains a same-named
+///    `main.t` index (and vice versa).
+///
+/// An **unqualified** probe matches on the stored name alone, across schemas.
+/// Storage's index layer has no catalog and cannot tell which schema a bare
+/// name means, so [`Database`](crate::Database)'s entry points qualify names
+/// with their owning schema (and translate the `temp` alias to the session
+/// temp schema) before probing.
+pub(crate) fn table_identity_matches(stored_table: &str, stored_schema: &str, probe: &str) -> bool {
+    if stored_table.eq_ignore_ascii_case(probe) {
+        return true;
+    }
+
+    let Some((probe_schema, probe_table)) = split_schema_qualifier(probe) else {
+        return false;
+    };
+
+    // The whole stored name is compared first so that a (quoted) table name
+    // which itself contains a dot is not mistaken for `schema.table`.
+    let (owning_schema, bare_table) = match split_schema_qualifier(stored_table) {
+        _ if stored_table.eq_ignore_ascii_case(probe_table) => (stored_schema, stored_table),
+        Some((schema, table)) if !schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) => {
+            (schema, table)
+        }
+        // A `temp.` qualifier is an alias; the recorded schema is the real one.
+        Some((_, table)) => (stored_schema, table),
+        None => (stored_schema, stored_table),
+    };
+
+    bare_table.eq_ignore_ascii_case(probe_table) && owning_schema.eq_ignore_ascii_case(probe_schema)
 }
 
 /// Backend type for index storage
