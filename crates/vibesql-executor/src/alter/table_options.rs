@@ -7,7 +7,7 @@ use vibesql_storage::Database;
 use crate::{
     errors::ExecutorError,
     trigger_rename::{
-        rewrite_column_refs_in_trigger_sql_with_quote, rewrite_table_refs_in_trigger_sql,
+        rewrite_column_refs_in_trigger_sql_with_quote, rewrite_table_refs_in_trigger_definition,
         rewrite_table_refs_in_view_sql,
     },
 };
@@ -74,9 +74,13 @@ impl RenameScope {
         Self {
             schema: schema.to_string(),
             bare_name: bare_name.to_string(),
+            // A temp table or view of the same name shadows this one.
             visible_to_temp: catalog
                 .resolve_table_schema_name(bare_name)
-                .is_none_or(|resolved| resolved.eq_ignore_ascii_case(schema)),
+                .is_none_or(|resolved| resolved.eq_ignore_ascii_case(schema))
+                && !catalog
+                    .iter_views()
+                    .any(|v| v.is_temp() && v.name.eq_ignore_ascii_case(bare_name)),
             // A non-default current schema (`SET SCHEMA`) has no namespace of
             // its own in an unlabelled object, so `main.<name>` wins if it
             // exists.
@@ -606,13 +610,17 @@ pub(super) fn execute_rename_table(
     // for every dependent object, so skipping them wholesale would silently
     // leave healthy triggers/views dangling at the old table name.
     let legacy = database.legacy_alter_table();
-    if !legacy {
-        // Propagate the rename into any trigger definitions that reference the
-        // old table name. Rewrites table references inside trigger bodies and
-        // the trigger's ON-target, and keeps the stored `sqlite_master.sql`
-        // text consistent. See `crate::trigger_rename`.
-        rewrite_triggers_for_rename(database, &scope, &stmt.new_table_name, &broken_before_rename);
-    }
+    // Propagate the rename into trigger definitions. The table's own triggers
+    // always follow it (their `ON` target); under `legacy_alter_table=OFF`
+    // references in `WHEN` clauses and bodies are rewritten too. See
+    // `crate::trigger_rename`.
+    rewrite_triggers_for_rename(
+        database,
+        &scope,
+        &stmt.new_table_name,
+        &broken_before_rename,
+        !legacy,
+    );
 
     if !legacy || database.foreign_keys_enabled() {
         // Re-bind every child table's foreign key that referenced the old parent
@@ -691,13 +699,10 @@ fn rebind_child_foreign_keys(
 ) -> Result<(), ExecutorError> {
     let old_name = scope.bare_name.as_str();
     for tbl in database.catalog.list_tables_in_schema(&scope.schema) {
-        // Qualify only when the bare name would resolve elsewhere.
-        let resolved = database.catalog.resolve_table_schema_name(&tbl);
-        let tbl = if resolved.is_some_and(|s| s.eq_ignore_ascii_case(&scope.schema)) {
-            tbl
-        } else {
-            format!("{}.{tbl}", scope.schema)
-        };
+        // Always qualified: the catalog replacement and the WAL filter both
+        // need the owning schema (a bare name is not looked up in, or
+        // recognized as belonging to, an ATTACHed database).
+        let tbl = format!("{}.{tbl}", scope.schema);
         // Mutate the storage copy in place, returning the updated schema to sync
         // into the catalog. The `continue` short-circuits tables with no matching
         // FK so untouched tables are neither cloned nor re-inserted.
@@ -779,12 +784,16 @@ fn rewrite_own_table_qualifiers(
 /// Rewrite all trigger definitions in the catalog that reference the renamed
 /// table (per `scope`), replacing table references with `new_name`.
 ///
-/// This keeps three pieces of trigger state consistent with SQLite's
+/// With `rewrite_references` off (`legacy_alter_table=ON`), only the ON-target
+/// of the renamed table's own triggers moves.
+///
+/// This keeps these pieces of trigger state consistent with SQLite's
 /// `legacy_alter_table=OFF` behavior:
 /// - `table_name`: the trigger's ON-target, if it was the renamed table;
 /// - `triggered_action` (the raw body SQL used when the trigger fires);
 /// - `sql_definition` (the verbatim `CREATE TRIGGER` text shown in
-///   `sqlite_master`/`sqlite_schema`).
+///   `sqlite_master`/`sqlite_schema`);
+/// - `when_condition`: the parsed `WHEN` clause evaluated when the trigger fires.
 ///
 /// A trigger listed in `broken` (only ever non-empty under `PRAGMA
 /// writable_schema=ON`) is left entirely untouched — including its ON-target —
@@ -796,6 +805,7 @@ fn rewrite_triggers_for_rename(
     scope: &RenameScope,
     new_name: &str,
     broken: &super::drop_column_checks::BrokenSchemaObjects,
+    rewrite_references: bool,
 ) {
     let old_name = scope.bare_name.as_str();
     // Snapshot trigger definitions up front. Triggers are keyed per schema, so a
@@ -813,7 +823,7 @@ fn rewrite_triggers_for_rename(
         }
         // Does this trigger reference the renamed table anywhere?
         let on_target_match = scope.is_trigger_target(&database.catalog, &existing);
-        let body_sees_table = scope.visible_to(existing.schema.as_deref());
+        let body_sees_table = rewrite_references && scope.visible_to(existing.schema.as_deref());
         if !on_target_match && !body_sees_table {
             continue;
         }
@@ -821,14 +831,21 @@ fn rewrite_triggers_for_rename(
             TriggerAction::RawSql(sql) => sql.clone(),
         };
         let new_body = if body_sees_table {
-            rewrite_table_refs_in_trigger_sql(&body_text, old_name, new_name)
+            // The body has no header: its first `ON` is a join condition
+            // or `ON CONFLICT`.
+            rewrite_table_refs_in_view_sql(&body_text, old_name, new_name)
         } else {
             body_text.clone()
         };
-        let new_sql_definition = existing
-            .sql_definition
-            .as_ref()
-            .map(|sql| rewrite_table_refs_in_trigger_sql(sql, old_name, new_name));
+        let new_sql_definition = existing.sql_definition.as_ref().map(|sql| {
+            rewrite_table_refs_in_trigger_definition(
+                sql,
+                old_name,
+                new_name,
+                on_target_match,
+                body_sees_table,
+            )
+        });
 
         let body_changed = new_body != body_text;
         let sql_def_changed = new_sql_definition.as_deref() != existing.sql_definition.as_deref();
@@ -846,6 +863,15 @@ fn rewrite_triggers_for_rename(
         }
         if body_changed {
             updated.triggered_action = TriggerAction::RawSql(new_body);
+        }
+        // The trigger fires from the parsed `WHEN` expression, not from the
+        // text: take it from the rewritten definition.
+        if body_sees_table && sql_def_changed && updated.when_condition.is_some() {
+            if let Some(Ok(vibesql_ast::Statement::CreateTrigger(parsed))) =
+                new_sql_definition.as_deref().map(vibesql_parser::parse_with_arena_fallback)
+            {
+                updated.when_condition = parsed.when_condition;
+            }
         }
         updated.sql_definition = new_sql_definition;
 

@@ -267,3 +267,112 @@ fn qualified_rename_of_attached_table_keeps_its_dependents() {
         assert!(row.contains(needle), "{name}: {row}");
     }
 }
+
+fn run_all(db: &mut Database, statements: &[&str]) {
+    for sql in statements {
+        exec(db, sql);
+    }
+}
+
+fn attached_db() -> Database {
+    let mut db = Database::new();
+    db.catalog.attach_database("aux", ":memory:").expect("ATTACH aux");
+    db
+}
+
+#[test]
+fn renaming_attached_parent_rebinds_the_only_child_in_catalog() {
+    let mut db = attached_db();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE aux.t(a PRIMARY KEY)",
+            "CREATE TABLE aux.c(x REFERENCES t(a))",
+            "ALTER TABLE aux.t RENAME TO u",
+        ],
+    );
+
+    let child = db.catalog.get_table("aux.c").expect("catalog aux.c");
+    assert_eq!(child.foreign_keys[0].parent_table, "u");
+    assert!(object(&db, "aux.sqlite_master", "c").contains("REFERENCES \"u\""));
+}
+
+#[test]
+fn views_reading_a_same_named_relation_keep_their_rows() {
+    let mut db = attached_db();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a)",
+            "INSERT INTO t VALUES (1)",
+            "CREATE TEMP VIEW t AS SELECT 2 AS a",
+            "CREATE TEMP VIEW v AS SELECT a FROM t",
+            "CREATE VIEW w AS WITH t AS (SELECT 3 AS a) SELECT t.a FROM t",
+            "CREATE TABLE aux(a)",
+            "CREATE TABLE aux.foo(a)",
+            "INSERT INTO aux.foo VALUES (4)",
+            "CREATE TEMP VIEW f AS SELECT a FROM aux.foo",
+            "ALTER TABLE main.t RENAME TO u",
+            "ALTER TABLE main.aux RENAME TO z",
+        ],
+    );
+
+    assert_eq!(query(&db, "SELECT a FROM v"), [["2"]]);
+    assert_eq!(query(&db, "SELECT a FROM w"), [["3"]]);
+    assert_eq!(query(&db, "SELECT a FROM f"), [["4"]]);
+}
+
+#[test]
+fn temp_trigger_on_attached_namesake_keeps_its_header() {
+    let mut db = attached_db();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a)",
+            "CREATE TABLE aux.t(a)",
+            "CREATE TEMP TRIGGER tt AFTER INSERT ON aux.t BEGIN SELECT a FROM t; END",
+            "ALTER TABLE main.t RENAME TO u",
+        ],
+    );
+
+    let trigger = object(&db, "sqlite_temp_master", "tt");
+    assert!(trigger.contains("ON aux.t "), "{trigger}");
+}
+
+#[test]
+fn when_clause_follows_the_rename() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a)",
+            "CREATE TABLE log(a)",
+            "CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM t) \
+             BEGIN INSERT INTO log VALUES (new.a); END",
+            "ALTER TABLE main.t RENAME TO u",
+            "INSERT INTO u VALUES (1)",
+        ],
+    );
+
+    assert_eq!(query(&db, "SELECT a FROM log"), [["1"]]);
+}
+
+#[test]
+fn legacy_rename_still_moves_the_trigger_target() {
+    let mut db = Database::new();
+    db.set_legacy_alter_table(true);
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a)",
+            "CREATE TABLE log(a)",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END",
+            "ALTER TABLE main.t RENAME TO u",
+            "INSERT INTO u VALUES (1)",
+            "CREATE TABLE t(a)",
+            "INSERT INTO t VALUES (2)",
+        ],
+    );
+
+    assert_eq!(query(&db, "SELECT a FROM log"), [["1"]]);
+}
