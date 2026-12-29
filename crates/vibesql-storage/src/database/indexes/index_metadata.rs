@@ -159,6 +159,20 @@ impl IndexMetadata {
         }
     }
 
+    /// Whether this index is defined on exactly the table `schema.table`, for
+    /// DDL that moves or destroys a table's indexes (RENAME TO, DROP TABLE).
+    ///
+    /// Unlike [`Self::matches_table`], a same-named table in another schema
+    /// never matches (issue #6974). `schema` must already be resolved (the
+    /// session's `temp_<n>` schema, not the `temp` alias), which is what
+    /// [`IndexMetadata::schema`] records.
+    pub(super) fn is_on_table(&self, schema: &str, table: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema)
+            && (self.table_name.eq_ignore_ascii_case(table)
+                || split_schema_qualifier(&self.table_name)
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table)))
+    }
+
     /// Whether this index is defined on the table named by `table_name`.
     ///
     /// `table_name` is the name a DML statement resolved to, which may be
