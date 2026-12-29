@@ -599,34 +599,6 @@ impl SelectExecutor<'_> {
         }
     }
 
-    /// Extract simple column names from SELECT list
-    ///
-    /// Returns Some(column_names) if SELECT list contains only simple column references,
-    /// None otherwise (e.g., SELECT *, SELECT col + 1, SELECT func(col), etc.)
-    pub(crate) fn extract_select_columns(
-        &self,
-        select_list: &[SelectItem],
-        _table_schema: &vibesql_catalog::TableSchema,
-    ) -> Option<Vec<String>> {
-        let mut columns = Vec::new();
-
-        for item in select_list {
-            match item {
-                SelectItem::Expression { expr: Expression::ColumnRef(col_id), .. } => {
-                    columns.push(col_id.column_canonical().to_string());
-                }
-                // Wildcards or complex expressions can't use covering scan
-                _ => return None,
-            }
-        }
-
-        if columns.is_empty() {
-            None
-        } else {
-            Some(columns)
-        }
-    }
-
     /// Try to extract simple column indices from a SELECT list
     ///
     /// Returns Some(indices) if all SELECT items are simple column references,
