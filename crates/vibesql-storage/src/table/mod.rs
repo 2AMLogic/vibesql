@@ -57,6 +57,7 @@
 
 mod append_mode;
 mod content_stamp;
+mod id_lookup;
 mod indexes;
 mod normalization;
 mod wal_hook;
@@ -1350,6 +1351,7 @@ impl Table {
         let wal_old_row = self.live_wal_hook().map(|_| self.rows[row_index].clone());
 
         self.rows[row_index].values[col_index] = new_value;
+        self.indexes.index_blob_id(&self.schema, &self.rows[row_index], row_index);
 
         // For native columnar tables, update the specific column value incrementally
         // (Row-oriented tables rely on Database::invalidate_columnar_cache from the executor)

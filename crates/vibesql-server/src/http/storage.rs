@@ -46,7 +46,7 @@ use crate::registry::{DatabaseRegistry, SharedDatabase};
 
 /// Replicated system table that holds blobs as rows so blob writes ride the
 /// consensus SQL write path (#5455).
-const BLOB_TABLE: &str = "__vibesql_blobs";
+const BLOB_TABLE: &str = vibesql_storage::REPLICATED_BLOB_TABLE;
 
 /// Upper bound on a blob uploaded in replicated mode. Replicated blobs flow
 /// through the Raft log (and into snapshots) as a SQL `BLOB` literal, so a very
