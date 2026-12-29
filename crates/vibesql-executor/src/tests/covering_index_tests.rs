@@ -1,8 +1,8 @@
-//! Tests for covering index scan (index-only scan) optimization
+//! Tests for queries that a covering index could answer
 //!
-//! These tests verify that when all SELECT columns are part of an index key,
-//! the executor can retrieve data directly from the index without table access.
-//! This optimization is critical for queries like TPC-C Stock-Level.
+//! All SELECT columns here are part of an index key (e.g. TPC-C Stock-Level).
+//! The executor still fetches rows from the table: there is no index-only path,
+//! because index keys cannot reproduce stored values (issue #6984).
 
 use vibesql_ast::{IndexColumn, OrderDirection};
 use vibesql_catalog::{ColumnSchema, TableSchema};
@@ -302,27 +302,4 @@ fn test_covering_index_prefix_equality_range() {
     } else {
         panic!("Expected SELECT statement");
     }
-}
-
-#[test]
-fn test_covering_index_check_function() {
-    use crate::select::scan::index_scan::covering::check_covering_index;
-
-    // Index covers all needed columns
-    let index_cols = vec!["s_w_id", "s_quantity", "s_i_id"];
-    let needed = vec!["s_i_id".to_string()];
-    let result = check_covering_index(&index_cols, &needed);
-    assert!(result.is_some());
-
-    // Index doesn't cover all needed columns
-    let index_cols = vec!["s_w_id", "s_quantity"];
-    let needed = vec!["s_i_id".to_string(), "s_data".to_string()];
-    let result = check_covering_index(&index_cols, &needed);
-    assert!(result.is_none());
-
-    // Case-insensitive matching
-    let index_cols = vec!["S_W_ID", "S_QUANTITY", "S_I_ID"];
-    let needed = vec!["s_i_id".to_string()];
-    let result = check_covering_index(&index_cols, &needed);
-    assert!(result.is_some());
 }
