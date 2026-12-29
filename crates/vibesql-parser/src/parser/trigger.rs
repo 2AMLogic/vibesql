@@ -261,19 +261,15 @@ impl Parser {
         // e_update-2.1.1: `CREATE TRIGGER main.tr1 AFTER INSERT ON main.t7 ...`);
         // previously this used `parse_identifier()`, which cannot consume the
         // `schema.` prefix and hit a bare `near ".": syntax error` on any
-        // qualified ON target. `table_name` downstream is looked up via
-        // `Database::get_table`/`catalog.table_exists`, which already
-        // special-cases an explicit `temp.` prefix (mapping it to the session's
-        // temp schema) but has no separate "main" schema namespace — main
-        // tables are stored unqualified — so a `main.` qualifier is stripped
-        // here (dropping it is a no-op for resolution) while a `temp.`
-        // qualifier and any other schema name (e.g. `aux.` — unsupported,
-        // ATTACH-blocked) are preserved verbatim so a missing/foreign-schema
-        // target still resolves (or fails) using its own qualified name rather
-        // than silently colliding with a same-named main-schema table.
+        // qualified ON target. The qualifier is preserved: a bare name resolves
+        // temp-first, so dropping `main.` would retarget `ON main.t` onto a
+        // same-named temp table (#6975). `TriggerExecutor` binds the trigger to
+        // the named schema and normalizes the stored name.
         let on_table_ref = self.parse_table_ref()?;
         let table_name = match &on_table_ref.schema_name {
-            Some(schema) if schema.eq_ignore_ascii_case("main") => on_table_ref.name.clone(),
+            Some(schema) if schema.eq_ignore_ascii_case("main") => {
+                format!("main.{}", on_table_ref.name)
+            }
             // Normalize to lowercase "temp." — the `temp` keyword renders as
             // "TEMP" via `Keyword::to_string()`, but the rest of the codebase
             // (e.g. `CreateTriggerStmt::schema`, `Database::get_table`'s own
