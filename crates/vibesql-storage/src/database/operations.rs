@@ -234,6 +234,27 @@ impl Operations {
         Err(StorageError::TableNotFound(table_name.to_string()))
     }
 
+    /// Split a table name into its resolved owning schema and bare name.
+    ///
+    /// A qualified name keeps its schema (the `temp` alias becomes this
+    /// session's `temp_<n>` schema); a bare name is resolved with SQLite's
+    /// temp-shadows-main order. Must run while the table is still in the
+    /// catalog.
+    fn owning_table<'a>(catalog: &vibesql_catalog::Catalog, name: &'a str) -> (String, &'a str) {
+        match name.split_once('.') {
+            Some((schema, table)) if schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) => {
+                (catalog.temp_schema_name().to_string(), table)
+            }
+            Some((schema, table)) => (schema.to_string(), table),
+            None => {
+                let schema = catalog
+                    .resolve_table_schema_name(name)
+                    .unwrap_or_else(|| catalog.get_current_schema().to_string());
+                (schema, name)
+            }
+        }
+    }
+
     /// Drop a table from the catalog
     ///
     /// SQLite Compatibility: The "temp" schema name is mapped to the session's
@@ -280,11 +301,13 @@ impl Operations {
             format!("{}.{}", owning_schema, resolved_name)
         };
 
-        // Drop associated indexes BEFORE dropping table (CASCADE behavior)
-        self.index_manager.drop_indexes_for_table(&qualified_name);
+        // Drop associated indexes BEFORE dropping table (CASCADE behavior),
+        // leaving a same-named table's indexes in other schemas alone (#6974).
+        let (owning_schema, bare_name) = Self::owning_table(catalog, &qualified_name);
+        self.index_manager.drop_indexes_for_table(&owning_schema, bare_name);
 
         // Drop associated spatial indexes too
-        self.drop_spatial_indexes_for_table(&qualified_name);
+        self.drop_spatial_indexes_for_table(catalog, &qualified_name);
 
         // Remove from catalog
         catalog.drop_table(name).map_err(|e| StorageError::CatalogError(e.to_string()))?;
@@ -308,7 +331,9 @@ impl Operations {
         // Use the helper function for proper table lookup with fallbacks for quoted identifiers
         let table = Self::find_table_mut(catalog, tables, table_name)?;
 
-        let row_index = table.row_count();
+        // The row is appended at the physical end. The live count is smaller
+        // whenever tombstones await compaction (#6963).
+        let row_index = table.physical_row_count();
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
@@ -374,8 +399,9 @@ impl Operations {
                 .check_unique_constraints_for_insert_batch(table_name, schema, &rows)?;
         }
 
-        // Record start index for return value
-        let start_index = table.row_count();
+        // Physical position of the first appended row (not the live count,
+        // which skips tombstones awaiting compaction, #6963)
+        let start_index = table.physical_row_count();
 
         // Check if we have any user-defined or spatial indexes for this table
         // Only clone rows if we actually need them for index updates
@@ -1097,13 +1123,16 @@ impl Operations {
         self.index_manager.rename_column_in_table_indexes(table_name, old_column, new_column)
     }
 
-    /// Detach and return the physical indexes belonging to `table_name`. See
+    /// Detach and return the physical indexes belonging to `table_name`, which
+    /// is resolved to one schema (see [`Self::owning_table`]). See
     /// `IndexManager::take_indexes_for_table` for details (issue #6599).
     pub fn take_indexes_for_table(
         &mut self,
+        catalog: &vibesql_catalog::Catalog,
         table_name: &str,
     ) -> Vec<(super::indexes::IndexMetadata, super::indexes::IndexData)> {
-        self.index_manager.take_indexes_for_table(table_name)
+        let (schema, table) = Self::owning_table(catalog, table_name);
+        self.index_manager.take_indexes_for_table(&schema, table)
     }
 
     /// Reattach indexes previously detached by [`Self::take_indexes_for_table`]
@@ -1596,24 +1625,22 @@ impl Operations {
 
     /// Drop all spatial indexes associated with a table (CASCADE behavior)
     ///
-    /// Matching is case-insensitive and handles both qualified ("schema.table")
-    /// and unqualified ("table") names.
-    pub fn drop_spatial_indexes_for_table(&mut self, table_name: &str) -> Vec<String> {
-        // Normalize for case-insensitive comparison
-        let search_name_lower = table_name.to_lowercase();
-
-        // Extract just the table name part if qualified (e.g., "public.users" -> "users")
-        let search_table_only = search_name_lower.rsplit('.').next().unwrap_or(&search_name_lower);
+    /// `table_name` is resolved to one schema (see [`Self::owning_table`]), so a
+    /// same-named table's indexes in other schemas are left alone (#6974).
+    /// Matching is case-insensitive.
+    pub fn drop_spatial_indexes_for_table(
+        &mut self,
+        catalog: &vibesql_catalog::Catalog,
+        table_name: &str,
+    ) -> Vec<String> {
+        let (schema, table) = Self::owning_table(catalog, table_name);
 
         let indexes_to_drop: Vec<String> = self
             .spatial_indexes
             .iter()
             .filter(|(_, (metadata, _))| {
-                let stored_lower = metadata.table_name.to_lowercase();
-                let stored_table_only = stored_lower.rsplit('.').next().unwrap_or(&stored_lower);
-
-                // Match if full names match OR unqualified parts match
-                stored_lower == search_name_lower || stored_table_only == search_table_only
+                metadata.schema.eq_ignore_ascii_case(&schema)
+                    && metadata.table_name.eq_ignore_ascii_case(table)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1623,6 +1650,15 @@ impl Operations {
         }
 
         indexes_to_drop
+    }
+
+    /// Metadata of every spatial index, one entry per physical index.
+    ///
+    /// Unlike a `list_spatial_indexes` + `get_spatial_index_metadata` round
+    /// trip, this does no name resolution, so same-named indexes in different
+    /// schemas are each reported exactly once.
+    pub fn iter_spatial_index_metadata(&self) -> impl Iterator<Item = &SpatialIndexMetadata> {
+        self.spatial_indexes.values().map(|(metadata, _)| metadata)
     }
 
     /// List all spatial indexes

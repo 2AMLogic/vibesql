@@ -97,6 +97,9 @@ pub struct Database {
     pub(super) persistence_engine: Option<std::sync::Arc<PersistenceEngine>>,
     /// Next table ID to assign (for WAL table_id tracking)
     pub(super) next_table_id: u32,
+    /// Largest WAL entry an ALTER's whole-table image may take, in bytes.
+    /// Always [`crate::wal::writer::MAX_WAL_ENTRY_SIZE`] outside tests.
+    pub(super) wal_image_size_limit: usize,
     /// Reserved rowids for REPLACE operations (SQLite semantics)
     /// During REPLACE, the rowid for the new row is allocated BEFORE firing
     /// BEFORE DELETE triggers. Any INSERT within those triggers that tries

@@ -2437,7 +2437,11 @@ non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
 other outcome keeps the `loom:review-requested` lane: a differing byte, a
 rename, a removal that is not a retirement (next paragraph), an unmapped file
 or one outside the install set, or a path pinned in `.loom/resync-ignore` at
-the PR head (or an unreadable pin file). The
+the PR head or at the target branch's live tip (or an unreadable pin file or
+tip, or a tip that moves during the proof, or a PR retargeted during it). The
+landing re-reads head, destination branch and tip immediately before the merge,
+which itself enforces only the head. A changed path holding a tab or newline
+also keeps the review lane. The
 Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
@@ -2450,11 +2454,13 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+itself makes (#16535), and only for the Loom kind. Every "PR base" read below
+is of the target branch's live tip, not the base SHA the PR reports. Two installer mechanisms
 retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
 path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
 (#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
-from the `<!-- loom-managed-skill -->` ownership marker without listing them in
+— and, since #17871, the pages beside them — from the
+`<!-- loom-managed-skill -->` ownership marker without listing them in
 `defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
 requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
@@ -2471,6 +2477,24 @@ files refused). The installer retires nothing unless the release ships at least
 one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
 the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
 refuses when none carries it.
+
+Since #17871 the same pass also removes a **page** beside a `SKILL.md`
+(`.agents/skills/loom-<name>/<path>`, basename not `SKILL.md`) that the release
+no longer generates, whether or not the skill still ships, and the strict
+proof admits that removal as the installer's own (#17896) under the same
+marker and marker-bearing-release conditions, plus all of these: the tag's
+tree holds `defaults/.agents/skills` and nothing at the page's own path; the
+PR base held a regular file at the page, never a symlink, whose content
+carries the marker; the skill's `SKILL.md` in the PR base is a regular file
+or absent (both installers leave alone a skill whose `SKILL.md` path holds a
+directory, and the daemon's one a symlink); and
+`defaults/scripts/resync-installed.sh` **at
+the tag** defines `retire_agent_skill_file()`, the removal a page has only had
+since #17871 — a release whose installer predates it keeps the page, so the
+proof admits no page removal for one. A page whose path matches a
+merge-gate pattern is refused like any gate removal. The merge comment names
+an admitted page as a page of a generated skill `retire_agent_skills`
+removes.
 
 **Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
 for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
@@ -2494,7 +2518,8 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`)
+pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`,
+or that spelling of a page)
 holds, as every pinned path does. A verified
 kept-set retirement can be the PR's only change. The merge comment lists
 each admitted removal as an exception to the byte-identical
@@ -5377,8 +5402,8 @@ Two same-repo issues that edit the same files and build in parallel cost a
 Doctor rebase cycle as soon as the first PR merges. The step tick (#17750) therefore
 defers a **Builder step** whose Curator `## Affected Files` paths intersect the
 surface already **occupied** in its repo: Builders the tick started earlier, plus
-items already in flight — `loom:building` issues and this host's and the peers'
-live claims — whose listing row carries a body. It is checked once the step is
+the items this host holds a live claim on (a running step or sweep) whose
+listing row carries a body. It is checked once the step is
 drawn, before its spawn, so a deferral only ever names a candidate the tick would
 have started, and it is work-conserving: it is no pass and none of the slot's
 draws, so the slot draws the next candidate. A Builder that started (it runs, or
@@ -5395,10 +5420,10 @@ config.
 - **Scheduling signal only**: no label, hold, stacking edge or extra forge read.
   No priority is exempt (#11508); a verified red-main fix is never deferred
   but still occupies.
-- **v1 limitation**: an in-flight issue absent from the `loom:issue` listing
-  (the usual case once it flips to `loom:building`) is not seen, so the gate
-  mainly separates same-tick admissions; the reactive Doctor rebase stays the
-  backstop.
+- **The `loom:building` label alone does not occupy** (#17938): an issue keeps
+  it for as long as its PR is open, so an idle PR would hold its files for
+  weeks. An open PR with no live claim, and a Builder running on another host,
+  are not seen; the reactive Doctor rebase stays the backstop.
 
 #### Why there is no CPU term in admission (#4512)
 
@@ -5650,6 +5675,29 @@ repository is now the parallelism boundary:
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.
+- **One Champion and Guide pass per fleet for an unchanged queue (#18026).**
+  On a host with `fleetDispatch.enabled`, each pass (interval, full and
+  idle-edge) first asks the captain, with a fingerprint of the rows that open
+  the role's gate: number, `updated_at` (which a new head, comment or label
+  moves) and labels, plus Guide's `loom:curated` numbers. The captain refuses
+  it when a successful pass on any host saw the same fingerprint less than
+  **6 hours** ago, or another host is making one now (an unreported pass
+  expires after 35 minutes). A changed row is granted at once, and only a
+  successful pass counts, and a pass that ends late does not replace a later
+  one's. A live grant also holds against its own host, and repo names compare
+  without case. With Guide's event trigger on, the captain's answer replaces
+  the local ready/backlog gate; that gate decides when the captain cannot be
+  asked. The skip ends `QueueUnchanged`
+  (`skipped_queue_unchanged`, detail `queue-unchanged` or
+  `queue-pass-in-flight`): no agent is spent, the slot goes to a deferred
+  root, and Champion's ratification scan still runs. The 6-hour rerun covers
+  work the rows do not show (rollout checks, batch-wide repairs, a moved
+  `main`). **It fails open** to one pass per host: fleet dispatch off, the
+  host in fallback, a failed listing, an unreachable captain, or a captain
+  without `/v1/role-pass` (an older version), or a refusal with no known
+  reason. These calls never count toward
+  claim fallback. The ledger is in the captain's memory, so its restart costs
+  one more pass per queue.
 
 **Observability.** `loom-daemon status` prints the live count and its ceiling
 immediately under the in-flight sweep table, plus the total:
@@ -5811,6 +5859,9 @@ Curator had a third trigger (open `loom:triage` issues, trigger
   so a primary clone nobody fetches still gets a daily pass.
 - **A failed run advances nothing.** The SHA / set is recorded only after a
   run ends in success, so a failed audit retries on the next tick.
+- **Another host's pass counts.** A launch skipped because the fleet already
+  passed over the same queue (above, #18026) records the SHA / set and resets
+  the quiet clock; one skipped because a pass is still in flight does not.
 - **Skips are not failures.** A skipped tick ends `QueueEmpty` (no agent spent,
   `skipped_queue_empty` telemetry), never feeds the failure sentinel, and lets
   the dispatcher hand its slot to a deferred root, like the judge/doctor queue
@@ -16019,6 +16070,23 @@ ID. The reaper releases the lock when a child dies; `cancel_sweep`
 releases it explicitly. On daemon startup, `SweepRegistry::reconstruct`
 admits live-lock owners back into the registry and drops stale locks
 whose owner PID is dead.
+
+### Per-PR verdict lock (`forge verdict-lock`, #10581, #17921)
+
+`post-verdict.sh` and `forge doctor-handback` serialize on one directory per
+PR, `mkdir`-acquired and reaped 300 s after a holder that never released.
+The root is `LOOM_VERDICT_LOCK_DIR`, else `~/.loom/locks/post-verdict`, and
+the lock's domain is wherever that path is writable: a host, or one session
+container (each has its own home or volume). A root that cannot be created at
+all — a read-only home — is refused at once as `lock unavailable`, never
+reported as contention and never relocated, because a private fallback would
+let two verdict writers run at once on one PR (#14617). A private-clone seat
+runs `--read-only`, so its launcher sets
+`LOOM_VERDICT_LOCK_DIR=/workspace/cache/verdict-locks` at container create:
+on the seat's cache volume, so the seat is the lock domain and every process
+of its one admitted job — a Judge's `post-verdict.sh`, a Doctor's hand-back —
+resolves the same path. A seat created before that pin keeps the refusal
+until it is recreated.
 
 ### Live-claim guard (#4556)
 
