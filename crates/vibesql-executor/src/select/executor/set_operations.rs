@@ -10,6 +10,7 @@ use std::{cmp::Ordering, collections::HashMap};
 
 use super::builder::SelectExecutor;
 use crate::{
+    alter::strip_collate,
     errors::ExecutorError,
     select::{
         cte::CteResult, grouping::compare_sql_values_with_collation, helpers::estimate_result_size,
@@ -425,7 +426,7 @@ impl SelectExecutor<'_> {
                                 expr: select_expr, ..
                             } = item
                             {
-                                if select_expr == other_expr {
+                                if strip_collate(select_expr) == other_expr {
                                     return Some(idx);
                                 }
                             }
@@ -441,7 +442,7 @@ impl SelectExecutor<'_> {
                 other_expr => {
                     let col_idx = select_list.iter().enumerate().find_map(|(idx, item)| {
                         if let vibesql_ast::SelectItem::Expression { expr, .. } = item {
-                            if expr == other_expr {
+                            if strip_collate(expr) == other_expr {
                                 return Some(idx);
                             }
                         }
@@ -850,8 +851,9 @@ pub(super) fn collect_select_aliases(
                 let name = if let Some(a) = alias {
                     Some(a.clone())
                 } else {
-                    // Derive from expression - use column name for ColumnRef
-                    match expr {
+                    // Derive from expression - use column name for ColumnRef,
+                    // which `COLLATE` does not hide (`SELECT b COLLATE nocase`)
+                    match strip_collate(expr) {
                         vibesql_ast::Expression::ColumnRef(col_id) => {
                             Some(col_id.column_canonical().to_string())
                         }

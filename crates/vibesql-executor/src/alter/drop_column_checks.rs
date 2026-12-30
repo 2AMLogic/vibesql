@@ -702,7 +702,7 @@ fn find_unmatched_order_by_term_in_view(view: &ViewDefinition) -> Option<usize> 
         if let Some(alias) = alias {
             names.push(alias);
         }
-        if let Expression::ColumnRef(column) = expr {
+        if let Expression::ColumnRef(column) = strip_collate(expr) {
             names.push(column.column_canonical());
         }
     }
@@ -1675,11 +1675,13 @@ fn compound_arms(select: &SelectStmt) -> impl Iterator<Item = &SelectStmt> {
     })
 }
 
-fn strip_collate(expr: &Expression) -> &Expression {
-    match expr {
-        Expression::Collate { expr, .. } => expr,
-        other => other,
+/// `expr` without any `COLLATE` wrappers, which SQLite ignores when matching a
+/// compound's ORDER BY term against a result column.
+pub(crate) fn strip_collate(mut expr: &Expression) -> &Expression {
+    while let Expression::Collate { expr: inner, .. } = expr {
+        expr = inner;
     }
+    expr
 }
 
 /// 1-based position of the first ORDER BY term of a compound SELECT that is an
@@ -1691,7 +1693,7 @@ fn unmatched_compound_order_by_expression(select: &SelectStmt) -> Option<usize> 
         let expr = strip_collate(&item.expr);
         !matches!(expr, Expression::ColumnRef(_) | Expression::Literal(_))
             && !compound_arms(select).flat_map(|arm| &arm.select_list).any(
-                |item| matches!(item, SelectItem::Expression { expr: result, .. } if result == expr),
+                |item| matches!(item, SelectItem::Expression { expr: result, .. } if strip_collate(result) == expr),
             )
     })?;
     Some(position + 1)

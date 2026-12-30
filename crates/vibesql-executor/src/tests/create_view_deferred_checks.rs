@@ -112,9 +112,17 @@ fn alter_accepts_compound_views_whose_order_by_terms_match() {
         "SELECT upper(b) FROM a UNION SELECT 1 ORDER BY upper(b)",
         "SELECT * FROM a UNION SELECT 1 ORDER BY b",
         "SELECT b FROM a UNION SELECT 1 ORDER BY 1",
+        "SELECT b COLLATE nocase FROM a UNION SELECT 1 ORDER BY b",
+        "SELECT b COLLATE nocase COLLATE binary FROM a UNION SELECT 1 ORDER BY b",
+        "SELECT 1 UNION SELECT b COLLATE nocase FROM a ORDER BY b",
+        "SELECT upper(b) COLLATE nocase FROM a UNION SELECT 1 ORDER BY upper(b)",
     ] {
         let view = format!("CREATE VIEW c AS {}", body);
         let mut db = setup(&["CREATE TABLE a(b)", &view]);
+        exec(&mut db, "CREATE TABLE t(x)").unwrap();
+        // An unrelated rename first, so the view is checked as written.
+        exec(&mut db, "ALTER TABLE t RENAME TO u").unwrap_or_else(|e| panic!("{body}: {e}"));
         exec(&mut db, "ALTER TABLE a RENAME TO e").unwrap_or_else(|e| panic!("{body}: {e}"));
+        exec(&mut db, "SELECT * FROM c").unwrap_or_else(|e| panic!("{body}: {e}"));
     }
 }
