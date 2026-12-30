@@ -103,28 +103,6 @@ trends-last-export = laatste data-export
 results-success-zero = Query succesvol uitgevoerd (0 rijen)
 results-null = NULL
 
-# Help Modal
-help-title = Sneltoetsen & Hulp
-help-close = Sluiten
-help-editor-shortcuts = Editor Sneltoetsen
-help-navigation = Navigatie
-help-results-actions = Resultaat Acties
-help-tips = Tips
-help-shortcut-execute = Huidige query uitvoeren
-help-shortcut-comment = Regelcommentaar wisselen
-help-shortcut-indent = Selectie inspringen
-help-shortcut-show-help = Dit hulpdialoog tonen
-help-shortcut-close-help = Hulpdialoog sluiten
-help-action-copy = Kopiëren naar klembord
-help-action-copy-desc = Resultaten kopiëren als tab-gescheiden waarden
-help-action-export = CSV Exporteren
-help-action-export-desc = Resultaten downloaden als CSV-bestand
-help-tip-limit = Resultaten zijn beperkt tot 1.000 rijen voor prestaties. Gebruik LIMIT om queries te verfijnen.
-help-tip-time = Uitvoeringstijd wordt getoond bij queryresultaten.
-help-tip-syntax = De editor ondersteunt SQL-syntaxiskleuring en automatische aanvulling.
-help-tip-theme = Schakel tussen lichte/donkere modus met de themaknop.
-help-got-it = Begrepen!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Core Showcase
 showcase-description = Verken de geïmplementeerde SQL:1999 Core functies interactief

@@ -93,28 +93,6 @@ nav-home = Strona główna
 results-success-zero = Zapytanie wykonane pomyślnie (0 wierszy)
 results-null = NULL
 
-# Help Modal
-help-title = Skróty klawiszowe i pomoc
-help-close = Zamknij
-help-editor-shortcuts = Skróty edytora
-help-navigation = Nawigacja
-help-results-actions = Akcje wyników
-help-tips = Wskazówki
-help-shortcut-execute = Wykonaj bieżące zapytanie
-help-shortcut-comment = Przełącz komentarz linii
-help-shortcut-indent = Wcięcie zaznaczenia
-help-shortcut-show-help = Pokaż to okno pomocy
-help-shortcut-close-help = Zamknij okno pomocy
-help-action-copy = Kopiuj do schowka
-help-action-copy-desc = Kopiuj wyniki jako wartości rozdzielone tabulatorem
-help-action-export = Eksportuj CSV
-help-action-export-desc = Pobierz wyniki jako plik CSV
-help-tip-limit = Wyniki ograniczone do 1000 wierszy dla wydajności. Użyj LIMIT do zawężenia zapytań.
-help-tip-time = Czas wykonania wyświetlany jest z wynikami zapytania.
-help-tip-syntax = Edytor obsługuje podświetlanie składni SQL i autouzupełnianie.
-help-tip-theme = Przełączaj między jasnym/ciemnym trybem za pomocą przycisku motywu.
-help-got-it = Rozumiem!
-
 # Showcase Navigation
 showcase-title = Prezentacja SQL:1999 Core
 showcase-description = Interaktywne odkrywanie zaimplementowanych funkcji SQL:1999 Core

@@ -90,28 +90,6 @@ nav-home = Hem
 results-success-zero = Frågan kördes framgångsrikt (0 rader)
 results-null = NULL
 
-# Help Modal
-help-title = Tangentbordsgenvägar & Hjälp
-help-close = Stäng
-help-editor-shortcuts = Editorgenvägar
-help-navigation = Navigering
-help-results-actions = Resultatåtgärder
-help-tips = Tips
-help-shortcut-execute = Kör aktuell fråga
-help-shortcut-comment = Växla radkommentar
-help-shortcut-indent = Indentera markering
-help-shortcut-show-help = Visa denna hjälpdialog
-help-shortcut-close-help = Stäng hjälpdialog
-help-action-copy = Kopiera till urklipp
-help-action-copy-desc = Kopiera resultat som tabbseparerade värden
-help-action-export = Exportera CSV
-help-action-export-desc = Ladda ner resultat som CSV-fil
-help-tip-limit = Resultat begränsade till 1 000 rader för prestanda. Använd LIMIT för att förfina frågor.
-help-tip-time = Exekveringstid visas med frågeresultat.
-help-tip-syntax = Editorn stöder SQL-syntaxmarkering och autokomplettering.
-help-tip-theme = Växla mellan ljust/mörkt läge med temaknappen.
-help-got-it = Uppfattat!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Core Showcase
 showcase-description = Utforska implementerade SQL:1999 Core-funktioner interaktivt

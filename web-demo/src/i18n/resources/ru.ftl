@@ -93,28 +93,6 @@ nav-home = Главная
 results-success-zero = Запрос выполнен успешно (0 строк)
 results-null = NULL
 
-# Help Modal
-help-title = Горячие клавиши и справка
-help-close = Закрыть
-help-editor-shortcuts = Горячие клавиши редактора
-help-navigation = Навигация
-help-results-actions = Действия с результатами
-help-tips = Советы
-help-shortcut-execute = Выполнить текущий запрос
-help-shortcut-comment = Переключить комментарий строки
-help-shortcut-indent = Отступ выделения
-help-shortcut-show-help = Показать эту справку
-help-shortcut-close-help = Закрыть справку
-help-action-copy = Копировать в буфер обмена
-help-action-copy-desc = Копировать результаты как значения, разделённые табуляцией
-help-action-export = Экспорт в CSV
-help-action-export-desc = Скачать результаты как CSV-файл
-help-tip-limit = Результаты ограничены 1000 строками для производительности. Используйте LIMIT для уточнения запросов.
-help-tip-time = Время выполнения отображается с результатами запроса.
-help-tip-syntax = Редактор поддерживает подсветку синтаксиса SQL и автодополнение.
-help-tip-theme = Переключайтесь между светлой/тёмной темой с помощью кнопки темы.
-help-got-it = Понятно!
-
 # Showcase Navigation
 showcase-title = Демонстрация SQL:1999 Core
 showcase-description = Интерактивное изучение реализованных функций SQL:1999 Core

@@ -224,14 +224,13 @@ web-demo/
 │   ├── app/           # Demo app modules (database/editor managers, init, query execution)
 │   ├── __tests__/     # Vitest suites (examples, persistence, glass-box)
 │   ├── app/           # Demo app wiring (database, editor, query executor)
-│   ├── components/    # UI components (Results, HelpModal)
+│   ├── components/    # UI components (Results, Editor, Navigation)
 │   ├── data/          # Example queries, sample databases, compliance data
 │   ├── db/            # WASM database interface
 │   ├── editor/        # SQL validation
-│   ├── examples/      # Interactive example usage
 │   ├── i18n/          # Localization (Fluent resources)
 │   ├── styles/        # Tailwind CSS
-│   ├── utils/         # Shared utilities (formatting, benchmark stats)
+│   ├── utils/         # Shared utilities (benchmark stats, measurement)
 │   ├── workers/       # Web workers (Monaco editor)
 │   ├── homepage.ts    # Homepage entry point (index.html)
 │   ├── locale.ts      # Locale detection and selection

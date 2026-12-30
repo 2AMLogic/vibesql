@@ -103,28 +103,6 @@ trends-last-export = last data export
 results-success-zero = Query executed successfully (0 rows)
 results-null = NULL
 
-# Help Modal
-help-title = Keyboard Shortcuts & Help
-help-close = Close
-help-editor-shortcuts = Editor Shortcuts
-help-navigation = Navigation
-help-results-actions = Results Actions
-help-tips = Tips
-help-shortcut-execute = Execute current query
-help-shortcut-comment = Toggle line comment
-help-shortcut-indent = Indent selection
-help-shortcut-show-help = Show this help dialog
-help-shortcut-close-help = Close help dialog
-help-action-copy = Copy to clipboard
-help-action-copy-desc = Copy results as tab-separated values
-help-action-export = Export CSV
-help-action-export-desc = Download results as CSV file
-help-tip-limit = Results are limited to 1,000 rows for performance. Use LIMIT clause to refine queries.
-help-tip-time = Execution time is shown with query results.
-help-tip-syntax = The editor supports SQL syntax highlighting and auto-completion.
-help-tip-theme = Toggle between light/dark themes using the theme button.
-help-got-it = Got it!
-
 # Showcase Navigation
 showcase-title = Core SQL:1999 Showcase
 showcase-description = Explore the implemented SQL:1999 Core features interactively

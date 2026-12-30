@@ -81,28 +81,6 @@ nav-home = Beranda
 results-success-zero = Query berhasil dijalankan (0 baris)
 results-null = NULL
 
-# Help Modal
-help-title = Pintasan Keyboard & Bantuan
-help-close = Tutup
-help-editor-shortcuts = Pintasan Editor
-help-navigation = Navigasi
-help-results-actions = Aksi Hasil
-help-tips = Tips
-help-shortcut-execute = Jalankan query saat ini
-help-shortcut-comment = Aktifkan/nonaktifkan komentar baris
-help-shortcut-indent = Indentasi pilihan
-help-shortcut-show-help = Tampilkan dialog bantuan ini
-help-shortcut-close-help = Tutup dialog bantuan
-help-action-copy = Salin ke clipboard
-help-action-copy-desc = Salin hasil sebagai nilai yang dipisahkan tab
-help-action-export = Ekspor CSV
-help-action-export-desc = Unduh hasil sebagai file CSV
-help-tip-limit = Hasil dibatasi hingga 1.000 baris untuk kinerja. Gunakan LIMIT untuk menyaring query.
-help-tip-time = Waktu eksekusi ditampilkan dengan hasil query.
-help-tip-syntax = Editor mendukung penyorotan sintaks SQL dan pelengkapan otomatis.
-help-tip-theme = Beralih antara mode terang/gelap menggunakan tombol tema.
-help-got-it = Mengerti!
-
 # Showcase Navigation
 showcase-title = Showcase SQL:1999 Core
 showcase-description = Jelajahi fitur SQL:1999 Core yang diimplementasikan secara interaktif
