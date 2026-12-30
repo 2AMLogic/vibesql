@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/tcl_parser.py file-skip logic.
+"""Unit tests for scripts/tcl_parser.py file skips and standalone setup extraction.
 
-Focus: TclTestParser.should_skip_file must mirror the native
+TclTestParser.should_skip_file must mirror the native
 `vibesql_skip_files` exact-match semantics in scripts/tester_vibesql.tcl,
 rather than over-matching sibling files via unanchored substring regexes
 (regression guard for issue #5911).
@@ -156,8 +156,26 @@ def test_no_broad_pattern_over_matches_removed_5844_entries():
         )
 
 
+def test_standalone_setup_between_assertions():
+    fixture = Path(__file__).with_name("fixtures") / "standalone_setup.test"
+    parsed = TclTestParser().parse_file(str(fixture))
+    assert not parsed.parse_errors, parsed.parse_errors
+    assert [
+        (test.line_number, test.name, test.test_type.value, test.sql)
+        for test in parsed.tests
+    ] == [
+        (1, "before", "execsql", "SELECT 0"),
+        (2, "setup-2", "setup", "CREATE TABLE t(x);"),
+        (6, "setup-6", "setup", "INSERT INTO t VALUES (1)"),
+        (14, "setup-from-skipped", "setup", "CREATE TABLE u(y);"),
+        (14, "skipped", "skipped", ""),
+        (17, "after", "execsql", "SELECT x FROM t WHERE x = 1"),
+    ]
+
+
 if __name__ == "__main__":
     tests = [
+        test_standalone_setup_between_assertions,
         test_exact_skip_semantics,
         test_broad_family_skip_semantics,
         test_all_native_exact_entries_have_a_stem_entry,
