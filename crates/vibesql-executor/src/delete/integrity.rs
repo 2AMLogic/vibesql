@@ -34,6 +34,8 @@ pub fn check_no_child_references(
     if !db.foreign_keys_enabled() {
         return Ok(());
     }
+    let (_scope, parent_table_name) =
+        crate::foreign_key_check::scope_fk_tables(db, parent_table_name);
     let child_index = build_child_fk_index(db);
     check_child_references_impl(db, parent_table_name, parent_row, false, &child_index)
 }
@@ -476,7 +478,7 @@ fn queue_orphaned_children(
 
     for row_values in orphaned {
         db.queue_deferred_fk_violation(DeferredFkViolation {
-            child_table: child_table_name.to_string(),
+            child_table: db.catalog.qualified_table_name(child_table_name).into_owned(),
             fk_index: fk_idx,
             child_row: row_values,
             kind: DeferredFkViolationKind::ChildInsertOrUpdate,
@@ -589,7 +591,7 @@ pub(crate) fn cascade_delete(
                     in_txn && (session_defer || (fk.is_deferrable && fk.initially_deferred));
                 if should_defer {
                     db.queue_deferred_fk_violation(DeferredFkViolation {
-                        child_table: child_table_name.to_string(),
+                        child_table: db.catalog.qualified_table_name(child_table_name).into_owned(),
                         fk_index: fk_idx,
                         child_row: child_row.values.to_vec(),
                         kind: DeferredFkViolationKind::ChildInsertOrUpdate,
@@ -873,7 +875,7 @@ fn apply_cascade_child_updates(
                     in_txn && (session_defer || (fk.is_deferrable && fk.initially_deferred));
                 if should_defer {
                     db.queue_deferred_fk_violation(DeferredFkViolation {
-                        child_table: child_table_name.to_string(),
+                        child_table: db.catalog.qualified_table_name(child_table_name).into_owned(),
                         fk_index: fk_idx,
                         child_row: old_row.values.to_vec(),
                         kind: DeferredFkViolationKind::ChildInsertOrUpdate,

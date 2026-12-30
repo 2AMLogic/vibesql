@@ -1534,20 +1534,29 @@ impl SqlExecutor {
     fn execute_show_index(&self, stmt: &vibesql_ast::ShowIndexStmt) -> anyhow::Result<QueryResult> {
         let normalized_name = stmt.table_name.to_lowercase();
 
-        // Verify table exists
-        let _ = self
+        // Resolve the owning table once: indexes are matched on its schema and
+        // name together, since other schemas may hold a same-named table.
+        let reference = match &stmt.database {
+            Some(database) => format!("{}.{}", database.to_lowercase(), normalized_name),
+            None => normalized_name.clone(),
+        };
+        let owner = self
             .db
-            .get_table(&normalized_name)
+            .catalog
+            .resolve_table_schema_name(&reference)
             .ok_or_else(|| anyhow::anyhow!("Table '{}' does not exist", stmt.table_name))?;
+        let bare_name = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
+        let table_name = bare_name(&reference);
 
-        let index_names = self.db.list_indexes();
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
 
         // The storage index metadata carries no kind, so take Index_type (and
         // the vector build parameters, reported in Comment) from the catalog
         // entry. Issue #6889: every index used to be reported as BTREE.
-        let kind_of = |index_name: &str| -> (String, String) {
-            self.db.catalog.get_index(&normalized_name, index_name).map_or_else(
+        // The entry is looked up in the index's own schema, so a same-named
+        // index elsewhere can't lend this one its kind (issue #6962).
+        let kind_of = |entry: Option<&vibesql_catalog::IndexMetadata>| -> (String, String) {
+            entry.map_or_else(
                 || ("BTREE".to_string(), String::new()),
                 |meta| {
                     (
@@ -1557,8 +1566,11 @@ impl SqlExecutor {
                 },
             )
         };
-        let mut push_row = |key_name: &str, unique: bool, seq: usize, column: &str| {
-            let (index_type, comment) = kind_of(key_name);
+        let mut push_row = |key_name: &str,
+                            (index_type, comment): (String, String),
+                            unique: bool,
+                            seq: usize,
+                            column: &str| {
             rows.push(vec![
                 Some(normalized_name.clone()),                    // Table
                 Some(if unique { "0" } else { "1" }.to_string()), // Non_unique
@@ -1576,26 +1588,32 @@ impl SqlExecutor {
             ]);
         };
 
-        for index_name in index_names {
-            if let Some(index_meta) = self.db.get_index(&index_name) {
-                if index_meta.table_name == normalized_name {
-                    // Add one row per column in the index
-                    for (seq, col) in index_meta.columns.iter().enumerate() {
-                        push_row(
-                            &index_meta.index_name,
-                            index_meta.unique,
-                            seq,
-                            col.expect_column_name(),
-                        );
-                    }
-                }
+        for (index_meta, entry) in self.db.indexes_on_table(&owner, &table_name) {
+            // Add one row per key part in the index
+            for (seq, col) in index_meta.columns.iter().enumerate() {
+                push_row(
+                    &index_meta.index_name,
+                    kind_of(entry),
+                    index_meta.unique,
+                    seq,
+                    &display::key_part_label(col),
+                );
             }
         }
 
         // Spatial indexes live outside the B-tree index manager, so they were
         // missing from this listing altogether.
-        for (meta, _) in self.db.get_spatial_indexes_for_table(&normalized_name) {
-            push_row(&meta.index_name, false, 0, &meta.column_name);
+        for meta in self.db.iter_spatial_index_metadata() {
+            if meta.schema.eq_ignore_ascii_case(&owner) && bare_name(&meta.table_name) == table_name
+            {
+                let entry = self
+                    .db
+                    .catalog
+                    .get_schema_indexes(&meta.schema)
+                    .into_iter()
+                    .find(|entry| entry.name.eq_ignore_ascii_case(&meta.index_name));
+                push_row(&meta.index_name, kind_of(entry), false, 0, &meta.column_name);
+            }
         }
 
         let row_count = rows.len();
@@ -1778,9 +1796,10 @@ impl SqlExecutor {
     /// empty, freshly-attached schema (the caller creates it via
     /// `Catalog::attach_database` first).
     ///
-    /// Order matters: tables are re-homed first (indexes/views/triggers all
-    /// depend on their target table already existing with its row data),
-    /// then indexes (rebuilt against the live table via
+    /// Order matters: tables are re-homed first, each with its constraint
+    /// indexes (indexes/views/triggers all depend on their target table
+    /// already existing with its row data), then explicit indexes (rebuilt
+    /// against the live table via
     /// `CreateIndexExecutor` — partial-predicate and expression-index bodies
     /// are evaluated fresh rather than transplanted, mirroring
     /// `rebuild_pending_expression_indexes`), then views, then triggers
@@ -1846,6 +1865,7 @@ impl SqlExecutor {
             if let Some(table) = loaded.tables.remove(&src_key) {
                 self.db.tables.insert(format!("{}.{}", schema_name, table_name), table);
             }
+            self.rehome_constraint_indexes(&loaded, schema_name, table_name)?;
         }
 
         // Indexes: rebuild the physical index body against the now-populated
@@ -1867,11 +1887,7 @@ impl SqlExecutor {
         // costs nothing and removes the latent trap.
         let regular = loaded.list_indexes().into_iter().filter_map(|index_key| {
             let storage_meta = loaded.get_index(&index_key)?;
-            let lower_name = storage_meta.index_name.to_lowercase();
-            if lower_name.starts_with("pk_")
-                || lower_name.starts_with("sqlite_autoindex_")
-                || lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            {
+            if loaded.is_constraint_generated_index(storage_meta) {
                 return None;
             }
             let catalog_meta = loaded.catalog.find_index_by_name(&storage_meta.index_name)?;
@@ -2088,6 +2104,51 @@ impl SqlExecutor {
         }
 
         Ok(recovered_lsn)
+    }
+
+    /// Re-home the indexes behind `table_name`'s PRIMARY KEY and UNIQUE
+    /// constraints from `loaded` into the attached `schema_name`.
+    ///
+    /// Writers leave these out of dumps because `CREATE TABLE` implies them,
+    /// but re-homing a table schema does not replay its `CREATE TABLE`
+    /// (#6968). The loaded definitions are copied, rather than regenerated, so
+    /// their names survive (`ALTER TABLE` can change how they are numbered).
+    fn rehome_constraint_indexes(
+        &mut self,
+        loaded: &Database,
+        schema_name: &str,
+        table_name: &str,
+    ) -> anyhow::Result<()> {
+        let mut generated: Vec<_> = loaded
+            .indexes_on_table(vibesql_catalog::DEFAULT_SCHEMA, table_name)
+            .filter(|(index, _)| loaded.is_constraint_generated_index(index))
+            .filter_map(|(index, entry)| Some((index, entry?)))
+            .collect();
+        // `sqlite_master` lists objects in creation order.
+        generated.sort_by_key(|(_, entry)| {
+            loaded
+                .catalog
+                .creation_seq(vibesql_catalog::DEFAULT_SCHEMA, &entry.name)
+                .unwrap_or(u64::MAX)
+        });
+
+        let qualified_table = format!("{}.{}", schema_name, table_name);
+        for (index, entry) in generated {
+            self.db
+                .catalog
+                .add_index(entry.clone().with_schema(schema_name))
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            self.db
+                .create_index_for_table(
+                    index.index_name.clone(),
+                    index.table_name.clone(),
+                    &qualified_table,
+                    index.unique,
+                    index.columns.clone(),
+                )
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
+        Ok(())
     }
 
     /// Execute `DETACH [DATABASE] schema-name` (#6310 Phase 1, #6362 Phase 2).

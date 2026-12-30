@@ -144,7 +144,9 @@ impl IndexManager {
 
         let (index_data, memory_bytes, disk_bytes, backend) = if use_disk_backed {
             // Create disk-backed B+ tree index using proper database path
-            let index_file = self.get_index_file_path(&table_name, &index_name)?;
+            // The schema-qualified storage key keeps same-named indexes in
+            // different schemas from sharing a file.
+            let index_file = self.get_index_file_path(&table_name, &normalized_name)?;
             let index_file_str = index_file
                 .to_str()
                 .ok_or_else(|| StorageError::IoError("Invalid index file path".to_string()))?;

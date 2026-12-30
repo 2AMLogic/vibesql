@@ -280,21 +280,10 @@ impl Database {
         // Indexes (skip auto-generated indexes which are recreated by constraints)
         // Indexes of TEMP and attached tables are session-scoped (#6310, #6967).
         let indexes = self
-            .persistable_indexes()
-            .filter(|(index_name, _)| {
-                // Skip auto-generated indexes - these are automatically created by constraints:
-                // - "pk_<table_name>" indexes are created by PRIMARY KEY constraints
-                // - "sqlite_autoindex_<table>_<n>" indexes are created by PRIMARY KEY/UNIQUE
-                //   constraints (follows SQLite naming convention for implicit indexes)
-                // - the WITHOUT ROWID PK internal index (issue #5882) is regenerated from the
-                //   CREATE TABLE DDL on reload, so it must not be dumped
-                let lower_name = index_name.to_lowercase();
-                !lower_name.starts_with("pk_")
-                    && !lower_name.starts_with("sqlite_autoindex_")
-                    && !lower_name.starts_with(vibesql_catalog::WITHOUT_ROWID_PK_INDEX_PREFIX)
-            })
-            .map(|(index_name, metadata)| JsonIndex {
-                name: index_name.to_string(),
+            .persistable_indexes_with_export_names()
+            .into_iter()
+            .map(|(name, metadata)| JsonIndex {
+                name,
                 table: metadata.table_name.clone(),
                 columns: metadata
                     .columns

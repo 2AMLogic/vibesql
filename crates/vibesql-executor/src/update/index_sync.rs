@@ -264,7 +264,7 @@ pub(super) fn detect_surviving_replace_conflict(
                 let columns_str = index_metadata
                     .columns
                     .iter()
-                    .map(|col| format!("{}.{}", table_name, col.column_name().unwrap_or("?")))
+                    .map(|col| format!("{}.{}", schema.name, col.column_name().unwrap_or("?")))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(ExecutorError::ConstraintViolation(format!(
@@ -370,7 +370,7 @@ pub(super) fn truncate_updates_for_or_fail(
         let label = index_metadata
             .columns
             .iter()
-            .map(|col| format!("{}.{}", table_name, col.column_name().unwrap_or("?")))
+            .map(|col| format!("{}.{}", schema.name, col.column_name().unwrap_or("?")))
             .collect::<Vec<_>>()
             .join(", ");
         key_spaces.push((col_idxs, label));
@@ -831,7 +831,7 @@ pub(super) fn validate_post_statement_uniqueness(
                 let columns_str = index_metadata
                     .columns
                     .iter()
-                    .map(|col| format!("{}.{}", table_name, col.column_name().unwrap_or("?")))
+                    .map(|col| format!("{}.{}", schema.name, col.column_name().unwrap_or("?")))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(ExecutorError::ConstraintViolation(format!(
@@ -1173,7 +1173,7 @@ pub(super) fn validate_unique_relocation(
         let label = index_metadata
             .columns
             .iter()
-            .map(|col| format!("{}.{}", table_name, col.column_name().unwrap_or("?")))
+            .map(|col| format!("{}.{}", schema.name, col.column_name().unwrap_or("?")))
             .collect::<Vec<_>>()
             .join(", ");
         check_key_space(&col_idxs, &label)?;

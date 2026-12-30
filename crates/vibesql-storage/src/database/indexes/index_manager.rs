@@ -708,9 +708,24 @@ impl IndexManager {
         Ok(())
     }
 
-    /// List all indexes
+    /// List the storage keys of all indexes.
+    ///
+    /// Don't feed these keys back into [`Self::get_index`]: use
+    /// [`Self::iter_index_metadata`] to enumerate every index, or
+    /// [`Self::list_indexes_for_table`] for resolvable names of one table's.
     pub fn list_indexes(&self) -> Vec<String> {
         self.indexes.keys().cloned().collect()
+    }
+
+    /// Metadata of every index, one entry per physical index, in creation
+    /// order, with no name resolution.
+    ///
+    /// Use this for database-wide listings and WAL replay. Looking up a bare
+    /// storage key again can substitute a TEMP or attached index for a main
+    /// index with the same name (#6962). Use [`Self::list_indexes_for_table`]
+    /// when a caller needs resolvable references for one table.
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &IndexMetadata> {
+        self.indexes.values()
     }
 
     /// Every index as `(storage key, metadata, data)`, in creation order.

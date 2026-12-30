@@ -183,16 +183,19 @@ fn apply_column_aliases(
 /// `view_select_list_collations`.
 fn view_body_column_collation(
     database: &vibesql_storage::Database,
-    from: Option<&vibesql_ast::FromClause>,
+    query: &vibesql_ast::SelectStmt,
     col_id: &vibesql_ast::ColumnIdentifier,
 ) -> Option<String> {
-    let from = from?;
-    let column_name = col_id.column_canonical();
-    // A table-qualified reference resolves against that source directly.
-    if let Some(table_name) = col_id.table_canonical() {
-        return source_column_collation(database, table_name, column_name);
+    let column = col_id.column_canonical();
+    if col_id.table_canonical().is_some() {
+        let name = crate::select::executor::qualified_tables::qualified_column_source(
+            &database.catalog,
+            query,
+            col_id,
+        )?;
+        return source_column_collation(database, &name, column);
     }
-    find_collation_in_from(database, from, column_name)
+    find_collation_in_from(database, query.from.as_ref()?, column)
 }
 
 /// Search a FROM clause's table/join sources for a column's collation.
@@ -236,7 +239,7 @@ fn source_column_collation(
     let inner_from = view.query.from.as_ref();
     if let Some(idx) = view_output_column_index(view, column_name) {
         let resolver = |c: &vibesql_ast::ColumnIdentifier| -> Option<String> {
-            view_body_column_collation(database, inner_from, c)
+            view_body_column_collation(database, &view.query, c)
         };
         let collations = crate::evaluator::collation::view_select_list_collations(
             &view.query.select_list,
@@ -706,7 +709,7 @@ pub(crate) fn execute_table_scan(
         // the result columns.
         let view_from = view.query.from.as_ref();
         let column_collation_fn = |col_id: &vibesql_ast::ColumnIdentifier| -> Option<String> {
-            view_body_column_collation(database, view_from, col_id)
+            view_body_column_collation(database, &view.query, col_id)
         };
         let derived_collations = crate::evaluator::collation::view_select_list_collations(
             &view.query.select_list,

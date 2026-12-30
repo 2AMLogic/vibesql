@@ -245,6 +245,12 @@ impl super::super::Catalog {
         event: Option<vibesql_ast::TriggerEvent>,
         dml_schema: Option<&'a str>,
     ) -> impl Iterator<Item = &'a TriggerDefinition> + 'a {
+        // A qualified DML target pins the binding even for callers that do
+        // not separately supply its schema.
+        let (table_name, dml_schema) = match table_name.split_once('.') {
+            Some((owner, table)) => (table, Some(self.resolve_schema_name(owner))),
+            None => (table_name, dml_schema),
+        };
         self.triggers.values().filter(move |trigger| {
             // Case-insensitive table name matching (SQLite-compatible)
             trigger.table_name.eq_ignore_ascii_case(table_name)
@@ -281,9 +287,10 @@ impl super::super::Catalog {
     /// Returns the internal schema name (`main` or `temp_<id>`) the trigger is
     /// bound to, or `None` if the target table cannot be resolved (e.g. it was
     /// dropped); callers treat `None` as "do not schema-filter".
-    fn trigger_bound_schema(&self, trigger: &TriggerDefinition) -> Option<String> {
+    pub fn trigger_bound_schema(&self, trigger: &TriggerDefinition) -> Option<String> {
         if trigger.is_temp() {
-            // Temp trigger: temp-then-main name resolution.
+            // The caller may be inside a main/attached trigger or FK action.
+            let _scope = self.scoped_unqualified_resolution_restriction(None);
             self.resolve_table_schema_name(&trigger.table_name)
         } else if let Some(attached) =
             trigger.schema.as_deref().filter(|s| !s.eq_ignore_ascii_case(crate::DEFAULT_SCHEMA))

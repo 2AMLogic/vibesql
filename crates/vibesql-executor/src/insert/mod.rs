@@ -1,10 +1,10 @@
 mod bulk_transfer;
 pub(crate) mod constraints;
 pub mod defaults;
-mod duplicate_key_update;
 mod execution;
 mod foreign_keys;
 mod on_conflict_update;
+pub(crate) use on_conflict_update::validate_upsert_uniqueness;
 mod replace;
 mod row_validator;
 pub mod validation;

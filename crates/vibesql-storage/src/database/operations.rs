@@ -2,7 +2,7 @@
 // Table and Index Operations
 // ============================================================================
 
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
 use vibesql_ast::IndexColumn;
 
@@ -12,26 +12,6 @@ use crate::{
     progress::ProgressTracker,
     Row, StorageError, Table,
 };
-
-/// Rewrite a table name as a statement spelled it (`t`, `temp.t`, `aux.t`)
-/// into `<owning schema>.<table>`, the form index lookup and maintenance match
-/// against (issue #6978).
-///
-/// The `temp` alias becomes the session's temp schema, and a bare name gets the
-/// schema it resolves to (temp shadows main), so same-named tables in other
-/// schemas keep their indexes to themselves. A name that resolves to no table
-/// is returned unchanged.
-pub(super) fn owning_table_name<'a>(
-    catalog: &vibesql_catalog::Catalog,
-    name: &'a str,
-) -> Cow<'a, str> {
-    let Some(schema) = catalog.resolve_table_schema_name(name) else {
-        return Cow::Borrowed(name);
-    };
-    // A qualified name only resolves as `schema.table`, so split it the same way.
-    let table = name.split_once('.').map_or(name, |(_, table)| table);
-    Cow::Owned(format!("{}.{}", schema.to_lowercase(), table))
-}
 
 /// Metadata for a spatial index
 #[derive(Debug, Clone)]
@@ -374,7 +354,7 @@ impl Operations {
         // The row is appended at the physical end. The live count is smaller
         // whenever tombstones await compaction (#6963).
         let row_index = table.physical_row_count();
-        let index_table = owning_table_name(catalog, table_name);
+        let index_table = catalog.qualified_table_name(table_name);
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
@@ -433,7 +413,7 @@ impl Operations {
 
         // Get table schema once for all rows
         let table_schema = catalog.get_table(table_name);
-        let index_table = owning_table_name(catalog, table_name);
+        let index_table = catalog.qualified_table_name(table_name);
 
         // Check user-defined unique indexes BEFORE inserting any rows
         // This is separate from the table-level constraint checks in Table::insert_batch.
@@ -1221,6 +1201,12 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Metadata of every index, one entry per physical index. See
+    /// [`IndexManager::iter_index_metadata`].
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.index_manager.iter_index_metadata()
+    }
+
     /// Every index as `(storage key, metadata, data)`, with no name resolution.
     pub(crate) fn iter_indexes(
         &self,
@@ -1235,39 +1221,6 @@ impl Operations {
     /// table name and returns references that resolve back to the listed indexes.
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         self.index_manager.list_indexes_for_table(table_name)
-    }
-
-    /// Check if a column has any user-defined index (B-tree or spatial)
-    /// Note: Expression indexes are NOT checked here - they don't have named columns
-    #[inline]
-    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
-        let normalized_table = table_name.to_lowercase();
-        let normalized_column = column_name.to_lowercase();
-
-        // Check B-tree indexes
-        for index_name in self.index_manager.list_indexes_for_table(&normalized_table) {
-            if let Some(metadata) = self.index_manager.get_index(&index_name) {
-                if metadata
-                    .columns
-                    .iter()
-                    .filter_map(IndexColumn::column_name)
-                    .any(|name| name.to_lowercase() == normalized_column)
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Check spatial indexes
-        for (metadata, _) in self.spatial_indexes.values() {
-            if metadata.is_on_table(&normalized_table)
-                && metadata.column_name.to_lowercase() == normalized_column
-            {
-                return true;
-            }
-        }
-
-        false
     }
 
     // ========================================================================
