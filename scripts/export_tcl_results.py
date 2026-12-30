@@ -54,6 +54,15 @@ def query_db(sql: str, db_path: str = RESULTS_DB) -> List[Dict[str, Optional[str
         return []
 
 
+def as_text(value: Optional[str]) -> str:
+    """Keep metadata fields strings in the version 1.0 export.
+
+    The web demo types them as non-nullable, and SQL NULL has always been
+    exported as the string "NULL".
+    """
+    return "NULL" if value is None else value
+
+
 def get_latest_run() -> Optional[Dict]:
     """Get the latest test run that has per-test detail rows.
 
@@ -82,9 +91,9 @@ def get_latest_run() -> Optional[Dict]:
     row = rows[0]
     return {
         "run_id": int(row["run_id"]) if row["run_id"] else 0,
-        "started_at": row["started_at"],
-        "completed_at": row["completed_at"],
-        "git_commit": row["git_commit"],
+        "started_at": as_text(row["started_at"]),
+        "completed_at": as_text(row["completed_at"]),
+        "git_commit": as_text(row["git_commit"]),
         "total_files": int(row["total_files"]) if row["total_files"] else 0,
         "total_tests": int(row["total_tests"]) if row["total_tests"] else 0,
         "passed": int(row["passed"]) if row["passed"] else 0,
@@ -180,8 +189,8 @@ def get_run_history(limit: int = 10) -> List[Dict]:
     return [
         {
             "run_id": int(row["run_id"]) if row["run_id"] else 0,
-            "date": row["started_at"],
-            "commit": row["git_commit"],
+            "date": as_text(row["started_at"]),
+            "commit": as_text(row["git_commit"]),
             "total": int(row["total_tests"]) if row["total_tests"] else 0,
             "passed": int(row["passed"]) if row["passed"] else 0,
             "failed": int(row["failed"]) if row["failed"] else 0,
