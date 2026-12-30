@@ -43,6 +43,14 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
+        let stmt = self.bind_qualified_tables(stmt)?;
+        self.execute_bound(&stmt)
+    }
+
+    fn execute_bound(
+        &self,
+        stmt: &vibesql_ast::SelectStmt,
+    ) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
         // Validate aggregate function argument counts FIRST (issue #4367)
         // This catches errors like max(), min(*), sum(*) before any execution
         // Must happen before any fast paths or strategy selection
@@ -284,7 +292,7 @@ impl SelectExecutor<'_> {
             && !skip_fast_path_for_reversal
             && super::fast_path::is_simple_point_query(stmt)
         {
-            return self.execute_fast_path(stmt);
+            return self.execute_fast_path_bound(stmt);
         }
 
         // Streaming aggregate fast path (#3815)
@@ -503,6 +511,8 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<Vec<String>, ExecutorError> {
+        let bound = self.bind_qualified_tables(stmt)?;
+        let stmt = bound.as_ref();
         use vibesql_ast::{FromClause, SelectItem};
 
         // Get table name and schema for column resolution
@@ -586,6 +596,8 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<Vec<String>, ExecutorError> {
+        let bound = self.bind_qualified_tables(stmt)?;
+        let stmt = bound.as_ref();
         // Guard exponentially self-referential view nests before touching the
         // FROM clause (which materializes views), mirroring execute_with_columns
         // (#5394, view3.test).
@@ -676,6 +688,8 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<SelectResult, ExecutorError> {
+        let bound = self.bind_qualified_tables(stmt)?;
+        let stmt = bound.as_ref();
         // Guard exponentially self-referential view nests before executing the
         // FROM clause (which materializes views). This entry point runs the FROM
         // *before* execute(), so the guard inside execute() would be too late
@@ -777,7 +791,7 @@ impl SelectExecutor<'_> {
         };
 
         // Execute the query to get rows
-        let rows = self.execute(stmt)?;
+        let rows = self.execute_bound(stmt)?;
 
         Ok(SelectResult { columns, rows })
     }
@@ -791,6 +805,8 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<SelectResult, ExecutorError> {
+        let bound = self.bind_qualified_tables(stmt)?;
+        let stmt = bound.as_ref();
         // Guard exponentially self-referential view nests before executing the
         // FROM clause (which materializes views). See execute_with_columns and
         // #5394 (view3.test).
@@ -882,7 +898,7 @@ impl SelectExecutor<'_> {
         };
 
         // Execute the query to get rows
-        let rows = self.execute(stmt)?;
+        let rows = self.execute_bound(stmt)?;
 
         Ok(SelectResult { columns, rows })
     }

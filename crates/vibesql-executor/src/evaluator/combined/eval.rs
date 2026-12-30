@@ -82,21 +82,8 @@ impl CombinedExpressionEvaluator<'_> {
                 let table = col_id.table_canonical();
                 let column = col_id.column_canonical();
 
-                // Look up the column in the combined schema to get its declared type
-                for (_start_idx, table_schema) in self.schema.table_schemas.values() {
-                    // If table qualifier is specified, check if this is the right table
-                    if let Some(t) = table {
-                        let table_name_lower = table_schema.name.to_lowercase();
-                        if t.to_lowercase() != table_name_lower {
-                            continue;
-                        }
-                    }
-
-                    // Look up the column in this table
-                    if let Some(col_offset) = table_schema.get_column_index(column) {
-                        let col_schema = &table_schema.columns[col_offset];
-                        return Some(col_schema.data_type.sqlite_affinity());
-                    }
+                if let Some(affinity) = self.schema.get_column_affinity(table, column) {
+                    return Some(affinity);
                 }
 
                 // Column not found - check if it's a rowid pseudo-column
@@ -158,20 +145,8 @@ impl CombinedExpressionEvaluator<'_> {
         let table = col_id.table_canonical();
         let column = col_id.column_canonical();
 
-        // Look up the column in the combined schema (the subquery's own tables).
-        for (_start_idx, table_schema) in self.schema.table_schemas.values() {
-            // If table qualifier is specified, check if this is the right table
-            if let Some(t) = table {
-                let table_name_lower = table_schema.name.to_lowercase();
-                if t.to_lowercase() != table_name_lower {
-                    continue;
-                }
-            }
-
-            // Look up the column in this table
-            if let Some(col_offset) = table_schema.get_column_index(column) {
-                return table_schema.columns[col_offset].collation.clone();
-            }
+        if let Some(col) = self.schema.column_schema(table, column) {
+            return col.collation.clone();
         }
 
         // Not found in this evaluator's own schema. A correlated reference to
