@@ -1954,7 +1954,7 @@ fn find_missing_pseudo_in_trigger(
     // NEW/OLD resolve against the trigger's target table (or view for
     // INSTEAD OF triggers). If the target's columns cannot be determined,
     // skip the trigger.
-    let columns = sim.columns_of_relation(&trigger.table_name)?;
+    let columns = sim.columns_of_relation(&trigger.target_name())?;
 
     let mut refs: Vec<(PseudoTable, String)> = Vec::new();
     if let Some(when) = &trigger.when_condition {

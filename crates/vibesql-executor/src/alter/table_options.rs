@@ -1139,7 +1139,19 @@ pub(super) fn rewrite_triggers_for_column_rename(
         // table only when this trigger fires on the renamed table. Gate the
         // new/old rewrite on that (SQLite rewrites the WHEN clause and body
         // `new.old_col` references for such triggers, e.g. altercol-3.x).
-        let subject_is_renamed = existing.table_name.eq_ignore_ascii_case(table);
+        // A target pinned to `main` (#7010) is not the subject when a same-named
+        // temp table's column is renamed.
+        let subject_is_renamed = match &existing.target_schema {
+            Some(pinned) => {
+                let bare = table.split_once('.').map_or(table, |(_, bare)| bare);
+                existing.table_name.eq_ignore_ascii_case(bare)
+                    && database
+                        .catalog
+                        .resolve_table_schema_name(table)
+                        .is_some_and(|schema| schema.eq_ignore_ascii_case(pinned))
+            }
+            None => existing.table_name.eq_ignore_ascii_case(table),
+        };
         // An ambiguous unqualified reference to the renamed column aborts the
         // ALTER (SQLite: "error in trigger <name>: ambiguous column name: <col>").
         // Map the resolver error to that message, using `Other` so the verbatim

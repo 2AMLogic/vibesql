@@ -701,6 +701,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None), // None = no column list
             table_name: "T1".to_string(),      // Different case than table creation
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -776,6 +777,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t1".to_string(), // Exact match required in case-sensitive mode
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -810,6 +812,7 @@ mod tests {
                 timing: TriggerTiming::After,
                 event: TriggerEvent::Update(None),
                 table_name: "t1".to_string(),
+                target_schema: None,
                 granularity: TriggerGranularity::Row,
                 when_condition: None,
                 triggered_action: TriggerAction::RawSql("".to_string()),
@@ -853,6 +856,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t1".to_string(),
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -865,6 +869,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t2".to_string(),
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),

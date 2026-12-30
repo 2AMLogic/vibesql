@@ -284,11 +284,16 @@ impl super::super::Catalog {
     /// - A `main` trigger sees only the main schema (temp is invisible), so it binds to
     ///   `main.<table>`.
     ///
+    /// A trigger with a pinned [`TriggerDefinition::target_schema`] is bound
+    /// there, whatever temp tables exist (#7010).
+    ///
     /// Returns the internal schema name (`main` or `temp_<id>`) the trigger is
     /// bound to, or `None` if the target table cannot be resolved (e.g. it was
     /// dropped); callers treat `None` as "do not schema-filter".
     pub fn trigger_bound_schema(&self, trigger: &TriggerDefinition) -> Option<String> {
-        if trigger.is_temp() {
+        if let Some(schema) = &trigger.target_schema {
+            Some(schema.clone())
+        } else if trigger.is_temp() {
             // The caller may be inside a main/attached trigger or FK action.
             let _scope = self.scoped_unqualified_resolution_restriction(None);
             self.resolve_table_schema_name(&trigger.table_name)
@@ -442,8 +447,9 @@ impl super::super::Catalog {
                     && trigger.table_name.eq_ignore_ascii_case(bare_view_name)
                     // Temp-shadows-main: drop only triggers whose schema matches
                     // the dropped view's schema (temp trigger <-> temp view,
-                    // main trigger <-> main view).
-                    && trigger.is_temp() == view_is_temp
+                    // main trigger <-> main view, including a temp trigger
+                    // pinned `ON main.<view>`).
+                    && (trigger.is_temp() && trigger.target_schema.is_none()) == view_is_temp
             })
             .map(|(key, _)| key.clone())
             .collect();

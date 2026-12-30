@@ -1,5 +1,7 @@
 //! Trigger definitions for SQL triggers
 
+use std::borrow::Cow;
+
 use vibesql_ast::{TriggerAction, TriggerEvent, TriggerGranularity, TriggerTiming};
 
 /// Trigger definition stored in the catalog
@@ -19,6 +21,11 @@ pub struct TriggerDefinition {
     pub event: TriggerEvent,
     /// Table name the trigger is on
     pub table_name: String,
+    /// Schema the `ON` target is pinned to when the bare `table_name` would not
+    /// resolve there on its own: `Some("main")` for a `TEMP` trigger written
+    /// `ON main.<table>`, which must not bind to a same-named temp table
+    /// (#7010). `None` otherwise. Not persisted: only temp triggers set it.
+    pub target_schema: Option<String>,
     /// Granularity (ROW or STATEMENT)
     pub granularity: TriggerGranularity,
     /// Optional WHEN condition
@@ -51,6 +58,7 @@ impl TriggerDefinition {
             timing,
             event,
             table_name,
+            target_schema: None,
             granularity,
             when_condition,
             triggered_action,
@@ -80,6 +88,7 @@ impl TriggerDefinition {
             timing,
             event,
             table_name,
+            target_schema: None,
             granularity,
             when_condition,
             triggered_action,
@@ -97,6 +106,22 @@ impl TriggerDefinition {
     pub fn with_schema(mut self, schema: Option<String>) -> Self {
         self.schema = schema;
         self
+    }
+
+    /// Pin the `ON` target to a schema (builder-style). See
+    /// [`TriggerDefinition::target_schema`].
+    pub fn with_target_schema(mut self, target_schema: Option<String>) -> Self {
+        self.target_schema = target_schema;
+        self
+    }
+
+    /// The `ON` target as a lookup name: qualified when the trigger pins its
+    /// schema, otherwise the bare `table_name`.
+    pub fn target_name(&self) -> Cow<'_, str> {
+        match &self.target_schema {
+            Some(schema) => Cow::Owned(format!("{schema}.{}", self.table_name)),
+            None => Cow::Borrowed(&self.table_name),
+        }
     }
 
     /// Set the verbatim `CREATE TRIGGER` text (builder-style).

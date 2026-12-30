@@ -51,65 +51,72 @@ impl TriggerExecutor {
         // trigger and the temp table exists; anything else keeps the
         // pre-existing path, including its `no such table` diagnostics.
         let normalized_stmt;
-        let stmt =
-            match stmt.table_name.split_once('.') {
-                Some((qualifier, bare))
-                    if qualifier.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
-                        && stmt.schema.as_deref().is_none_or(|s| {
-                            s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
-                        })
-                        && db.catalog.table_exists(&stmt.table_name) =>
+        // Set for a TEMP trigger `ON main.<table>` (#7010).
+        let mut target_schema = None;
+        let stmt = match stmt.table_name.split_once('.') {
+            Some((qualifier, bare))
+                if qualifier.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                    && stmt
+                        .schema
+                        .as_deref()
+                        .is_none_or(|s| s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA))
+                    && db.catalog.table_exists(&stmt.table_name) =>
+            {
+                normalized_stmt = CreateTriggerStmt {
+                    table_name: bare.to_string(),
+                    schema: Some(
+                        stmt.schema
+                            .clone()
+                            .unwrap_or_else(|| vibesql_catalog::TEMP_SCHEMA.to_string()),
+                    ),
+                    ..stmt.clone()
+                };
+                &normalized_stmt
+            }
+            Some((qualifier, bare))
+                if qualifier.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) =>
+            {
+                // `ON main.<table>` binds to main even when a temp table
+                // shadows the bare name (#6975): store the bare target and,
+                // unless this is a temp trigger, the main schema. A target
+                // missing from main keeps its qualifier, for `no such table:
+                // main.<table>`. A TEMP trigger's bare target resolves
+                // temp-first, so its main binding is recorded separately
+                // (`target_schema`, #7010).
+                //
+                // Only a temp trigger may reach across databases.
+                if stmt.schema.as_deref().is_some_and(|s| {
+                    !s.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
+                        && !s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                        && db.catalog.schema_exists(&db.catalog.canonical_schema_name(s))
+                }) {
+                    return Err(ExecutorError::SqliteCompatError(format!(
+                        "trigger {} cannot reference objects in database {}",
+                        stmt.trigger_name, qualifier
+                    )));
+                }
+                if db.catalog.table_exists(&stmt.table_name)
+                    || db.catalog.get_view(&stmt.table_name).is_some()
                 {
+                    let schema = stmt
+                        .schema
+                        .clone()
+                        .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+                    if schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA) {
+                        target_schema = Some(vibesql_catalog::DEFAULT_SCHEMA.to_string());
+                    }
                     normalized_stmt = CreateTriggerStmt {
                         table_name: bare.to_string(),
-                        schema: Some(
-                            stmt.schema
-                                .clone()
-                                .unwrap_or_else(|| vibesql_catalog::TEMP_SCHEMA.to_string()),
-                        ),
+                        schema: Some(schema),
                         ..stmt.clone()
                     };
                     &normalized_stmt
+                } else {
+                    stmt
                 }
-                Some((qualifier, bare))
-                    if qualifier.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) =>
-                {
-                    // `ON main.<table>` binds to main even when a temp table
-                    // shadows the bare name (#6975): store the bare target and,
-                    // unless this is a temp trigger, the main schema. A target
-                    // missing from main keeps its qualifier, for `no such table:
-                    // main.<table>`. A TEMP trigger's bare target still resolves
-                    // temp-first, so it cannot yet express a shadowed main table.
-                    //
-                    // Only a temp trigger may reach across databases.
-                    if stmt.schema.as_deref().is_some_and(|s| {
-                        !s.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
-                            && !s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
-                            && db.catalog.schema_exists(&db.catalog.canonical_schema_name(s))
-                    }) {
-                        return Err(ExecutorError::SqliteCompatError(format!(
-                            "trigger {} cannot reference objects in database {}",
-                            stmt.trigger_name, qualifier
-                        )));
-                    }
-                    if db.catalog.table_exists(&stmt.table_name)
-                        || db.catalog.get_view(&stmt.table_name).is_some()
-                    {
-                        normalized_stmt =
-                            CreateTriggerStmt {
-                                table_name: bare.to_string(),
-                                schema: Some(stmt.schema.clone().unwrap_or_else(|| {
-                                    vibesql_catalog::DEFAULT_SCHEMA.to_string()
-                                })),
-                                ..stmt.clone()
-                            };
-                        &normalized_stmt
-                    } else {
-                        stmt
-                    }
-                }
-                _ => stmt,
-            };
+            }
+            _ => stmt,
+        };
 
         // A schema qualifier must name `main`, `temp`, or an existing
         // (e.g. ATTACHed — #6310) schema. The parser defers this check to
@@ -212,14 +219,21 @@ impl TriggerExecutor {
             }
         };
 
+        // A pinned target is looked up qualified, so a same-named temp object
+        // does not stand in for it.
+        let lookup_name = match &target_schema {
+            Some(schema) => format!("{schema}.{}", stmt.table_name),
+            None => stmt.table_name.clone(),
+        };
+
         // INSTEAD OF triggers can only be created on views;
         // BEFORE and AFTER triggers can only be created on (non-view) tables.
-        let target_is_view = db.catalog.get_view(&stmt.table_name).is_some();
+        let target_is_view = db.catalog.get_view(&lookup_name).is_some();
         if stmt.timing == TriggerTiming::InsteadOf {
             // INSTEAD OF on a real table is rejected with SQLite's exact wording
             // "cannot create INSTEAD OF trigger on table: <name>" (trigger1-1.12).
             if !target_is_view {
-                if db.catalog.table_exists(&stmt.table_name) {
+                if db.catalog.table_exists(&lookup_name) {
                     return Err(ExecutorError::Other(format!(
                         "cannot create INSTEAD OF trigger on table: {}",
                         stmt.table_name
@@ -246,7 +260,7 @@ impl TriggerExecutor {
                 )));
             }
             // Verify the target table exists.
-            if !db.catalog.table_exists(&stmt.table_name) {
+            if !db.catalog.table_exists(&lookup_name) {
                 return Err(qualify_missing_table(ExecutorError::TableNotFound(
                     stmt.table_name.clone(),
                 )));
@@ -302,7 +316,8 @@ impl TriggerExecutor {
                 stmt.triggered_action.clone(),
             ),
         }
-        .with_schema(effective_schema);
+        .with_schema(effective_schema)
+        .with_target_schema(target_schema);
 
         // Store in catalog
         db.catalog.create_trigger(trigger)?;
