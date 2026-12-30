@@ -478,7 +478,7 @@ impl TriggerFirer {
             return Ok(());
         }
 
-        let schema = Self::resolve_subject_schema(db, table_name, dml_schema)?;
+        let schema = Self::resolve_subject_schema(db, table_name, dml_schema.as_deref())?;
         let null_row = Row::new(vec![SqlValue::Null; schema.columns.len()]);
 
         for trigger in &triggers {
@@ -567,7 +567,8 @@ impl TriggerFirer {
                     // free (no RAISE()/function/subquery is ever evaluated).
                     if null_ctx_schema.is_none() {
                         null_ctx_schema =
-                            Self::resolve_subject_schema(db, table_name, dml_schema).ok();
+                            Self::resolve_subject_schema(db, table_name, dml_schema.as_deref())
+                                .ok();
                     }
                     if let Some(schema) = &null_ctx_schema {
                         Self::validate_body_select_column_refs(db, schema, select)?;

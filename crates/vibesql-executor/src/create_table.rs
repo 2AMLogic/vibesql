@@ -273,13 +273,22 @@ impl CreateTableExecutor {
         // Check CREATE privilege on the schema
         PrivilegeChecker::check_create(database, &schema_name)?;
 
-        // Check if table already exists in the target schema using SQL:1999 identifier semantics
-        // For CREATE TABLE, we only check the target schema (not temp schema)
-        // Temp tables can shadow main tables, but we allow creating in main even if temp exists
-        // Use table_exists_by_identifier which keys on the canonical (case-folded)
-        // form. SQLite case-folds identifiers regardless of quoting (issue #5553),
-        // so `CREATE TABLE "TBL1"` collides with an existing `tbl1`.
-        if database.catalog.table_exists_by_identifier(&identifier) {
+        // Only a table in the target schema collides: a temp or ATTACHed
+        // namesake does not (#6968). An unqualified identifier must therefore
+        // be looked up in `schema_name` alone, not through the catalog's
+        // temp → current → attached name resolution. Both lookups key on the
+        // canonical (case-folded) form. SQLite case-folds identifiers
+        // regardless of quoting (issue #5553), so `CREATE TABLE "TBL1"`
+        // collides with an existing `tbl1`.
+        let table_exists = if identifier.is_qualified() {
+            database.catalog.table_exists_by_identifier(&identifier)
+        } else {
+            database
+                .catalog
+                .get_schema(&schema_name)
+                .is_some_and(|schema| schema.table_exists_by_identifier(&identifier))
+        };
+        if table_exists {
             if stmt.if_not_exists {
                 // IF NOT EXISTS - silently return success without creating the table
                 return Ok(format!(
@@ -755,13 +764,20 @@ impl CreateTableExecutor {
             table_schema.add_foreign_key(fk)?;
         }
 
-        // Check every generated name before the table or its first index is visible.
+        // Check every generated name and key column before the table or its
+        // first index is visible: a failure after that would leave a partial
+        // table behind (#6968).
         let indexes = Self::implicit_indexes(&table_name, &table_schema);
-        for (name, _) in &indexes {
+        for (name, columns) in &indexes {
             if database.index_name_exists_in_schema(&schema_name, name)
                 || database.table_or_view_exists_in_schema(&schema_name, name)
             {
                 return Err(ExecutorError::IndexAlreadyExists(name.clone()));
+            }
+            if let Some(column) =
+                columns.iter().find(|column| table_schema.get_column_index(column).is_none())
+            {
+                return Err(ExecutorError::NoSuchColumn { column_ref: column.clone() });
             }
         }
 
