@@ -4,10 +4,7 @@
 use std::borrow::Cow;
 
 use vibesql_ast::{
-    visitor::{
-        transform_expression, transform_select_children, walk_select, ExpressionMutVisitor,
-        ExpressionVisitor,
-    },
+    visitor::{transform_select_children, walk_select, ExpressionMutVisitor, ExpressionVisitor},
     ColumnIdentifier, Expression, FromClause, SelectItem, SelectStmt,
 };
 use vibesql_catalog::Catalog;
@@ -221,19 +218,7 @@ impl ExpressionMutVisitor for Binder<'_> {
         stmt.select_list = items;
         self.scopes.push(scope);
         let mut stmt = transform_select_children(self, stmt);
-        if let Some(items) = compound_order {
-            let previous = std::mem::replace(&mut self.defer_unknown, true);
-            stmt.order_by = Some(
-                items
-                    .into_iter()
-                    .map(|mut item| {
-                        item.expr = transform_expression(self, item.expr);
-                        item
-                    })
-                    .collect(),
-            );
-            self.defer_unknown = previous;
-        }
+        stmt.order_by = compound_order.or(stmt.order_by);
         self.scopes.pop();
         self.ctes.truncate(cte_depth);
         stmt.with_clause = with;

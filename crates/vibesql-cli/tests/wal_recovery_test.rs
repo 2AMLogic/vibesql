@@ -2135,8 +2135,8 @@ fn test_autocommit_write_after_crash_inside_transaction_survives_second_crash() 
 /// switched to `aux` (part of #6174). The next checkpoint then resolved `main`
 /// tables against `aux` and wrote a file that could not be opened again.
 ///
-/// The failure used here is the implicit-index name collision between a `main`
-/// and an attached table that both have a PRIMARY KEY.
+/// Closing a foreign-key cycle in the attached schema fails during catalog
+/// creation, after the executor switches the session to that schema.
 #[test]
 fn test_failed_attached_create_table_keeps_database_openable() {
     let dir = tempfile::tempdir().unwrap();
@@ -2144,25 +2144,50 @@ fn test_failed_attached_create_table_keeps_database_openable() {
     let aux_path = dir.path().join("aux.vbsql");
     let run = |sql: &str| {
         Command::new(vibesql_binary())
-            .args(["--database", db_path.to_str().unwrap(), "-c", sql])
+            .args(["--database", db_path.to_str().unwrap(), "--format", "raw", "-c", sql])
             .env("HOME", dir.path())
             .output()
             .expect("run vibesql")
     };
 
-    run("CREATE TABLE t1(a, b); CREATE INDEX t1i1 ON t1(b); INSERT INTO t1 VALUES(1, 2)");
-    run(&format!(
-        "ATTACH '{}' AS aux; CREATE TABLE t4(a PRIMARY KEY); CREATE TABLE aux.t4(a PRIMARY KEY)",
-        aux_path.display()
-    ));
+    let setup =
+        run("CREATE TABLE t1(a, b); CREATE INDEX t1i1 ON t1(b); INSERT INTO t1 VALUES(1, 2)");
+    assert!(
+        setup.status.success(),
+        "main setup failed: {}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
 
-    let output = run("SELECT b FROM t1");
+    let session = run(&format!(
+        "ATTACH '{}' AS aux;
+         CREATE TABLE aux.parent(id INTEGER PRIMARY KEY, child_id REFERENCES child(id));
+         SELECT 'ready:' || name FROM aux.sqlite_master WHERE name='parent';
+         BEGIN;
+         CREATE TABLE aux.child(id INTEGER PRIMARY KEY, parent_id REFERENCES parent(id));
+         SELECT 'restored:' || b FROM t1;
+         COMMIT;",
+        aux_path.display(),
+    ));
+    let stderr = String::from_utf8_lossy(&session.stderr);
+    let stdout = String::from_utf8_lossy(&session.stdout);
+    assert!(
+        !session.status.success()
+            && stderr.contains("Circular foreign key dependency detected for table 'child'"),
+        "expected the attached CREATE TABLE to fail: {stderr}"
+    );
+    assert!(stdout.contains("ready:parent\u{1e}"), "attached setup failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("restored:2\u{1e}"),
+        "session did not return to main: {stdout}\n{stderr}"
+    );
+
+    let output = run("SELECT b FROM t1 INDEXED BY t1i1 WHERE b=2");
     assert!(
         output.status.success(),
         "database no longer opens: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains('2'));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "2\u{1e}");
 }
 
 // ----------------------------------------------------------------------------

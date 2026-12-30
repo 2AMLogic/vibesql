@@ -19,7 +19,6 @@
 //! statements; this static pass exists so empty-table queries still error.
 
 use vibesql_ast::{BinaryOperator, Expression};
-use vibesql_types::SqlValue;
 
 use crate::errors::ExecutorError;
 
@@ -51,25 +50,6 @@ fn is_comparison_op(op: &BinaryOperator) -> bool {
 /// expression).
 pub fn validate_row_value_usage(expr: &Expression) -> Result<(), ExecutorError> {
     walk(expr)
-}
-
-/// `likelihood(X, P)` requires `P` to be a floating-point literal between 0.0
-/// and 1.0. SQLite rejects anything else at prepare time, including integer
-/// literals (`0`, `1`) and constant expressions (`0.25+0.25`).
-fn validate_likelihood_probability(probability: &Expression) -> Result<(), ExecutorError> {
-    // The two parsers type a float literal differently (`Numeric` from the
-    // standard one, `Double` from the arena one the CLI uses).
-    let value = match probability {
-        Expression::Literal(SqlValue::Numeric(p) | SqlValue::Double(p) | SqlValue::Real(p)) => {
-            Some(*p)
-        }
-        Expression::Literal(SqlValue::Float(p)) => Some(f64::from(*p)),
-        _ => None,
-    };
-    match value {
-        Some(p) if (0.0..=1.0).contains(&p) => Ok(()),
-        _ => Err(ExecutorError::LikelihoodProbability),
-    }
 }
 
 /// Validate a row-value vs row-value comparison pair: arities must match and
@@ -294,12 +274,7 @@ fn walk(expr: &Expression) -> Result<(), ExecutorError> {
             walk(expr)?;
             walk(pattern)
         }
-        Expression::Function { name, args, .. } => {
-            // SQLite checks `likelihood()`'s probability before resolving the
-            // arguments, so it wins over any row-value misuse inside them.
-            if name.canonical() == "likelihood" && args.len() == 2 {
-                validate_likelihood_probability(&args[1])?;
-            }
+        Expression::Function { args, .. } => {
             for arg in args {
                 walk(arg)?;
             }

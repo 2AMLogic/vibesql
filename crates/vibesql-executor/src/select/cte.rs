@@ -684,7 +684,7 @@ where
 /// fixpoint. Shadowing by deeper WITH clauses is respected by the collector,
 /// so a reference to a name redefined in a nested scope does not mark the
 /// outer CTE as needed.
-fn compute_needed_ctes(
+pub(super) fn compute_needed_ctes(
     ctes: &[vibesql_ast::CommonTableExpr],
     root: &vibesql_ast::SelectStmt,
 ) -> Vec<bool> {
@@ -1093,16 +1093,20 @@ fn legacy_cte_schema(
 /// deduplicated out of plain-`*` expansion. Qualified wildcards (`t.*`) keep
 /// ALL of the source's columns, including hidden ones, matching SQLite
 /// (`SELECT b.* FROM a NATURAL JOIN b` returns the join column too).
-struct WildcardColumn {
-    name: String,
-    hidden_for_star: bool,
+pub(super) struct WildcardColumn {
+    pub(super) name: String,
+    pub(super) hidden_for_star: bool,
 }
 
 /// A FROM-clause source resolved for wildcard expansion: the effective
 /// qualifier (alias if present, else table name) and its column names.
-struct WildcardSource {
-    qualifier: String,
-    columns: Vec<WildcardColumn>,
+pub(super) struct WildcardSource {
+    pub(super) qualifier: String,
+    pub(super) columns: Vec<WildcardColumn>,
+    /// Owning schema of a catalog table or view.
+    pub(super) owner: Option<String>,
+    /// Column index for ROWID if exposed, or columns.len() for an implicit rowid.
+    pub(super) rowid_index: Option<usize>,
 }
 
 /// Wrap plain column names as star-visible wildcard columns.
@@ -1116,9 +1120,11 @@ fn visible_columns(names: Vec<String>) -> Vec<WildcardColumn> {
 /// Prefers the view's stored column list (populated at CREATE VIEW time). When
 /// that is absent, derives the names from the view's defining query's SELECT
 /// list (recursively expanding wildcards over its own sources). Returns `None`
-/// when `name` is not a view or its columns cannot be determined statically.
-fn view_column_names(name: &str, database: &vibesql_storage::Database) -> Option<Vec<String>> {
-    let view = database.catalog.get_view(name)?;
+/// when its columns cannot be determined statically.
+fn view_column_names(
+    view: &vibesql_catalog::ViewDefinition,
+    database: &vibesql_storage::Database,
+) -> Option<Vec<String>> {
     if let Some(cols) = &view.columns {
         return Some(cols.clone());
     }
@@ -1177,7 +1183,7 @@ fn expand_wildcard_names(
 ///
 /// Returns `None` when a source cannot be resolved statically; callers fall
 /// back to legacy naming rather than erroring.
-fn collect_from_sources(
+pub(super) fn collect_from_sources(
     from: &vibesql_ast::FromClause,
     database: &vibesql_storage::Database,
     prior_ctes: &HashMap<String, CteResult>,
@@ -1186,21 +1192,32 @@ fn collect_from_sources(
         vibesql_ast::FromClause::Table { name, alias, column_aliases, .. } => {
             // Check prior CTEs first (case-insensitive, matching the
             // resolution convention used elsewhere), then database tables
-            let base_columns: Vec<String> = if let Some((schema, _)) =
+            let (base_columns, owner, rowid_index): (Vec<String>, _, _) = if let Some((schema, _)) =
                 prior_ctes.get(name).or_else(|| {
                     prior_ctes.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
                 }) {
-                schema.columns.iter().map(|c| c.name.clone()).collect()
+                (schema.columns.iter().map(|c| c.name.clone()).collect(), None, None)
             } else if let Some(table) = database.get_table(name) {
-                table.schema.columns.iter().map(|c| c.name.clone()).collect()
-            } else if let Some(cols) = view_column_names(name, database) {
+                let schema = &table.schema;
+                let rowid_index = (!schema.without_rowid && !schema.is_view)
+                    .then(|| schema.rowid_alias_column.unwrap_or(schema.columns.len()));
+                (
+                    schema.columns.iter().map(|c| c.name.clone()).collect(),
+                    database.catalog.resolve_table_schema_name(name),
+                    rowid_index,
+                )
+            } else if let Some(view) = database.catalog.get_view(name) {
                 // A catalog view whose output columns are known statically.
                 // Resolving views from their stored column list (rather than
                 // executing their bodies) is essential to keep deeply nested
                 // views cheap: it lets CREATE VIEW derive columns without the
                 // exponential re-materialization of doubling view nests
                 // (#5394, view3.test).
-                cols
+                let owner = view
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+                (view_column_names(view, database)?, Some(owner), None)
             } else {
                 // Unknown source we cannot resolve statically.
                 return None;
@@ -1214,7 +1231,12 @@ fn collect_from_sources(
             };
 
             let qualifier = alias.clone().unwrap_or_else(|| name.clone());
-            Some(vec![WildcardSource { qualifier, columns: visible_columns(columns) }])
+            Some(vec![WildcardSource {
+                qualifier,
+                columns: visible_columns(columns),
+                owner,
+                rowid_index,
+            }])
         }
         vibesql_ast::FromClause::Join { left, right, natural, using_columns, alias, .. } => {
             // Non-goal: aliased parenthesized NATURAL/USING joins
@@ -1280,6 +1302,8 @@ fn collect_from_sources(
             Some(vec![WildcardSource {
                 qualifier: alias.clone(),
                 columns: visible_columns(columns),
+                owner: None,
+                rowid_index: None,
             }])
         }
         vibesql_ast::FromClause::Values { rows, alias, column_aliases } => {
@@ -1292,6 +1316,8 @@ fn collect_from_sources(
             Some(vec![WildcardSource {
                 qualifier: alias.clone(),
                 columns: visible_columns(columns),
+                owner: None,
+                rowid_index: None,
             }])
         }
         vibesql_ast::FromClause::TableFunction { alias, column_aliases, .. } => {
@@ -1302,6 +1328,8 @@ fn collect_from_sources(
                 (Some(qualifier), Some(aliases)) => Some(vec![WildcardSource {
                     qualifier: qualifier.clone(),
                     columns: visible_columns(aliases.clone()),
+                    owner: None,
+                    rowid_index: None,
                 }]),
                 _ => None,
             }

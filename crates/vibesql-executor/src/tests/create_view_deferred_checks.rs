@@ -8,29 +8,32 @@
 //! against sqlite3.
 
 use vibesql_ast::Statement;
-use vibesql_storage::Database;
+use vibesql_storage::{Database, Row};
 
 use crate::errors::ExecutorError;
 
 const UNMATCHED: &str = "1st ORDER BY term does not match any column in the result set";
+const BAD_PROBABILITY: &str =
+    "second argument to likelihood() must be a constant between 0.0 and 1.0";
 
-fn exec(db: &mut Database, sql: &str) -> Result<(), ExecutorError> {
+fn exec(db: &mut Database, sql: &str) -> Result<Vec<Row>, ExecutorError> {
     run(db, vibesql_parser::Parser::parse_sql(sql).expect("parse"), sql)
 }
 
-fn run(db: &mut Database, stmt: Statement, sql: &str) -> Result<(), ExecutorError> {
+fn run(db: &mut Database, stmt: Statement, sql: &str) -> Result<Vec<Row>, ExecutorError> {
     match stmt {
         Statement::CreateTable(s) => {
-            crate::CreateTableExecutor::execute_with_source(&s, db, Some(sql)).map(|_| ())
+            crate::CreateTableExecutor::execute_with_source(&s, db, Some(sql)).map(|_| vec![])
         }
         Statement::CreateView(mut s) => {
             s.sql_definition = Some(sql.to_string());
-            crate::advanced_objects::execute_create_view(&s, db)
+            crate::advanced_objects::execute_create_view(&s, db).map(|_| vec![])
         }
         Statement::AlterTable(s) => {
-            crate::alter::AlterTableExecutor::execute_with_source(&s, db, Some(sql)).map(|_| ())
+            crate::alter::AlterTableExecutor::execute_with_source(&s, db, Some(sql)).map(|_| vec![])
         }
-        Statement::Select(s) => crate::SelectExecutor::new(db).execute(&s).map(|_| ()),
+        Statement::Insert(s) => crate::InsertExecutor::execute(db, &s).map(|_| vec![]),
+        Statement::Select(s) => crate::SelectExecutor::new(db).execute(&s),
         other => panic!("unexpected statement: {:?}", other),
     }
 }
@@ -45,7 +48,7 @@ fn setup(sqls: &[&str]) -> Database {
 
 fn error_of(db: &mut Database, sql: &str) -> String {
     match exec(db, sql) {
-        Ok(()) => panic!("`{}` unexpectedly succeeded", sql),
+        Ok(_) => panic!("`{}` unexpectedly succeeded", sql),
         Err(e) => e.to_string(),
     }
 }
@@ -62,12 +65,37 @@ fn likelihood_probability_must_be_a_float_literal_in_range() {
     }
     for bad in ["0", "1", "1.5", "-0.5", "0.25+0.25", "'0.5'", "NULL", "(1,2)", "nosuch"] {
         let sql = format!("SELECT likelihood(7, {})", bad);
-        assert_eq!(
-            error_of(&mut db, &sql),
-            "second argument to likelihood() must be a constant between 0.0 and 1.0",
+        assert_eq!(error_of(&mut db, &sql), BAD_PROBABILITY, "{sql}");
+    }
+}
+
+#[test]
+fn likelihood_is_validated_in_every_select_arm_and_clause() {
+    let mut db = setup(&["CREATE TABLE a(b)"]);
+    for sql in [
+        "SELECT 1 UNION ALL SELECT likelihood(7,2)",
+        "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT likelihood(7,2) FROM a",
+        "SELECT 1 LIMIT likelihood(1,2)",
+        "SELECT 1 LIMIT 0 OFFSET likelihood(1,2)",
+        "SELECT 1 FROM a JOIN a AS other ON likelihood(1,2)",
+        "SELECT 1 WHERE 0 AND likelihood(1,2)",
+        "SELECT CASE WHEN 0 THEN (SELECT likelihood(1,2)) END",
+        "WITH c AS (SELECT likelihood(7,2)) SELECT * FROM c LIMIT 0",
+        "VALUES(likelihood(1,2))",
+    ] {
+        assert_eq!(error_of(&mut db, sql), BAD_PROBABILITY, "{sql}");
+        let stmt = vibesql_parser::parse_with_arena_fallback(sql).expect("parse");
+        assert!(
+            matches!(run(&mut db, stmt, sql), Err(ExecutorError::LikelihoodProbability)),
             "{sql}"
         );
     }
+    exec(&mut db, "WITH unused AS (SELECT likelihood(7,2)) SELECT 1").unwrap();
+    let cache = crate::cache::PreparedStatementCache::new(1);
+    assert_eq!(
+        cache.get_or_prepare("SELECT likelihood(7, ?)").unwrap_err().to_string(),
+        BAD_PROBABILITY
+    );
 }
 
 #[test]
@@ -92,6 +120,7 @@ fn alter_reports_unmatched_compound_order_by_term_in_a_view() {
         "SELECT NULL INTERSECT SELECT NULL ORDER BY likelihood(NULL, (d, (SELECT c)))",
         "SELECT NULL AS n UNION SELECT 1 ORDER BY nosuch",
         "SELECT b FROM a UNION SELECT 1 ORDER BY b+1",
+        "SELECT b FROM a UNION SELECT 1 ORDER BY other.b",
     ] {
         let view = format!("CREATE VIEW c AS {}", body);
         let mut db = setup(&["CREATE TABLE a(b)", &view]);
@@ -116,6 +145,11 @@ fn alter_accepts_compound_views_whose_order_by_terms_match() {
         "SELECT b COLLATE nocase COLLATE binary FROM a UNION SELECT 1 ORDER BY b",
         "SELECT 1 UNION SELECT b COLLATE nocase FROM a ORDER BY b",
         "SELECT upper(b) COLLATE nocase FROM a UNION SELECT 1 ORDER BY upper(b)",
+        "SELECT rowid FROM a UNION SELECT 2 ORDER BY oid",
+        "SELECT a.b+1 FROM a UNION SELECT 1 ORDER BY b+1",
+        "SELECT 1 UNION SELECT upper(b) COLLATE nocase FROM a ORDER BY upper(b)",
+        "SELECT abs(b) COLLATE nocase FROM a UNION SELECT 1 ORDER BY abs(b) COLLATE nocase COLLATE binary",
+        "SELECT a.* FROM a UNION SELECT 1 ORDER BY a.b",
     ] {
         let view = format!("CREATE VIEW c AS {}", body);
         let mut db = setup(&["CREATE TABLE a(b)", &view]);
@@ -125,4 +159,38 @@ fn alter_accepts_compound_views_whose_order_by_terms_match() {
         exec(&mut db, "ALTER TABLE a RENAME TO e").unwrap_or_else(|e| panic!("{body}: {e}"));
         exec(&mut db, "SELECT * FROM c").unwrap_or_else(|e| panic!("{body}: {e}"));
     }
+}
+
+#[test]
+fn qualified_compound_order_by_sorts_by_the_bound_source_before_limit() {
+    let mut db = setup(&[
+        "CREATE TABLE a(x)",
+        "CREATE TABLE b(x)",
+        "INSERT INTO a VALUES ('a')",
+        "INSERT INTO b VALUES ('z')",
+    ]);
+    for sql in [
+        "SELECT a.x COLLATE nocase, b.x FROM a,b UNION ALL SELECT 'z','a' ORDER BY b.x LIMIT 1",
+        "SELECT a.x COLLATE nocase, b.x FROM main.a,main.b UNION ALL SELECT 'z','a' ORDER BY main.b.x LIMIT 1",
+        "SELECT a.x COLLATE nocase, q.x FROM main.a,main.b AS q UNION ALL SELECT 'z','a' ORDER BY main.q.x LIMIT 1",
+        "SELECT 'z','a' UNION ALL SELECT a.x COLLATE nocase, b.x FROM a,b ORDER BY b.x LIMIT 1",
+    ] {
+        let rows = exec(&mut db, sql).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values.iter().map(ToString::to_string).collect::<Vec<_>>(), ["z", "a"], "{sql}");
+    }
+}
+
+#[test]
+fn compound_order_by_retains_the_outer_collation_for_sorting() {
+    let mut db = setup(&[
+        "CREATE TABLE a(b)",
+        "INSERT INTO a VALUES ('z')",
+        "CREATE TABLE t(x)",
+        "CREATE VIEW v(n) AS SELECT 'a' UNION ALL SELECT upper(b) COLLATE nocase FROM a \
+         ORDER BY upper(b) COLLATE nocase COLLATE binary",
+    ]);
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    let rows = exec(&mut db, "SELECT n FROM v").unwrap();
+    assert_eq!(rows.iter().map(|row| row.values[0].to_string()).collect::<Vec<_>>(), ["Z", "a"]);
 }

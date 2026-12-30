@@ -1,4 +1,5 @@
 pub mod columnar;
+pub(crate) mod compound_order;
 pub(crate) mod cte;
 mod executor;
 pub(crate) mod filter;
@@ -21,11 +22,11 @@ pub(crate) mod view_reference_guard;
 pub(crate) mod window;
 
 pub use cte::CteResult;
-pub(crate) use executor::validation::indexed_by_reference;
 pub use executor::validation::{
     find_window_function_in_expression, validate_predicate_subquery_arity,
     validate_value_subquery_arity,
 };
+pub(crate) use executor::validation::{indexed_by_reference, validate_likelihood_calls};
 pub(crate) use helpers::coerce_limit_offset_to_i64;
 pub use iterator::{RowIterator, TableScanIterator};
 pub use window::WindowFunctionKey;

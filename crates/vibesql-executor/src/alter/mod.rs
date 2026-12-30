@@ -3,7 +3,6 @@
 mod columns;
 mod constraints;
 mod drop_column_checks;
-pub(crate) use drop_column_checks::strip_collate;
 mod table_options;
 mod validation;
 

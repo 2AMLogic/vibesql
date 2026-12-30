@@ -114,6 +114,23 @@ pub trait ExpressionVisitor {
     /// Visit a named FROM source, including sources in nested SELECTs.
     fn visit_from_table(&mut self, _name: &str) {}
 
+    /// Visit the WITH definitions of a SELECT. A resolver can restrict this
+    /// walk to the definitions reachable from the SELECT.
+    fn visit_select_ctes(&mut self, stmt: &SelectStmt)
+    where
+        Self: Sized,
+    {
+        for cte in stmt.with_clause.iter().flatten() {
+            walk_select(self, &cte.query);
+        }
+    }
+
+    /// Visit SELECT ORDER BY expressions. Compound SELECT resolvers can
+    /// skip these because they bind them as result columns instead.
+    fn should_visit_select_order_by(&self, _stmt: &SelectStmt) -> bool {
+        true
+    }
+
     /// Called before visiting an expression's children (pre-order)
     fn pre_visit_expression(&mut self, _expr: &Expression) -> VisitResult {
         VisitResult::Continue
@@ -961,12 +978,7 @@ pub fn walk_statement<V: StatementVisitor>(visitor: &mut V, stmt: &Statement) {
 
 /// Walk a SELECT statement
 pub fn walk_select<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
-    // Visit CTEs
-    if let Some(ctes) = &stmt.with_clause {
-        for cte in ctes {
-            walk_select(visitor, &cte.query);
-        }
-    }
+    visitor.visit_select_ctes(stmt);
 
     // Visit select items
     for item in &stmt.select_list {
@@ -1014,9 +1026,8 @@ pub fn walk_select<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
         }
     }
 
-    // Visit ORDER BY
-    if let Some(order_by) = &stmt.order_by {
-        for item in order_by {
+    if visitor.should_visit_select_order_by(stmt) {
+        for item in stmt.order_by.iter().flatten() {
             let result = walk_expression(visitor, &item.expr);
             if result.should_stop() {
                 return;
