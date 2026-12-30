@@ -81,28 +81,6 @@ nav-home = Trang chủ
 results-success-zero = Truy vấn thực hiện thành công (0 hàng)
 results-null = NULL
 
-# Help Modal
-help-title = Phím tắt & Trợ giúp
-help-close = Đóng
-help-editor-shortcuts = Phím tắt trình soạn thảo
-help-navigation = Điều hướng
-help-results-actions = Hành động kết quả
-help-tips = Mẹo
-help-shortcut-execute = Chạy truy vấn hiện tại
-help-shortcut-comment = Bật/tắt chú thích dòng
-help-shortcut-indent = Thụt lề vùng chọn
-help-shortcut-show-help = Hiển thị hộp thoại trợ giúp này
-help-shortcut-close-help = Đóng hộp thoại trợ giúp
-help-action-copy = Sao chép vào clipboard
-help-action-copy-desc = Sao chép kết quả dưới dạng giá trị phân cách bằng tab
-help-action-export = Xuất CSV
-help-action-export-desc = Tải kết quả dưới dạng tệp CSV
-help-tip-limit = Kết quả giới hạn 1.000 hàng để tối ưu hiệu năng. Sử dụng LIMIT để tinh chỉnh truy vấn.
-help-tip-time = Thời gian thực thi được hiển thị cùng kết quả truy vấn.
-help-tip-syntax = Trình soạn thảo hỗ trợ tô sáng cú pháp SQL và tự động hoàn thành.
-help-tip-theme = Chuyển đổi giữa chế độ sáng/tối bằng nút chủ đề.
-help-got-it = Đã hiểu!
-
 # Showcase Navigation
 showcase-title = Trình diễn SQL:1999 Core
 showcase-description = Khám phá các tính năng SQL:1999 Core đã triển khai một cách tương tác

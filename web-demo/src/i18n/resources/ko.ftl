@@ -81,28 +81,6 @@ nav-home = 홈
 results-success-zero = 쿼리가 성공적으로 실행되었습니다 (0개 행)
 results-null = NULL
 
-# Help Modal
-help-title = 키보드 단축키 및 도움말
-help-close = 닫기
-help-editor-shortcuts = 편집기 단축키
-help-navigation = 탐색
-help-results-actions = 결과 작업
-help-tips = 팁
-help-shortcut-execute = 현재 쿼리 실행
-help-shortcut-comment = 줄 주석 토글
-help-shortcut-indent = 선택 영역 들여쓰기
-help-shortcut-show-help = 이 도움말 대화 상자 표시
-help-shortcut-close-help = 도움말 대화 상자 닫기
-help-action-copy = 클립보드에 복사
-help-action-copy-desc = 탭으로 구분된 값으로 결과 복사
-help-action-export = CSV 내보내기
-help-action-export-desc = CSV 파일로 결과 다운로드
-help-tip-limit = 성능을 위해 결과는 1,000개 행으로 제한됩니다. LIMIT 절을 사용하여 쿼리를 세분화하세요.
-help-tip-time = 실행 시간이 쿼리 결과와 함께 표시됩니다.
-help-tip-syntax = 편집기는 SQL 구문 강조 및 자동 완성을 지원합니다.
-help-tip-theme = 테마 버튼을 사용하여 라이트/다크 모드 간 전환하세요.
-help-got-it = 알겠습니다!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Core 쇼케이스
 showcase-description = 구현된 SQL:1999 Core 기능을 대화형으로 탐색하세요

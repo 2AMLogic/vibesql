@@ -81,28 +81,6 @@ nav-home = 首页
 results-success-zero = 查询执行成功（0行）
 results-null = 空值
 
-# Help Modal
-help-title = 键盘快捷键和帮助
-help-close = 关闭
-help-editor-shortcuts = 编辑器快捷键
-help-navigation = 导航
-help-results-actions = 结果操作
-help-tips = 提示
-help-shortcut-execute = 执行当前查询
-help-shortcut-comment = 切换行注释
-help-shortcut-indent = 缩进选择
-help-shortcut-show-help = 显示此帮助对话框
-help-shortcut-close-help = 关闭帮助对话框
-help-action-copy = 复制到剪贴板
-help-action-copy-desc = 以制表符分隔值复制结果
-help-action-export = 导出 CSV
-help-action-export-desc = 将结果下载为CSV文件
-help-tip-limit = 出于性能考虑，结果限制为1,000行。使用LIMIT子句优化查询。
-help-tip-time = 执行时间随查询结果一起显示。
-help-tip-syntax = 编辑器支持SQL语法高亮和自动补全。
-help-tip-theme = 使用主题按钮在浅色/深色模式之间切换。
-help-got-it = 明白了！
-
 # Showcase Navigation
 showcase-title = SQL:1999核心展示
 showcase-description = 交互式探索已实现的SQL:1999核心功能
