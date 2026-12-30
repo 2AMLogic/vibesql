@@ -4,8 +4,8 @@
 //! schema: duplicates were accepted and indexed reads returned wrong rows.
 
 use vibesql_executor::{
-    CreateIndexExecutor, CreateTableExecutor, DeleteExecutor, ExecutorError, InsertExecutor,
-    SelectExecutor, UpdateExecutor,
+    BeginTransactionExecutor, CommitExecutor, CreateIndexExecutor, CreateTableExecutor,
+    DeleteExecutor, ExecutorError, InsertExecutor, SelectExecutor, TriggerExecutor, UpdateExecutor,
 };
 use vibesql_parser::Parser;
 use vibesql_storage::Database;
@@ -18,6 +18,13 @@ fn run(db: &mut Database, sql: &str) -> Result<(), ExecutorError> {
         vibesql_ast::Statement::Insert(s) => InsertExecutor::execute(db, &s).map(drop),
         vibesql_ast::Statement::Update(s) => UpdateExecutor::execute(&s, db).map(drop),
         vibesql_ast::Statement::Delete(s) => DeleteExecutor::execute(&s, db).map(drop),
+        vibesql_ast::Statement::CreateTrigger(s) => {
+            TriggerExecutor::create_trigger(db, &s).map(drop)
+        }
+        vibesql_ast::Statement::BeginTransaction(s) => {
+            BeginTransactionExecutor::execute(&s, db).map(drop)
+        }
+        vibesql_ast::Statement::Commit(s) => CommitExecutor::execute(&s, db).map(drop),
         other => panic!("unsupported statement: {other:?}"),
     }
 }
@@ -149,7 +156,6 @@ fn qualified_dml_touches_only_the_target_schema_indexes() {
 }
 
 #[test]
-#[ignore = "#6986: qualified UPDATE writes to the shadowing TEMP table"]
 fn qualified_update_of_a_shadowed_table_writes_the_named_table() {
     let mut db = Database::new();
     run_all(
@@ -305,4 +311,253 @@ fn targeted_do_nothing_matches_the_shadowed_table_index() {
         ],
     );
     assert_eq!(ints(&db, "SELECT x FROM main.o"), [7]);
+}
+
+fn returning(db: &mut Database, sql: &str) -> Vec<SqlValue> {
+    use vibesql_ast::Statement;
+    let result = match Parser::parse_sql(sql).expect(sql) {
+        Statement::Update(s) => UpdateExecutor::execute_returning(&s, db).expect(sql).1,
+        Statement::Delete(s) => DeleteExecutor::execute_returning(&s, db).expect(sql).1,
+        Statement::Insert(s) => InsertExecutor::execute_returning(db, &s).expect(sql).returning,
+        other => panic!("unsupported statement: {other:?}"),
+    };
+    result.expect(sql).rows.into_iter().map(|r| r.values[0].clone()).collect()
+}
+
+#[test]
+fn qualified_dml_returns_and_changes_only_the_target_row() {
+    let schemas = ["main", "aux", "temp"];
+    for (target, schema) in schemas.iter().enumerate() {
+        let mut db = Database::new();
+        db.catalog.attach_database("aux", ":memory:").unwrap();
+        let mut expected = [vec![10], vec![20], vec![30]];
+        for (owner, values) in schemas.iter().zip(&expected) {
+            run_all(
+                &mut db,
+                &[
+                    &format!("CREATE TABLE {owner}.o(k INTEGER PRIMARY KEY, v INTEGER)"),
+                    &format!("CREATE UNIQUE INDEX {owner}.ix ON o(v)"),
+                    &format!("INSERT INTO {owner}.o VALUES(1,{})", values[0]),
+                ],
+            );
+        }
+
+        let initial = expected[target][0];
+        for (statement, new_value) in [
+            (format!("UPDATE {schema}.o SET v=v+1 WHERE k=1"), Some(initial + 1)),
+            (
+                format!("INSERT INTO {schema}.o VALUES(1,51) ON CONFLICT(k) DO UPDATE SET v=o.v+1"),
+                Some(initial + 2),
+            ),
+            (
+                format!(
+                    "INSERT INTO {schema}.o VALUES(3,{}) ON DUPLICATE KEY UPDATE v=52",
+                    initial + 2
+                ),
+                Some(52),
+            ),
+            (format!("INSERT OR REPLACE INTO {schema}.o VALUES(2,52)"), Some(52)),
+            (format!("DELETE FROM {schema}.o WHERE k=2"), None),
+        ] {
+            let old_value = expected[target][0];
+            let sql = format!("{statement} RETURNING v");
+            assert_eq!(
+                returning(&mut db, &sql),
+                [SqlValue::Integer(new_value.unwrap_or(old_value))],
+                "{sql}"
+            );
+            expected[target] = new_value.into_iter().collect();
+            for (owner, values) in schemas.iter().zip(&expected) {
+                assert_eq!(
+                    ints(&db, &format!("SELECT v FROM {owner}.o")),
+                    *values,
+                    "{sql}, {owner}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_replace_uses_only_matching_partial_expression_index_keys() {
+    let mut db = shadowed_tables(
+        "k INTEGER, v INTEGER",
+        &[
+            "CREATE UNIQUE INDEX main.expr ON o(abs(k)) WHERE v > 0",
+            "INSERT INTO main.o VALUES(1,10),(1,0)",
+        ],
+    );
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1,90)"]);
+    assert_eq!(
+        returning(&mut db, "INSERT OR REPLACE INTO main.o VALUES(-1,20) RETURNING v"),
+        [SqlValue::Integer(20)]
+    );
+    assert_eq!(ints(&db, "SELECT v FROM main.o ORDER BY v"), [0, 20]);
+    assert_eq!(ints(&db, "SELECT v FROM temp.o"), [90]);
+}
+
+#[test]
+fn qualified_key_updates_and_deletes_cascade_in_the_target_schema() {
+    for target in ["main", "aux", "temp"] {
+        let mut db = Database::new();
+        db.catalog.attach_database("aux", ":memory:").unwrap();
+        db.set_foreign_keys_enabled(true);
+        for owner in ["main", "aux", "temp"] {
+            run_all(&mut db, &[
+                &format!("CREATE TABLE {owner}.o(k INTEGER PRIMARY KEY)"),
+                &format!("CREATE TABLE {owner}.child(p INTEGER REFERENCES o(k) ON UPDATE CASCADE ON DELETE CASCADE)"),
+                &format!("INSERT INTO {owner}.o VALUES(1)"),
+                &format!("INSERT INTO {owner}.child VALUES(1)"),
+            ]);
+        }
+        for (stmt, expected_key) in [
+            (format!("INSERT INTO {target}.o VALUES(1) ON CONFLICT(k) DO UPDATE SET k=4"), 4),
+            (format!("INSERT INTO {target}.o VALUES(4) ON DUPLICATE KEY UPDATE k=5"), 5),
+            (format!("UPDATE {target}.o SET k=2 WHERE k=5"), 2),
+        ] {
+            run_all(&mut db, &[&stmt]);
+            assert_eq!(
+                ints(&db, &format!("SELECT p FROM {target}.child")),
+                [expected_key],
+                "{stmt}"
+            );
+        }
+        for owner in ["main", "aux", "temp"] {
+            assert_eq!(
+                ints(&db, &format!("SELECT p FROM {owner}.child")),
+                [if target == owner { 2 } else { 1 }]
+            );
+        }
+        run_all(&mut db, &[&format!("INSERT OR REPLACE INTO {target}.o VALUES(2)")]);
+        assert!(ints(&db, &format!("SELECT p FROM {target}.child")).is_empty());
+        run_all(
+            &mut db,
+            &[
+                &format!("INSERT INTO {target}.child VALUES(2)"),
+                &format!("DELETE FROM {target}.o WHERE k=2"),
+            ],
+        );
+        for owner in ["main", "aux", "temp"] {
+            let expected = if target == owner { vec![] } else { vec![1] };
+            assert_eq!(ints(&db, &format!("SELECT p FROM {owner}.child")), expected);
+        }
+    }
+}
+
+#[test]
+fn qualified_dml_fires_only_triggers_bound_to_its_target() {
+    let mut db = Database::new();
+    db.set_recursive_triggers(true);
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE o(k INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TABLE log(v INTEGER)",
+            "CREATE TRIGGER mu AFTER UPDATE ON o BEGIN INSERT INTO log VALUES(NEW.v); END",
+            "CREATE TRIGGER md AFTER DELETE ON o BEGIN INSERT INTO log VALUES(OLD.v); END",
+            "CREATE TEMP TABLE o(k INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TEMP TABLE log(v INTEGER)",
+            "CREATE TEMP TRIGGER tu AFTER UPDATE ON o BEGIN INSERT INTO log VALUES(NEW.v); END",
+            "CREATE TEMP TRIGGER td AFTER DELETE ON o BEGIN INSERT INTO log VALUES(OLD.v); END",
+            "INSERT INTO main.o VALUES(1,10)",
+            "INSERT INTO temp.o VALUES(1,20)",
+            "UPDATE main.o SET v=11 WHERE k=1",
+            "INSERT INTO main.o VALUES(1,30) ON CONFLICT(k) DO UPDATE SET v=12",
+            "INSERT INTO main.o VALUES(1,30) ON DUPLICATE KEY UPDATE v=13",
+            "INSERT OR REPLACE INTO main.o VALUES(1,14)",
+            "DELETE FROM main.o WHERE k=1",
+            "UPDATE temp.o SET v=21 WHERE k=1",
+            "DELETE FROM temp.o WHERE k=1",
+        ],
+    );
+    assert_eq!(ints(&db, "SELECT v FROM main.log"), [11, 12, 13, 13, 14]);
+    assert_eq!(ints(&db, "SELECT v FROM temp.log"), [21, 21]);
+}
+
+#[test]
+fn qualified_upsert_runs_insert_and_update_triggers_and_returns_the_new_image() {
+    let mut db = shadowed_tables("k INTEGER PRIMARY KEY, v INTEGER", &[
+        "INSERT INTO main.o VALUES(1,10)",
+        "CREATE TABLE log(v INTEGER)",
+        "CREATE TRIGGER bi BEFORE INSERT ON o BEGIN INSERT INTO log VALUES(NEW.v); END",
+        "CREATE TRIGGER au AFTER UPDATE ON o WHEN NEW.v < 50 BEGIN UPDATE o SET v=80 WHERE k=NEW.k; END",
+    ]);
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1,20)"]);
+    for arm in ["ON CONFLICT(k) DO UPDATE SET v=12", "ON DUPLICATE KEY UPDATE v=12"] {
+        let sql = format!("INSERT INTO main.o VALUES(1,99) {arm} RETURNING v");
+        assert_eq!(returning(&mut db, &sql), [SqlValue::Integer(12)], "{sql}");
+        assert_eq!(ints(&db, "SELECT v FROM main.o"), [80]);
+        assert_eq!(ints(&db, "SELECT v FROM temp.o"), [20]);
+    }
+    assert_eq!(ints(&db, "SELECT v FROM main.log"), [99, 99]);
+}
+
+#[test]
+fn deferred_fk_recheck_uses_the_original_schema_at_commit() {
+    let mut db = Database::new();
+    db.set_foreign_keys_enabled(true);
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE o(k INTEGER PRIMARY KEY)",
+            "CREATE TABLE child(p INTEGER REFERENCES o(k) DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO main.o VALUES(1)",
+            "INSERT INTO main.child VALUES(1)",
+            "CREATE TEMP TABLE o(k INTEGER PRIMARY KEY)",
+            "CREATE TEMP TABLE child(p INTEGER REFERENCES o(k) DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO temp.o VALUES(1)",
+            "BEGIN",
+            "DELETE FROM main.o WHERE k=1",
+        ],
+    );
+    let error = run(&mut db, "COMMIT").expect_err("main.child is still orphaned");
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+}
+
+#[test]
+fn qualified_update_from_reads_its_target_and_resolves_the_source_independently() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE main.o(k INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TEMP TABLE o(k INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TEMP TABLE src(k INTEGER, delta INTEGER)",
+            "INSERT INTO main.o VALUES(1,10)",
+            "INSERT INTO temp.o VALUES(2,20)",
+            "INSERT INTO src VALUES(1,7)",
+            "UPDATE main.o SET v=o.v+src.delta FROM src WHERE o.k=src.k",
+        ],
+    );
+    assert_eq!(ints(&db, "SELECT v FROM main.o"), [17]);
+    assert_eq!(ints(&db, "SELECT v FROM temp.o"), [20]);
+}
+
+#[test]
+fn qualified_pk_fast_paths_invalidate_the_cached_table_for_all_spellings() {
+    let mut db =
+        shadowed_tables("k INTEGER PRIMARY KEY, v INTEGER", &["INSERT INTO o VALUES(1,10)"]);
+    run_all(&mut db, &["INSERT INTO temp.o VALUES(1,20)"]);
+    db.pre_warm_columnar_cache(&["o", "main.o"]).unwrap();
+    run_all(&mut db, &["UPDATE main.o SET v=9 WHERE k=1", "DELETE FROM temp.o WHERE k=1"]);
+    assert_eq!(ints(&db, "SELECT v FROM main.o"), [9]);
+    assert_eq!(db.get_columnar("o").unwrap().unwrap().row_count(), 0);
+    assert_eq!(db.get_columnar("main.o").unwrap().unwrap().row_count(), 1);
+}
+
+#[test]
+fn replace_select_processes_conflicts_on_the_named_table() {
+    let mut db =
+        shadowed_tables("k INTEGER PRIMARY KEY, v INTEGER", &["INSERT INTO o VALUES(1,10)"]);
+    run_all(
+        &mut db,
+        &[
+            "INSERT INTO temp.o VALUES(1,20)",
+            "CREATE TEMP TABLE src(k INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO src VALUES(1,30)",
+            "INSERT OR REPLACE INTO main.o SELECT * FROM src",
+        ],
+    );
+    assert_eq!(ints(&db, "SELECT v FROM main.o"), [30]);
+    assert_eq!(ints(&db, "SELECT v FROM temp.o"), [20]);
 }

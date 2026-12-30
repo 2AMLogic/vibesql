@@ -34,10 +34,6 @@
 //! does not (upsert1-130). Expression targets carrying a non-BINARY `COLLATE`
 //! are still treated as inexact and never match.
 //!
-//! Known limitations (issue #5269):
-//! - UPDATE triggers do not fire on the upsert update arm (parity with the MySQL-style `ON
-//!   DUPLICATE KEY UPDATE` path).
-//!
 //! Subqueries in SET/WHERE execute with full scope resolution (issue #5279):
 //! names bound by a subquery's own FROM clause win over the upsert scope, and
 //! a FROM item named/aliased `excluded` shadows the pseudo-table. See
@@ -51,8 +47,8 @@ use vibesql_ast::{
 use vibesql_types::SqlValue;
 
 use crate::{
-    errors::ExecutorError, expression_index_maintenance, partial_index_maintenance,
-    partial_index_maintenance::is_predicate_truthy, select::grouping::expressions_equal,
+    errors::ExecutorError, partial_index_maintenance::is_predicate_truthy,
+    select::grouping::expressions_equal,
 };
 
 /// Outcome of per-row clause selection across a statement's ON CONFLICT
@@ -63,8 +59,8 @@ pub enum ClauseDispatch {
     /// A clause fired and resolved to dropping the candidate row: a DO
     /// NOTHING clause, or a DO UPDATE clause whose WHERE was false/NULL.
     SkipRow,
-    /// A DO UPDATE clause fired and updated this physical row id.
-    Updated(usize),
+    /// NEW row image from a successful conflict update.
+    Updated(Box<vibesql_storage::Row>),
     /// The row conflicts, but no clause's target matches the violated
     /// constraint. Carries the SQLite-format UNIQUE violation message; the
     /// caller applies the statement's conflict resolution algorithm
@@ -150,26 +146,17 @@ pub fn dispatch_on_conflict_clauses(
         }
         return match &clause.action {
             OnConflictAction::DoNothing => Ok(ClauseDispatch::SkipRow),
-            OnConflictAction::DoUpdate { assignments, where_clause } => {
-                match handle_on_conflict_update(
-                    db,
-                    table_name,
-                    schema,
-                    row_values,
-                    clause.conflict_target.as_deref(),
-                    clause.target_where.as_ref(),
-                    assignments,
-                    where_clause.as_ref(),
-                    cte_results,
-                )? {
-                    UpsertAction::Updated(row_id) => Ok(ClauseDispatch::Updated(row_id)),
-                    UpsertAction::Skipped => Ok(ClauseDispatch::SkipRow),
-                    // Defensive: the violated-set computation above found a
-                    // conflict on this clause's constraint, so the update arm
-                    // should re-find it; fall back to a normal insert if not.
-                    UpsertAction::NoConflict => Ok(ClauseDispatch::NoConflict),
-                }
-            }
+            OnConflictAction::DoUpdate { assignments, where_clause } => handle_on_conflict_update(
+                db,
+                table_name,
+                schema,
+                row_values,
+                clause.conflict_target.as_deref(),
+                clause.target_where.as_ref(),
+                assignments,
+                where_clause.as_ref(),
+                cte_results,
+            ),
         };
     }
 
@@ -178,20 +165,8 @@ pub fn dispatch_on_conflict_clauses(
     // caller apply the statement-level conflict resolution.
     Ok(ClauseDispatch::UnmatchedConflict(unique_violation_message(
         schema,
-        table_name,
         &candidates[violated[0]],
     )))
-}
-
-/// Outcome of attempting the DO UPDATE arm for one candidate row.
-pub enum UpsertAction {
-    /// A conflicting row was found and updated (physical row id).
-    Updated(usize),
-    /// A conflicting row was found but the DO UPDATE WHERE clause was not
-    /// satisfied: the row is neither inserted nor updated (SQLite semantics).
-    Skipped,
-    /// No conflict on the targeted constraint; caller should insert normally.
-    NoConflict,
 }
 
 /// One key component of a unique constraint/index candidate.
@@ -311,7 +286,7 @@ fn collect_unique_candidates(
         if representable && !parts.is_empty() {
             candidates.push(UniqueCandidate {
                 parts,
-                predicate: meta.where_clause.as_deref().cloned(),
+                predicate: db.index_predicate(&index_name).cloned(),
                 index_name: Some(vibesql_storage::index_display_name(&index_name).to_string()),
             });
         }
@@ -627,13 +602,50 @@ fn find_conflicting_live_row(
     Ok(None)
 }
 
+/// REPLACE deletes every row that conflicts through a unique key or the explicit
+/// rowid. Multiple constraints may identify the same physical row.
+pub(super) fn find_replace_conflicts(
+    db: &vibesql_storage::Database,
+    table_name: &str,
+    schema: &vibesql_catalog::TableSchema,
+    row_values: &[SqlValue],
+    explicit_rowid: Option<u64>,
+) -> Result<Vec<(usize, vibesql_storage::Row)>, ExecutorError> {
+    let table = db
+        .get_table(table_name)
+        .ok_or_else(|| ExecutorError::TableNotFound(table_name.to_string()))?;
+    let evaluator = crate::evaluator::ExpressionEvaluator::new(schema);
+    let new_row = vibesql_storage::Row::new(row_values.to_vec());
+    let keys: Vec<_> = collect_unique_candidates(db, table_name, schema)
+        .into_iter()
+        .filter(|candidate| row_in_candidate(&evaluator, candidate, &new_row))
+        .filter_map(|candidate| {
+            let key = eval_candidate_key(&evaluator, &candidate, &new_row)?;
+            Some((candidate, key))
+        })
+        .collect();
+
+    let mut conflicts = Vec::new();
+    for (index, row) in table.scan_live() {
+        let rowid = row.row_id.unwrap_or((index + 1) as u64);
+        if explicit_rowid == Some(rowid)
+            || keys.iter().any(|(candidate, key)| {
+                row_in_candidate(&evaluator, candidate, row)
+                    && eval_candidate_key(&evaluator, candidate, row).as_ref() == Some(key)
+            })
+        {
+            conflicts.push((index, row.clone()));
+        }
+    }
+    Ok(conflicts)
+}
+
 /// SQLite-format violation message for a unique candidate: qualified column
 /// names for the PRIMARY KEY, table-level UNIQUE constraints, and plain
 /// column indexes (`UNIQUE constraint failed: t.x, t.y`); the index name for
 /// expression indexes (`UNIQUE constraint failed: index 'name'`).
 fn unique_violation_message(
     schema: &vibesql_catalog::TableSchema,
-    table_name: &str,
     candidate: &UniqueCandidate,
 ) -> String {
     let mut cols = Vec::with_capacity(candidate.parts.len());
@@ -641,7 +653,7 @@ fn unique_violation_message(
         match part {
             KeyPart::Column { idx, .. } => {
                 let name = schema.columns.get(*idx).map(|c| c.name.as_str()).unwrap_or("?");
-                cols.push(format!("{}.{}", table_name, name));
+                cols.push(format!("{}.{}", schema.name, name));
             }
             KeyPart::Expr(_) => {
                 // Expression components only occur for unique indexes.
@@ -655,32 +667,15 @@ fn unique_violation_message(
     format!("UNIQUE constraint failed: {}", cols.join(", "))
 }
 
-/// Enforce constraints on the row produced by the DO UPDATE arm — the same
-/// checks a normal UPDATE runs (issue #5836, upsert4 1.x.5):
-///
-/// - NOT NULL and CHECK constraints (per-row, via the shared UPDATE validator);
-/// - PRIMARY KEY / UNIQUE constraints / unique indexes, by scanning live rows directly. The scan
-///   excludes the row being updated (`row_id`) so a SET that leaves a key unchanged never conflicts
-///   with itself. Live-row scanning matches this module's conflict detection and runs BEFORE the
-///   row is written back, so it cannot rely on database-level index data reflecting the new values
-///   yet (index data itself IS kept in sync with the write, per issue #6493).
-///
-/// Errors use SQLite's exact wording, verified against sqlite3:
-/// `UNIQUE constraint failed: t.c` / `NOT NULL constraint failed: t.b` /
-/// `UNIQUE constraint failed: index 'name'` (expression indexes).
-fn validate_do_update_row(
+/// Check the single updated row against all unique candidates, including
+/// expression and partial indexes. The row's old version cannot conflict with itself.
+pub(crate) fn validate_upsert_uniqueness(
     db: &vibesql_storage::Database,
     table_name: &str,
     schema: &vibesql_catalog::TableSchema,
     row_id: usize,
     new_row: &vibesql_storage::Row,
 ) -> Result<(), ExecutorError> {
-    // NOT NULL and CHECK — the per-row half of normal UPDATE validation.
-    crate::update::constraints::ConstraintValidator::new(schema)
-        .with_check_constraints_ignored(db.ignore_check_constraints())
-        .with_dqs_dml_fallback(db.dqs_dml())
-        .validate_row_skip_uniqueness(table_name, new_row)?;
-
     // PRIMARY KEY, UNIQUE constraints, and unique indexes (including
     // expression and partial indexes) — all candidates, not just the
     // conflict target: SQLite aborts the statement when the update arm
@@ -707,7 +702,7 @@ fn validate_do_update_row(
                 == Some(&new_key[..])
             {
                 return Err(ExecutorError::ConstraintViolation(unique_violation_message(
-                    schema, table_name, &candidate,
+                    schema, &candidate,
                 )));
             }
         }
@@ -787,7 +782,7 @@ pub fn handle_on_conflict_update(
     assignments: &[Assignment],
     where_clause: Option<&Expression>,
     cte_results: Option<&std::collections::HashMap<String, crate::select::cte::CteResult>>,
-) -> Result<UpsertAction, ExecutorError> {
+) -> Result<ClauseDispatch, ExecutorError> {
     // Determine which unique constraints/indexes the update arm applies to.
     // SQLite tests the targeted constraint first (upsert1-700 series).
     let all_candidates = collect_unique_candidates(db, table_name, schema);
@@ -807,7 +802,7 @@ pub fn handle_on_conflict_update(
         find_conflicting_live_row(db, table_name, schema, &candidates, row_values)?;
 
     let Some(row_id) = conflicting_row_id else {
-        return Ok(UpsertAction::NoConflict);
+        return Ok(ClauseDispatch::NoConflict);
     };
 
     // Snapshot the existing (conflicting) row before mutation. All SET
@@ -835,7 +830,7 @@ pub fn handle_on_conflict_update(
     // subquery's own FROM clause win inside that subquery (innermost scope
     // first — SQLite semantics). Only `excluded.` references need rewriting,
     // since `excluded` is not a real table.
-    let new_values = {
+    let updates = {
         let mut evaluator = crate::evaluator::ExpressionEvaluator::with_database(schema, db);
         // Make the enclosing INSERT statement's WITH-clause CTEs visible to
         // subqueries in the DO UPDATE SET/WHERE expressions (issue #5359).
@@ -848,12 +843,12 @@ pub fn handle_on_conflict_update(
             let substituted = substitute_excluded_refs(where_expr.clone(), schema, row_values)?;
             let value = evaluator.eval(&substituted, &existing_row)?;
             if !crate::evaluator::operators::is_truthy(&value) {
-                return Ok(UpsertAction::Skipped);
+                return Ok(ClauseDispatch::SkipRow);
             }
         }
 
-        // Apply SET assignments against a copy of the existing row.
-        let mut new_values = existing_row.values.clone();
+        // Evaluate every RHS against the same pre-update row.
+        let mut updates = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let substituted =
                 substitute_excluded_refs(assignment.value.clone(), schema, row_values)?;
@@ -872,7 +867,10 @@ pub fn handle_on_conflict_update(
                 let values =
                     evaluator.eval_row_value(&substituted, &existing_row, col_indices.len())?;
                 for (col_idx, value) in col_indices.into_iter().zip(values) {
-                    new_values[col_idx] = value;
+                    updates.push(Assignment::single(
+                        schema.columns[col_idx].name.clone(),
+                        Expression::Literal(value),
+                    ));
                 }
             } else {
                 let col_idx = schema.get_column_index(&assignment.column).ok_or_else(|| {
@@ -881,53 +879,27 @@ pub fn handle_on_conflict_update(
                         assignment.column
                     ))
                 })?;
-                new_values[col_idx] = evaluator.eval(&substituted, &existing_row)?;
+                let value = evaluator.eval(&substituted, &existing_row)?;
+                updates.push(Assignment::single(
+                    schema.columns[col_idx].name.clone(),
+                    Expression::Literal(value),
+                ));
             }
         }
-        new_values
+        updates
     };
 
-    // Enforce constraints on the updated row BEFORE writing it back: the DO
-    // UPDATE arm runs the same checks as a normal UPDATE, so a SET that
-    // would duplicate a UNIQUE/PK key or null a NOT NULL column aborts the
-    // statement and leaves the table untouched (issue #5836, upsert4 1.x.5-6).
-    let new_row = vibesql_storage::Row::new(new_values);
-    validate_do_update_row(db, table_name, schema, row_id, &new_row)?;
-
-    let table_mut = db
-        .get_table_mut(table_name)
-        .ok_or_else(|| ExecutorError::TableNotFound(table_name.to_string()))?;
-    table_mut
-        .update_row(row_id, new_row.clone())
-        .map_err(|e| ExecutorError::UnsupportedExpression(format!("Storage error: {}", e)))?;
-
-    // Maintain user-defined indexes exactly like a normal UPDATE does (issue
-    // #6493): plain indexes first, then expression and partial indexes (the
-    // same sequence `update/executor.rs` uses for a single-row update). Prior
-    // to this fix, database-level index data was never rebuilt on the DO
-    // UPDATE arm, leaving indexes silently stale after an upsert.
-    db.update_indexes_for_update(table_name, &existing_row, &new_row, row_id, None);
-    expression_index_maintenance::maintain_expression_indexes_for_update(
+    match crate::update::apply_conflict_update(
         db,
         table_name,
-        &existing_row,
-        &new_row,
+        schema,
         row_id,
-    );
-    partial_index_maintenance::maintain_partial_indexes_for_update(
-        db,
-        table_name,
-        &existing_row,
-        &new_row,
-        row_id,
-    );
-
-    // Invalidate the database-level columnar cache since table data changed.
-    // The table-level cache is already invalidated by update_row(); both are
-    // needed because they manage separate caches (see duplicate_key_update).
-    db.invalidate_columnar_cache(table_name);
-
-    Ok(UpsertAction::Updated(row_id))
+        existing_row,
+        updates,
+    )? {
+        Some(row) => Ok(ClauseDispatch::Updated(Box::new(row))),
+        None => Ok(ClauseDispatch::SkipRow),
+    }
 }
 
 /// Rewrites `excluded.col` references in upsert SET/WHERE expressions to
@@ -1015,6 +987,15 @@ impl ExpressionMutVisitor for UpsertColumnSubstituter<'_> {
 
     fn post_visit_expression(&mut self, expr: Expression) -> Expression {
         if self.error.is_some() {
+            return expr;
+        }
+        if let Expression::DuplicateKeyValue { ref column } = expr {
+            if let Some(idx) = self.schema.get_column_index(column) {
+                return Expression::Literal(self.inserted[idx].clone());
+            }
+            self.error = Some(ExecutorError::UnsupportedExpression(format!(
+                "Column '{column}' not found in VALUES() function"
+            )));
             return expr;
         }
         if let Expression::ColumnRef(ref id) = expr {

@@ -246,9 +246,8 @@ impl DeleteExecutor {
             .ok_or_else(|| ExecutorError::TableNotFound(stmt.table_name.clone()))?
             .clone();
 
-        // Use canonical table name from schema for all storage operations
-        // This ensures case-sensitive tables (quoted identifiers) are accessed correctly
-        let table_name = &schema.name;
+        // Retain the target qualifier for row and index lookups.
+        let table_name = table_id.canonical();
 
         // Validate DELETE trigger body statements for scalar-subquery arity at
         // prepare time (#6046, rowvalue.test 28.10). SQLite resolves a trigger's
@@ -299,17 +298,7 @@ impl DeleteExecutor {
                     // Fast check: if this table has no PK, FKs can't reference it
                     let has_pk = schema.get_primary_key_indices().is_some();
                     let has_referencing_fks = has_pk
-                        && database.catalog.list_tables().iter().any(|t| {
-                            database
-                                .catalog
-                                .get_table(t)
-                                .map(|s| {
-                                    s.foreign_keys
-                                        .iter()
-                                        .any(|fk| fk.parent_table.eq_ignore_ascii_case(table_name))
-                                })
-                                .unwrap_or(false)
-                        });
+                        && crate::truncate_validation::is_fk_referenced(database, table_name)?;
 
                     // Also skip fast path if there are expression indexes that need maintenance
                     let has_expression_indexes = database.has_expression_indexes(table_name);
@@ -563,7 +552,7 @@ impl DeleteExecutor {
         // (which registered the table via `IterationGuard`) performs the single
         // compaction once it finishes. A nested DELETE on a *different* table
         // than any ancestor is iterating compacts normally.
-        let defer_compaction = crate::compaction_guard::is_iterating(table_name);
+        let defer_compaction = crate::compaction_guard::is_iterating(&schema.name);
         let deleted_count: usize;
 
         // When a RETURNING expression contains a subquery, that subquery must be
@@ -585,7 +574,7 @@ impl DeleteExecutor {
             // Register this table as under interleaved iteration so nested
             // DELETEs on it (fired by the row triggers below) defer their
             // compaction to the `compact_if_needed` call after this loop.
-            let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+            let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
 
             let mut deleted = 0usize;
             let mut applied_rows: Vec<(usize, vibesql_storage::Row)> = Vec::new();
@@ -724,7 +713,7 @@ impl DeleteExecutor {
             #[cfg(feature = "mvcc_enabled")]
             let mvcc_delete_txn_id = database.transaction_id();
 
-            let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+            let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
 
             let items = stmt.returning.as_deref().expect("returning present");
             let visible_columns = crate::dml_returning::visible_columns(&schema);

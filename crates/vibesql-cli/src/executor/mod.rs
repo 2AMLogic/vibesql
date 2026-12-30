@@ -1796,9 +1796,10 @@ impl SqlExecutor {
     /// empty, freshly-attached schema (the caller creates it via
     /// `Catalog::attach_database` first).
     ///
-    /// Order matters: tables are re-homed first (indexes/views/triggers all
-    /// depend on their target table already existing with its row data),
-    /// then indexes (rebuilt against the live table via
+    /// Order matters: tables are re-homed first, each with its constraint
+    /// indexes (indexes/views/triggers all depend on their target table
+    /// already existing with its row data), then explicit indexes (rebuilt
+    /// against the live table via
     /// `CreateIndexExecutor` — partial-predicate and expression-index bodies
     /// are evaluated fresh rather than transplanted, mirroring
     /// `rebuild_pending_expression_indexes`), then views, then triggers
@@ -1866,6 +1867,7 @@ impl SqlExecutor {
             if let Some(table) = loaded.tables.remove(&src_key) {
                 self.db.tables.insert(format!("{}.{}", schema_name, table_name), table);
             }
+            self.rehome_constraint_indexes(&loaded, schema_name, table_name)?;
             for mut definition in definitions {
                 definition.schema = schema_name.to_owned();
                 self.db.restore_fulltext_index(definition)?;
@@ -2108,6 +2110,51 @@ impl SqlExecutor {
         }
 
         Ok(recovered_lsn)
+    }
+
+    /// Re-home the indexes behind `table_name`'s PRIMARY KEY and UNIQUE
+    /// constraints from `loaded` into the attached `schema_name`.
+    ///
+    /// Writers leave these out of dumps because `CREATE TABLE` implies them,
+    /// but re-homing a table schema does not replay its `CREATE TABLE`
+    /// (#6968). The loaded definitions are copied, rather than regenerated, so
+    /// their names survive (`ALTER TABLE` can change how they are numbered).
+    fn rehome_constraint_indexes(
+        &mut self,
+        loaded: &Database,
+        schema_name: &str,
+        table_name: &str,
+    ) -> anyhow::Result<()> {
+        let mut generated: Vec<_> = loaded
+            .indexes_on_table(vibesql_catalog::DEFAULT_SCHEMA, table_name)
+            .filter(|(index, _)| loaded.is_constraint_generated_index(index))
+            .filter_map(|(index, entry)| Some((index, entry?)))
+            .collect();
+        // `sqlite_master` lists objects in creation order.
+        generated.sort_by_key(|(_, entry)| {
+            loaded
+                .catalog
+                .creation_seq(vibesql_catalog::DEFAULT_SCHEMA, &entry.name)
+                .unwrap_or(u64::MAX)
+        });
+
+        let qualified_table = format!("{}.{}", schema_name, table_name);
+        for (index, entry) in generated {
+            self.db
+                .catalog
+                .add_index(entry.clone().with_schema(schema_name))
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            self.db
+                .create_index_for_table(
+                    index.index_name.clone(),
+                    index.table_name.clone(),
+                    &qualified_table,
+                    index.unique,
+                    index.columns.clone(),
+                )
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
+        Ok(())
     }
 
     /// Execute `DETACH [DATABASE] schema-name` (#6310 Phase 1, #6362 Phase 2).

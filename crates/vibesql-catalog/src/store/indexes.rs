@@ -161,6 +161,19 @@ impl Catalog {
         self.indexes.values().filter(|index| index.table_name == table_name).collect()
     }
 
+    /// Index definitions belonging to the table a DML statement resolved to.
+    pub fn indexes_for_resolved_table<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a IndexMetadata> + 'a {
+        let owner = self.resolve_table_schema_name(name);
+        let table = name.split_once('.').map_or(name, |(_, table)| table);
+        self.indexes.values().filter(move |index| {
+            owner.as_deref().is_some_and(|owner| index.schema.eq_ignore_ascii_case(owner))
+                && index.table_name.eq_ignore_ascii_case(table)
+        })
+    }
+
     /// Get all indexes owned by a specific schema (e.g. `main` or `temp_123`).
     ///
     /// Drives the per-schema split between `sqlite_master` (main objects) and

@@ -521,7 +521,7 @@ impl Database {
         }
 
         // Invalidate columnar cache before dropping
-        self.columnar_cache.invalidate(name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(name));
         self.snapshot_operations_for_mutation();
     }
 
@@ -586,7 +586,10 @@ impl Database {
         // rebuild on the next scan); if it is not resident (or the append can't
         // be applied), `append_rows` leaves the cache consistent. Native
         // columnar tables are never in this cache, so this is a no-op for them.
-        self.columnar_cache.append_rows(table_name, std::slice::from_ref(&row));
+        self.columnar_cache.append_rows(
+            &self.catalog.qualified_table_name(table_name),
+            std::slice::from_ref(&row),
+        );
 
         Ok(())
     }
@@ -670,7 +673,7 @@ impl Database {
         // consuming loop below moves `rows`. No-op when the table is not resident
         // (or native columnar); leaves the cache consistent on an unapplicable
         // append.
-        self.columnar_cache.append_rows(table_name, &rows);
+        self.columnar_cache.append_rows(&self.catalog.qualified_table_name(table_name), &rows);
 
         // Emit WAL entries and broadcast events
         for (row, &row_index) in rows.into_iter().zip(row_indices.iter()) {
@@ -869,7 +872,7 @@ impl Database {
 
         // Update user-defined indexes (pass changed_columns to skip unaffected indexes)
         self.snapshot_operations_for_mutation();
-        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
+        let index_table = self.catalog.qualified_table_name(table_name);
         self.operations.update_indexes_for_update(
             &self.catalog,
             &index_table,
@@ -900,7 +903,7 @@ impl Database {
         });
 
         // Invalidate columnar cache
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
 
         Ok(true)
     }
@@ -958,7 +961,7 @@ impl Database {
 
         // WAL `Update` already emitted by `update_row_selective` (#6892).
 
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
 
         Ok(true)
     }
@@ -983,7 +986,7 @@ impl Database {
         let key = self
             .resolve_table_key_for_write(table_name)
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
-        let (row_index, old_values, display_name) = {
+        let (row_index, old_values) = {
             let table = self
                 .get_table(&key)
                 .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
@@ -991,7 +994,7 @@ impl Database {
             let Some((row_index, row)) = table.scan_live().find(|(_, row)| p(row)) else {
                 return Ok(false);
             };
-            (row_index, row.values.to_vec(), table.schema.name.clone())
+            (row_index, row.values.to_vec())
         };
 
         // Skips session-scoped (temp / ATTACHed) tables itself.
@@ -1000,7 +1003,6 @@ impl Database {
         let table_mut = self.get_table_mut(&key).unwrap();
         table_mut.delete_where(predicate);
 
-        self.columnar_cache.invalidate(&display_name);
         self.columnar_cache.invalidate(&key);
 
         Ok(true)

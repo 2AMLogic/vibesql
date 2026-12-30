@@ -365,10 +365,9 @@ impl Database {
     }
 
     /// The `<owning schema>.<table>` form of a statement's table name, used to
-    /// pick the indexes it reads or maintains. See
-    /// [`owning_table_name`](super::operations::owning_table_name).
+    /// pick the indexes it reads or maintains.
     fn index_table_name<'a>(&self, table_name: &'a str) -> std::borrow::Cow<'a, str> {
-        super::operations::owning_table_name(&self.catalog, table_name)
+        self.catalog.qualified_table_name(table_name)
     }
 
     /// Check if an index exists
@@ -1606,7 +1605,7 @@ impl Database {
         // This must happen before we move ownership of values to WAL
         let phase_start = start.map(|_| Instant::now());
         self.snapshot_operations_for_mutation();
-        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
+        let index_table = self.catalog.qualified_table_name(table_name);
         self.operations.update_indexes_for_delete_with_values(
             &self.catalog,
             &index_table,

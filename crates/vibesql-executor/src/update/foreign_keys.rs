@@ -61,6 +61,7 @@ impl ForeignKeyValidator {
             return Ok(deferred);
         }
 
+        let (_scope, table_name) = crate::foreign_key_check::scope_fk_tables(db, table_name);
         let session_defer = db.defer_foreign_keys();
         let in_txn = db.in_transaction();
 
@@ -203,7 +204,7 @@ impl ForeignKeyValidator {
                     || could_self_heal);
             if should_defer {
                 deferred.push(DeferredFkViolation {
-                    child_table: table_name.to_string(),
+                    child_table: db.catalog.qualified_table_name(table_name).into_owned(),
                     fk_index: fk_idx,
                     child_row: row_values.to_vec(),
                     kind: DeferredFkViolationKind::ChildInsertOrUpdate,
@@ -242,6 +243,8 @@ impl ForeignKeyValidator {
         // every recursive multi-level-cascade call below instead of being
         // rebuilt from a fresh catalog scan at every cascade depth (#6170
         // perf; see `foreign_key_check::ChildFkIndex`).
+        let (_scope, parent_table_name) =
+            crate::foreign_key_check::scope_fk_tables(db, parent_table_name);
         let child_index = build_child_fk_index(db);
         Self::check_no_child_references_impl(
             db,
@@ -772,7 +775,10 @@ impl ForeignKeyValidator {
                             && (session_defer || (fk.is_deferrable && fk.initially_deferred));
                         if should_defer {
                             db.queue_deferred_fk_violation(DeferredFkViolation {
-                                child_table: table_name.clone(),
+                                child_table: db
+                                    .catalog
+                                    .qualified_table_name(&table_name)
+                                    .into_owned(),
                                 fk_index: fk_idx,
                                 child_row: old_row.values.to_vec(),
                                 kind: DeferredFkViolationKind::ChildInsertOrUpdate,
@@ -878,7 +884,7 @@ impl ForeignKeyValidator {
         for (table_name, _fk, fk_idx, matching_rows) in deferred_parent_orphans {
             for (_row_idx, child_row) in matching_rows {
                 db.queue_deferred_fk_violation(DeferredFkViolation {
-                    child_table: table_name.clone(),
+                    child_table: db.catalog.qualified_table_name(&table_name).into_owned(),
                     fk_index: fk_idx,
                     child_row: child_row.values.to_vec(),
                     kind: DeferredFkViolationKind::ChildInsertOrUpdate,

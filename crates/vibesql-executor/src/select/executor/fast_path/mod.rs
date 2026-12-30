@@ -106,6 +106,14 @@ impl SelectExecutor<'_> {
     /// `SimpleFastPath` cached plans. It executes the query and returns just the
     /// rows, leaving column name resolution to the cached plan.
     pub fn execute_fast_path(&self, stmt: &SelectStmt) -> Result<Vec<Row>, ExecutorError> {
+        let stmt = self.bind_qualified_tables(stmt)?;
+        self.execute_fast_path_bound(&stmt)
+    }
+
+    pub(super) fn execute_fast_path_bound(
+        &self,
+        stmt: &SelectStmt,
+    ) -> Result<Vec<Row>, ExecutorError> {
         // Extract table name from FROM clause
         let (table_name, alias) = match &stmt.from {
             Some(vibesql_ast::FromClause::Table { name, alias, .. }) => {

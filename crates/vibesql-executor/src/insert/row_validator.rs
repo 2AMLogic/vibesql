@@ -477,6 +477,8 @@ impl<'a> RowValidator<'a> {
             return Ok(());
         }
 
+        let (_scope, table_name) =
+            crate::foreign_key_check::scope_fk_tables(self.db, self.table_name);
         for (fk_idx, fk_values) in fk_keys.iter().enumerate() {
             let fk = &self.schema.foreign_keys[fk_idx];
 
@@ -488,7 +490,7 @@ impl<'a> RowValidator<'a> {
             // row is NULL (e_fkey-20.*). Neither error is ever deferred:
             // SQLite reports both immediately even with INITIALLY DEFERRED.
             if let Some(err) =
-                crate::foreign_key_check::check_fk_definition_error(self.db, self.table_name, fk)
+                crate::foreign_key_check::check_fk_definition_error(self.db, table_name, fk)
             {
                 return Err(err);
             }
@@ -506,7 +508,7 @@ impl<'a> RowValidator<'a> {
             // (1,NULL),(2,1),(3,2)` with t11.parent REFERENCES t11.x).
             match crate::foreign_key_check::check_fk_row_existence(
                 self.db,
-                self.table_name,
+                table_name,
                 fk,
                 fk_idx,
                 fk_values,
