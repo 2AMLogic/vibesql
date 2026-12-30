@@ -263,7 +263,8 @@ pub fn bump_sequence_after_insert(
             SqlValue::Varchar(arcstr::ArcStr::from(table_display_name)),
             SqlValue::Integer(new_val),
         ];
-        // Columns added by `ALTER TABLE sqlite_sequence` are left NULL.
+        // Snapshots altered by older builds (ALTER is now rejected) may carry
+        // extra columns; leave them NULL.
         if let Some(table) = database.get_table(&seq_table) {
             values.resize(table.schema.columns.len().max(values.len()), SqlValue::Null);
         }

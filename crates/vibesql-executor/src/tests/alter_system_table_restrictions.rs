@@ -89,3 +89,21 @@ fn rename_view_is_rejected_with_view_specific_message() {
     // The failed rename must leave the view and its name untouched.
     assert!(db.catalog.get_view("v1").is_some());
 }
+
+#[test]
+fn alter_sqlite_sequence_is_rejected_and_leaves_it_unchanged() {
+    let mut db = Database::new();
+    exec(&mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)").expect("create");
+    for sql in [
+        "ALTER TABLE sqlite_sequence ADD COLUMN note TEXT DEFAULT 'ready' CHECK(note IS NOT NULL)",
+        "ALTER TABLE sqlite_sequence RENAME TO x",
+        "ALTER TABLE sqlite_sequence RENAME COLUMN seq TO s",
+        "ALTER TABLE sqlite_sequence DROP COLUMN seq",
+        "ALTER TABLE main.sqlite_sequence ADD COLUMN note TEXT",
+    ] {
+        let err = exec(&mut db, sql).unwrap_err().to_string();
+        assert!(err.ends_with("sqlite_sequence may not be altered"), "{sql}: {err}");
+    }
+    let table = db.get_table("main.sqlite_sequence").expect("sqlite_sequence");
+    assert_eq!(table.schema.columns.len(), 2);
+}

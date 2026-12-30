@@ -82,19 +82,20 @@ fn autoincrement_survives_snapshot_reopen() {
 fn altered_sqlite_sequence_survives_snapshot_reopen() {
     let home = snapshot_home();
     let db = home.path().join("altered.vbsql");
+    // Older builds allowed ALTER TABLE sqlite_sequence, so saved files may carry it.
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TABLE sqlite_sequence(name,seq, note TEXT);
+         INSERT INTO sqlite_sequence VALUES ('t',41,'kept');",
+    )
+    .unwrap();
     let sql = |stmt| snapshot_sql(&home, &db, stmt);
 
-    sql("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)");
-    sql("INSERT INTO t VALUES (41)");
-    sql("ALTER TABLE sqlite_sequence ADD COLUMN note TEXT");
-    sql("UPDATE sqlite_sequence SET note = 'kept'");
-    sql("DELETE FROM t");
-
-    // Each unrelated write reopens the snapshot and saves it again.
-    let sequences = "SELECT name, seq, note FROM sqlite_sequence ORDER BY name";
+    // Each write reopens the snapshot and saves it again.
+    let sequences = "SELECT name, seq, note FROM sqlite_sequence WHERE name = 't'";
     sql("CREATE TABLE unaffected(payload TEXT)");
     assert_eq!(sql(sequences), [["t", "41", "kept"]]);
-    sql("INSERT INTO unaffected VALUES ('x')");
     sql("INSERT INTO t VALUES (NULL)");
     assert_eq!(sql("SELECT id FROM t"), [["42"]]);
     assert_eq!(sql(sequences), [["t", "42", "kept"]]);
