@@ -79,6 +79,36 @@ fn autoincrement_survives_snapshot_reopen() {
 }
 
 #[test]
+fn altered_sqlite_sequence_survives_snapshot_reopen() {
+    let home = snapshot_home();
+    let db = home.path().join("altered.vbsql");
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+    sql("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    sql("INSERT INTO t VALUES (41)");
+    sql("ALTER TABLE sqlite_sequence ADD COLUMN note TEXT");
+    sql("UPDATE sqlite_sequence SET note = 'kept'");
+    sql("DELETE FROM t");
+
+    // Each unrelated write reopens the snapshot and saves it again.
+    let sequences = "SELECT name, seq, note FROM sqlite_sequence ORDER BY name";
+    sql("CREATE TABLE unaffected(payload TEXT)");
+    assert_eq!(sql(sequences), [["t", "41", "kept"]]);
+    sql("INSERT INTO unaffected VALUES ('x')");
+    sql("INSERT INTO t VALUES (NULL)");
+    assert_eq!(sql("SELECT id FROM t"), [["42"]]);
+    assert_eq!(sql(sequences), [["t", "42", "kept"]]);
+
+    // A table gaining its first counter row must cope with the extra column.
+    sql("CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    sql("INSERT INTO u VALUES (NULL)");
+    assert_eq!(
+        sql("SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+        [["t", "42"], ["u", "1"]]
+    );
+}
+
+#[test]
 fn existing_autoincrement_dump_restores_explicit_sequence_rows() {
     let home = snapshot_home();
     let db = home.path().join("existing.vbsql");

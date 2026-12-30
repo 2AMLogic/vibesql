@@ -259,14 +259,16 @@ pub fn bump_sequence_after_insert(
             )
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     } else {
+        let mut values = vec![
+            SqlValue::Varchar(arcstr::ArcStr::from(table_display_name)),
+            SqlValue::Integer(new_val),
+        ];
+        // Columns added by `ALTER TABLE sqlite_sequence` are left NULL.
+        if let Some(table) = database.get_table(&seq_table) {
+            values.resize(table.schema.columns.len().max(values.len()), SqlValue::Null);
+        }
         database
-            .insert_row(
-                &seq_table,
-                Row::new(vec![
-                    SqlValue::Varchar(arcstr::ArcStr::from(table_display_name)),
-                    SqlValue::Integer(new_val),
-                ]),
-            )
+            .insert_row(&seq_table, Row::new(values))
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
     }
     Ok(())

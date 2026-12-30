@@ -106,7 +106,7 @@ fn execute_statement_for_load(
                 SchemaExecutor::execute_create_schema(&schema_stmt, db)?;
             }
         }
-        vibesql_ast::Statement::CreateTable(mut create_stmt) => {
+        vibesql_ast::Statement::CreateTable(create_stmt) => {
             let (schema, name) =
                 crate::information_schema::parse_qualified_name(&create_stmt.table_name);
             if crate::autoincrement::is_sqlite_sequence_table(name) {
@@ -121,10 +121,12 @@ fn execute_statement_for_load(
                     saved_sequence_schemas.push(schema.to_owned());
                     // Earlier AUTOINCREMENT tables implicitly created this table
                     // and their live rows may already have bumped its counters.
-                    // The explicit snapshot supersedes those generated rows.
-                    if let Some(table) = db.get_table_mut(&format!("{schema}.{name}")) {
-                        table.clear();
-                        create_stmt.if_not_exists = true;
+                    // Drop it so the saved definition (which ALTER TABLE may
+                    // have changed) and rows are replayed in its place.
+                    let qualified = format!("{schema}.{name}");
+                    if db.get_table(&qualified).is_some() {
+                        db.drop_table(&qualified)
+                            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
                     }
                 }
             }
