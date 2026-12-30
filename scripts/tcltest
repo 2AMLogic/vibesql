@@ -97,6 +97,30 @@ init_results_db() {
     local db="${1:-$RESULTS_DB}"
     mkdir -p "$(dirname "$db")"
 
+    # Detail-table schema, shared by fresh creation and the AUTOINCREMENT
+    # rebuild below so the two cannot drift apart. A new column also has to be
+    # added to the rebuild's INSERT/SELECT list if legacy rows carry it.
+    local detail_columns="
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        file_path TEXT NOT NULL,
+        test_name TEXT NOT NULL,
+        test_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        sql_text TEXT,
+        expected_output TEXT,
+        actual_output TEXT,
+        error_message TEXT,
+        execution_time_ms REAL,
+        line_number INTEGER,
+        FOREIGN KEY (run_id) REFERENCES tcl_test_runs(run_id)
+    "
+    local detail_indexes="
+        CREATE INDEX IF NOT EXISTS idx_tcl_results_run ON tcl_test_results(run_id);
+        CREATE INDEX IF NOT EXISTS idx_tcl_results_file ON tcl_test_results(file_path);
+        CREATE INDEX IF NOT EXISTS idx_tcl_results_status ON tcl_test_results(status);
+    "
+
     # Create the results database if it doesn't exist
     if [ ! -f "$db" ]; then
         print_info "Initializing results database: $db"
@@ -117,25 +141,9 @@ init_results_db() {
                 machine_tag TEXT
             );
 
-            CREATE TABLE IF NOT EXISTS tcl_test_results (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id INTEGER NOT NULL,
-                file_path TEXT NOT NULL,
-                test_name TEXT NOT NULL,
-                test_type TEXT NOT NULL,
-                status TEXT NOT NULL,
-                sql_text TEXT,
-                expected_output TEXT,
-                actual_output TEXT,
-                error_message TEXT,
-                execution_time_ms REAL,
-                line_number INTEGER,
-                FOREIGN KEY (run_id) REFERENCES tcl_test_runs(run_id)
-            );
+            CREATE TABLE IF NOT EXISTS tcl_test_results ($detail_columns);
 
-            CREATE INDEX IF NOT EXISTS idx_tcl_results_run ON tcl_test_results(run_id);
-            CREATE INDEX IF NOT EXISTS idx_tcl_results_file ON tcl_test_results(file_path);
-            CREATE INDEX IF NOT EXISTS idx_tcl_results_status ON tcl_test_results(status);
+            $detail_indexes
         "
     else
         # Check if we need to migrate the schema (add new columns)
@@ -177,21 +185,7 @@ init_results_db() {
         if [ "$has_autoincrement" != "1" ]; then
             print_info "Migrating tcl_test_results to AUTOINCREMENT id..."
             "$VIBESQL_BIN" "$db" -c "
-                CREATE TABLE tcl_test_results_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id INTEGER NOT NULL,
-                    file_path TEXT NOT NULL,
-                    test_name TEXT NOT NULL,
-                    test_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    sql_text TEXT,
-                    expected_output TEXT,
-                    actual_output TEXT,
-                    error_message TEXT,
-                    execution_time_ms REAL,
-                    line_number INTEGER,
-                    FOREIGN KEY (run_id) REFERENCES tcl_test_runs(run_id)
-                );
+                CREATE TABLE tcl_test_results_new ($detail_columns);
                 INSERT INTO tcl_test_results_new (
                     id, run_id, file_path, test_name, test_type, status,
                     sql_text, expected_output, actual_output, error_message,
@@ -204,9 +198,7 @@ init_results_db() {
                 FROM tcl_test_results;
                 DROP TABLE tcl_test_results;
                 ALTER TABLE tcl_test_results_new RENAME TO tcl_test_results;
-                CREATE INDEX IF NOT EXISTS idx_tcl_results_run ON tcl_test_results(run_id);
-                CREATE INDEX IF NOT EXISTS idx_tcl_results_file ON tcl_test_results(file_path);
-                CREATE INDEX IF NOT EXISTS idx_tcl_results_status ON tcl_test_results(status);
+                $detail_indexes
             " 2>/dev/null && print_success "Migrated tcl_test_results to AUTOINCREMENT" \
               || print_warning "tcl_test_results AUTOINCREMENT migration skipped (already migrated or unsupported)"
         fi
