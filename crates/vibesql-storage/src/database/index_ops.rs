@@ -425,24 +425,24 @@ impl Database {
             .map(|meta| {
                 (
                     format!("{}.{}", meta.schema, meta.index_name),
-                    format!("{}.{}", meta.schema, self.index_bare_table_name(meta)),
+                    format!(
+                        "{}.{}",
+                        meta.schema,
+                        self.index_bare_table_name(&meta.schema, &meta.table_name)
+                    ),
                 )
             })
             .collect()
     }
 
-    /// The table of `meta` without its schema qualifier. A stored name that is
-    /// itself a table of the owning schema is kept whole, dots included.
-    pub(crate) fn index_bare_table_name<'a>(
-        &self,
-        meta: &'a super::indexes::IndexMetadata,
-    ) -> &'a str {
-        let name = meta.table_name.as_str();
-        if self.get_table(&format!("{}.{}", meta.schema, name)).is_some() {
+    /// Remove a legacy schema prefix from a stored index table name.
+    /// If the owning schema has a table with the whole name, keep its dots.
+    pub(crate) fn index_bare_table_name<'a>(&self, owner: &str, name: &'a str) -> &'a str {
+        if self.get_table(&format!("{owner}.{name}")).is_some() {
             return name;
         }
         match name.split_once('.') {
-            Some((schema, bare)) if schema.eq_ignore_ascii_case(&meta.schema) => bare,
+            Some((schema, bare)) if schema.eq_ignore_ascii_case(owner) => bare,
             _ => name,
         }
     }

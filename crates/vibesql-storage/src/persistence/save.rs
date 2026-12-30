@@ -15,10 +15,13 @@
 // original database file remains intact.
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
 };
+
+use vibesql_parser::{Keyword, Lexer, Token};
 
 use crate::{Database, SpatialIndexMetadata, StorageError};
 
@@ -166,36 +169,24 @@ impl Database {
                 // `table.schema.name` retains the verbatim name; `table_name`
                 // (from `schema.list_tables()`) is the case-folded key.
                 let original_name = &table.schema.name;
-                // For default schema, use unqualified name in output for cleaner SQL
-                let quoted_output_name = quote_schema_object(schema_name, original_name);
+                // The replay parser flattens qualified names, so an embedded
+                // dot needs an explicit owner even for a table in main.
+                let quoted_output_name =
+                    quote_schema_object(schema_name, original_name, original_name.contains('.'));
                 let schema = &table.schema;
 
-                // Emit the verbatim original CREATE TABLE text when we captured
-                // it (issue #5619), so sqlite_master.sql keeps the user's exact
-                // formatting across a .vbsql save/reload round-trip. The verbatim
-                // text uses the unqualified, originally-spelled table name, so it
-                // is only valid for the default schema; tables in other schemas
-                // fall through to the qualified reconstruction below. The reload
-                // path re-stamps sql_source from this emitted text.
-                if schema_name == vibesql_catalog::DEFAULT_SCHEMA {
-                    if let Some(src) = schema.sql_source.as_deref() {
-                        writeln!(writer, "{};", src.trim_end_matches(';').trim_end()).map_err(
-                            |e| StorageError::NotImplemented(format!("Write error: {}", e)),
-                        )?;
-                        write_table_data(&mut writer, table, schema, &quoted_output_name)?;
-                        writeln!(writer).map_err(|e| {
-                            StorageError::NotImplemented(format!("Write error: {}", e))
-                        })?;
-                        continue;
-                    }
+                // Preserve the captured CREATE TABLE for sqlite_master.sql (#5619).
+                let source = schema
+                    .sql_source
+                    .as_deref()
+                    .filter(|_| schema_name == vibesql_catalog::DEFAULT_SCHEMA)
+                    .and_then(|src| main_dump_ddl(src, Keyword::Table, original_name));
+                if let Some(src) = source {
+                    writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
+                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                } else {
+                    write_create_table_ddl(&mut writer, &quoted_output_name, schema)?;
                 }
-
-                write_create_table_ddl(&mut writer, &quoted_output_name, schema)?;
-
-                // INSERT statements for data (only live/non-deleted rows).
-                // Shared with the verbatim-source path via write_table_data so
-                // both emit identical data (scan_live skips deleted rows and
-                // generated columns are excluded).
                 write_table_data(&mut writer, table, schema, &quoted_output_name)?;
 
                 writeln!(writer)
@@ -218,20 +209,17 @@ impl Database {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
+            let table_name = self.index_bare_table_name(&metadata.schema, &metadata.table_name);
             let catalog_meta = vector.or_else(|| self.index_catalog_entry(metadata));
-            // Emit the verbatim CREATE INDEX text when we captured it (issue
-            // #6734), so sqlite_master.sql keeps the user's exact formatting
-            // across a .vbsql save/reload round-trip — the reload path
-            // re-stamps `sql_source` from this emitted text, mirroring the
-            // CREATE TABLE `sql_source` handling above. The verbatim text names
-            // the table unqualified, so it is only used for main-schema indexes.
-            if owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) {
-                let verbatim = catalog_meta.and_then(|m| m.sql_source.as_deref());
-                if let Some(src) = verbatim {
-                    writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                    continue;
-                }
+            // Preserve the main-schema index's captured SQL (#6734).
+            let source = catalog_meta
+                .and_then(|m| m.sql_source.as_deref())
+                .filter(|_| owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
+                .and_then(|src| main_dump_ddl(src, Keyword::Index, table_name));
+            if let Some(src) = source {
+                writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
+                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                continue;
             }
             // IVFFlat / HNSW indexes share the B-tree index manager but need
             // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
@@ -244,7 +232,7 @@ impl Database {
                     &vector.index_type,
                     owner,
                     &metadata.index_name,
-                    &metadata.table_name,
+                    table_name,
                     column_name,
                 )?;
                 continue;
@@ -271,8 +259,8 @@ impl Database {
             write!(
                 writer,
                 " INDEX {} ON {} (",
-                quote_schema_object(owner, &metadata.index_name),
-                quote_identifier(&metadata.table_name)
+                quote_dump_index_name(owner, &metadata.index_name, table_name),
+                quote_identifier(table_name)
             )
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -815,11 +803,14 @@ impl Database {
                 continue;
             };
 
-            // The output file is standalone (reloaded as an ordinary
-            // database), so table names are always unqualified — the
-            // attachment schema name is not part of the on-disk DDL.
+            // The output file is standalone, so an explicit qualifier uses
+            // main, the owner after reload.
             let original_name = &table_schema.name;
-            let quoted_output_name = quote_identifier(original_name);
+            let quoted_output_name = quote_schema_object(
+                vibesql_catalog::DEFAULT_SCHEMA,
+                original_name,
+                original_name.contains('.'),
+            );
 
             write_create_table_ddl(&mut writer, &quoted_output_name, table_schema)?;
             write_table_data(&mut writer, table, table_schema, &quoted_output_name)?;
@@ -853,6 +844,7 @@ impl Database {
                 continue;
             }
 
+            let table_name = self.index_bare_table_name(&metadata.schema, &metadata.table_name);
             if let (Some(vector), [vibesql_ast::IndexColumn::Column { column_name, .. }]) =
                 (vector, metadata.columns.as_slice())
             {
@@ -861,7 +853,7 @@ impl Database {
                     &vector.index_type,
                     vibesql_catalog::DEFAULT_SCHEMA,
                     &metadata.index_name,
-                    &metadata.table_name,
+                    table_name,
                     column_name,
                 )?;
                 continue;
@@ -876,8 +868,12 @@ impl Database {
             write!(
                 writer,
                 " INDEX {} ON {} (",
-                quote_identifier(&metadata.index_name),
-                quote_identifier(&metadata.table_name)
+                quote_dump_index_name(
+                    vibesql_catalog::DEFAULT_SCHEMA,
+                    &metadata.index_name,
+                    table_name,
+                ),
+                quote_identifier(table_name)
             )
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -919,7 +915,7 @@ impl Database {
             // the wrong WHERE predicate. This also sidesteps the storage
             // `IndexManager`'s schema-prefixed map key (`make_index_key`),
             // which never matches the catalog's bare `index.name`.
-            let qualified_table = format!("{}.{}", schema_name, metadata.table_name);
+            let qualified_table = format!("{schema_name}.{table_name}");
             if let Some(catalog_meta) =
                 self.catalog.get_index(&qualified_table, &metadata.index_name)
             {
@@ -1070,10 +1066,9 @@ fn write_fulltext_index<W: Write>(
     let fields: Vec<_> = meta.columns.iter().map(|c| quote_identifier(c)).collect();
     writeln!(
         writer,
-        "CREATE FULLTEXT INDEX {} ON {}.{} ({});",
+        "CREATE FULLTEXT INDEX {} ON {} ({});",
         quote_identifier(&meta.index_name),
-        quote_identifier(schema),
-        quote_identifier(&meta.table_name),
+        quote_schema_object(schema, &meta.table_name, true),
         fields.join(", ")
     )
     .map_err(|e| StorageError::IoError(e.to_string()))
@@ -1164,7 +1159,7 @@ fn write_special_index<W: Write>(
 ) -> Result<(), StorageError> {
     let sql = index_type
         .special_create_sql(
-            &quote_schema_object(schema, index_name),
+            &quote_dump_index_name(schema, index_name, table_name),
             &quote_identifier(table_name),
             &quote_identifier(column_name),
         )
@@ -1317,12 +1312,49 @@ fn strip_schema_qualifier(sql: &str, schema_name: &str) -> String {
     out
 }
 
-fn quote_schema_object(schema: &str, name: &str) -> String {
-    let name = quote_identifier(name);
-    if schema == vibesql_catalog::DEFAULT_SCHEMA {
-        name
+/// Add the owner when captured main-schema DDL has a bare, dotted table
+/// name. The executor removes this qualifier again when capturing the SQL.
+fn main_dump_ddl<'a>(source: &'a str, kind: Keyword, table_name: &str) -> Option<Cow<'a, str>> {
+    if !table_name.contains('.') {
+        return Some(Cow::Borrowed(source));
+    }
+    let tokens = Lexer::new(source).tokenize_with_spans().ok()?;
+    let kind_index = tokens.iter().position(
+        |(token, _)| matches!(token, Token::Keyword { keyword, .. } if *keyword == kind),
+    )?;
+    let name = &tokens[kind_index + 1..];
+    let name = if matches!(name.first(), Some((Token::Keyword { keyword: Keyword::If, .. }, _))) {
+        name.get(3..)?
     } else {
+        name
+    };
+    let [(_, span), suffix @ ..] = name else { return None };
+    if matches!(suffix.first(), Some((Token::Symbol('.'), _)))
+        || matches!(
+            suffix,
+            [(Token::Keyword { keyword: Keyword::On, .. }, _), _, (Token::Symbol('.'), _), ..]
+        )
+    {
+        // The index name or the table reference already carries a qualifier.
+        return Some(Cow::Borrowed(source));
+    }
+    let mut qualified = source.to_owned();
+    qualified.insert_str(span.start, "main.");
+    Some(Cow::Owned(qualified))
+}
+
+fn quote_dump_index_name(schema: &str, index_name: &str, table_name: &str) -> String {
+    // An explicit index owner makes replay treat its ON target as a bare
+    // table name, including any literal dots.
+    quote_schema_object(schema, index_name, table_name.contains('.'))
+}
+
+fn quote_schema_object(schema: &str, name: &str, qualify_main: bool) -> String {
+    let name = quote_identifier(name);
+    if qualify_main || schema != vibesql_catalog::DEFAULT_SCHEMA {
         format!("{}.{name}", quote_identifier(schema))
+    } else {
+        name
     }
 }
 

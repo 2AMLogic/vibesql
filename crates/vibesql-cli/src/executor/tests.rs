@@ -1881,17 +1881,20 @@ fn fulltext_attachment_rebinds_the_definition_to_the_new_alias() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("docs.vbsql");
     let mut ex = SqlExecutor::new(None).unwrap();
-    ex.execute("CREATE TABLE docs(title TEXT)").unwrap();
+    ex.execute(r#"CREATE TABLE main."aux.docs"(title TEXT)"#).unwrap();
     ex.execute(&format!("ATTACH '{}' AS aux", file.display())).unwrap();
-    ex.execute("CREATE TABLE aux.docs(body TEXT)").unwrap();
-    ex.execute("INSERT INTO aux.docs VALUES ('pear')").unwrap();
-    ex.db.create_fulltext_index("search", "aux.docs", &["body"]).unwrap();
+    ex.execute(r#"CREATE TABLE aux."aux.docs"(body TEXT UNIQUE)"#).unwrap();
+    ex.execute(r#"INSERT INTO aux."aux.docs" VALUES ('pear')"#).unwrap();
+    ex.db.create_fulltext_index("search", "aux.aux.docs", &["body"]).unwrap();
     ex.execute("DETACH aux").unwrap();
     ex.execute(&format!("ATTACH '{}' AS library", file.display())).unwrap();
     let lookup = ex.db.lookup_fulltext_index("library.search").unwrap();
     assert_eq!(lookup.metadata().schema, "library");
+    assert_eq!(lookup.metadata().table_name, "aux.docs");
     assert_eq!(lookup.index().doc_freq("pear"), 1);
     assert!(ex.db.get_fulltext_index_metadata("main.search").is_none());
+    let error = ex.execute(r#"INSERT INTO library."aux.docs" VALUES ('pear')"#).unwrap_err();
+    assert!(error.to_string().contains("UNIQUE constraint failed"), "{error}");
 }
 
 #[test]

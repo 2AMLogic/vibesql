@@ -55,11 +55,13 @@ pub(crate) fn is_fk_referenced(
 ) -> Result<bool, ExecutorError> {
     let (_scope, parent_table_name) =
         crate::foreign_key_check::scope_fk_tables(database, parent_table_name);
-    // Scan all tables to find foreign keys that reference this table
+    let scope = database.catalog.unqualified_resolution_restricted_to();
+    let owner = scope.as_deref().unwrap_or_else(|| database.catalog.get_current_schema());
+    // Catalog enumeration returns literal names within this owner.
     for table_name in crate::foreign_key_check::fk_tables(database) {
         let child_schema = database
             .catalog
-            .get_table(&table_name)
+            .get_table(&format!("{owner}.{table_name}"))
             .ok_or_else(|| ExecutorError::TableNotFound(table_name.clone()))?;
 
         for fk in &child_schema.foreign_keys {

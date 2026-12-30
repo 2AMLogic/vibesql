@@ -180,7 +180,7 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
         // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
         // v22+: encoded like the table records above.
-        let table = db.index_bare_table_name(metadata);
+        let table = db.index_bare_table_name(&metadata.schema, &metadata.table_name);
         if metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.') {
             write_string(writer, &format!("{}.{table}", metadata.schema))?;
         } else {

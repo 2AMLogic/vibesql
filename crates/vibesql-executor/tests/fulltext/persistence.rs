@@ -2,7 +2,12 @@
 
 use std::path::Path;
 
-use vibesql_executor::{load_sql_dump, rebuild_pending_expression_indexes};
+use vibesql_ast::{Statement, TruncateTableStmt};
+use vibesql_executor::{
+    load_sql_dump, rebuild_pending_expression_indexes, CreateIndexExecutor, CreateTableExecutor,
+    TruncateTableExecutor,
+};
+use vibesql_parser::Parser;
 use vibesql_storage::{
     database::indexes::{
         fulltext::{Bm25Params, FulltextQuery},
@@ -270,6 +275,39 @@ fn committed_full_table_clears_are_logged() {
 }
 
 #[test]
+fn wal_clear_preserves_index_owners_when_table_names_contain_dots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = logged_db(dir.path());
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, r#"CREATE TABLE main."archive.docs"(body TEXT)"#);
+    ok(&mut db, "CREATE INDEX by_body ON docs(body)");
+    ok(&mut db, r#"CREATE INDEX dotted ON main."archive.docs"(body)"#);
+    db.create_fulltext_index("search", "main.archive.docs", &["body"]).unwrap();
+    ok(&mut db, "INSERT INTO docs VALUES ('keep')");
+    ok(&mut db, r#"INSERT INTO main."archive.docs" VALUES ('pear')"#);
+    TruncateTableExecutor::execute(
+        &TruncateTableStmt {
+            table_names: vec!["main.archive.docs".into()],
+            if_exists: false,
+            cascade: None,
+        },
+        &mut db,
+    )
+    .unwrap();
+
+    let loaded = reopen(&db, dir.path());
+    assert_index(&loaded, "main", "search", "archive.docs", &["body"]);
+    assert_eq!(loaded.lookup_fulltext_index("main.search").unwrap().index().doc_freq("pear"), 0);
+    for (name, table, rows) in [("by_body", "docs", 1), ("dotted", "archive.docs", 0)] {
+        assert_eq!(loaded.get_index(name).unwrap().table_name, table);
+        let Some(IndexData::InMemory { data }) = loaded.get_index_data(name) else {
+            panic!("{name} has no in-memory body");
+        };
+        assert_eq!(data.len(), rows);
+    }
+}
+
+#[test]
 fn direct_delete_replays_in_its_own_schema() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = logged_db(dir.path());
@@ -298,32 +336,83 @@ fn snapshots_keep_index_owners_and_dotted_table_names() {
     ok(&mut db, "CREATE INDEX archive.by_body ON docs(body)");
     ok(&mut db, "CREATE INDEX archive.by_id ON docs(id) WHERE id > 0");
     ok(&mut db, r#"CREATE TABLE main."archive.docs"(body TEXT)"#);
+    ok(&mut db, r#"INSERT INTO main."archive.docs" VALUES ('pear')"#);
     ok(&mut db, r#"CREATE INDEX dotted ON main."archive.docs"(body)"#);
+    let columns = db.get_index("dotted").unwrap().columns.clone();
+    db.create_index("direct_dotted".into(), "main.archive.docs".into(), false, columns).unwrap();
     db.create_fulltext_index("Search", "main.archive.docs", &["body"]).unwrap();
 
-    // Not `snapshots()`: SQL replay reads a quoted dotted name as qualified.
-    let (binary, json) = (dir.path().join("db.vbsql"), dir.path().join("db.json"));
-    db.save_binary(&binary).unwrap();
-    db.save_json(&json).unwrap();
-    for mut loaded in [Database::load_binary(&binary).unwrap(), Database::load_json(json).unwrap()]
-    {
+    for mut loaded in snapshots(&db, dir.path()) {
         assert!(rebuild_pending_expression_indexes(&mut loaded).unwrap().is_empty());
         for name in ["main.by_body", "archive.by_body"] {
             let (owner, bare) = name.split_once('.').unwrap();
             let index = loaded.get_index(name).unwrap();
             assert_eq!((index.schema.as_str(), index.index_name.as_str()), (owner, bare));
         }
-        assert_eq!(loaded.get_index("dotted").unwrap().table_name, "archive.docs");
+        for name in ["dotted", "direct_dotted"] {
+            assert_eq!(loaded.get_index(name).unwrap().table_name, "archive.docs");
+        }
         assert_index(&loaded, "main", "Search", "archive.docs", &["body"]);
+        assert_eq!(
+            loaded.lookup_fulltext_index("main.Search").unwrap().index().doc_freq("pear"),
+            1
+        );
+
+        let Some(IndexData::InMemory { data }) = loaded.get_index_data("archive.by_id") else {
+            panic!("archive.by_id has no in-memory body");
+        };
+        let keys: Vec<_> = data.keys().map(|k| &k[0]).collect();
+        assert!(
+            matches!(keys.as_slice(), [SqlValue::Integer(20)] | [SqlValue::Double(20.0)]),
+            "{keys:?}"
+        );
     }
-    let mut loaded = Database::load_binary(binary).unwrap();
-    rebuild_pending_expression_indexes(&mut loaded).unwrap();
-    let Some(IndexData::InMemory { data }) = loaded.get_index_data("archive.by_id") else {
-        panic!("archive.by_id has no in-memory body");
+}
+
+#[test]
+fn sql_dump_preserves_captured_ddl_for_dotted_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = dir.path().join("db.sql");
+    let mut db = Database::new();
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE archive.docs(body TEXT)");
+    let table_sql =
+        r#"CREATE TABLE IF NOT EXISTS main."archive.docs" ( body TEXT PRIMARY KEY ) WITHOUT ROWID"#;
+    let Statement::CreateTable(table) = Parser::parse_sql(table_sql).unwrap() else {
+        panic!("expected CREATE TABLE");
     };
-    let keys: Vec<_> = data.keys().map(|k| format!("{:?}", k[0])).collect();
-    assert_eq!(keys.len(), 1);
-    assert!(keys[0].contains("20"), "{keys:?}");
+    CreateTableExecutor::execute_with_source(&table, &mut db, Some(table_sql)).unwrap();
+    for index_sql in [
+        r#"CREATE INDEX main.dotted ON "archive.docs" ( body )"#,
+        r#"CREATE INDEX qualified ON main."archive.docs" ( body )"#,
+    ] {
+        let Statement::CreateIndex(index) = Parser::parse_sql(index_sql).unwrap() else {
+            panic!("expected CREATE INDEX");
+        };
+        CreateIndexExecutor::execute_with_source(&index, &mut db, Some(index_sql)).unwrap();
+    }
+    ok(&mut db, r#"INSERT INTO main."archive.docs" VALUES ('pear')"#);
+    db.create_fulltext_index("search", "main.archive.docs", &["body"]).unwrap();
+
+    for _ in 0..2 {
+        db.save_sql_dump(&dump).unwrap();
+        db = load_sql_dump(&dump).unwrap();
+        let table = db.get_table("main.archive.docs").unwrap();
+        assert_eq!(
+            table.schema.sql_source.as_deref(),
+            Some(
+                r#"CREATE TABLE IF NOT EXISTS "archive.docs" ( body TEXT PRIMARY KEY ) WITHOUT ROWID"#
+            )
+        );
+        for (name, sql) in [
+            ("dotted", r#"CREATE INDEX dotted ON "archive.docs" ( body )"#),
+            ("qualified", r#"CREATE INDEX qualified ON main."archive.docs" ( body )"#),
+        ] {
+            let index = db.catalog.get_index("main.archive.docs", name).unwrap();
+            assert_eq!(index.sql_source.as_deref(), Some(sql));
+        }
+        assert_eq!(db.lookup_fulltext_index("main.search").unwrap().index().doc_freq("pear"), 1);
+    }
 }
 
 #[test]

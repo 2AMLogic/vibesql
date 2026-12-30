@@ -333,18 +333,17 @@ impl Database {
     fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
         let mut images = Vec::new();
         for meta in self.persistable_btree_indexes() {
-            if !meta.matches_table(table_name) {
+            let bare_table = self.index_bare_table_name(&meta.schema, &meta.table_name);
+            let qualified = format!("{}.{bare_table}", meta.schema);
+            if !qualified.eq_ignore_ascii_case(table_name) {
                 continue;
             }
             let catalog_meta = self.index_catalog_entry(meta);
-            let bare_table =
-                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
-            let qualified = format!("{}.{}", meta.schema, bare_table);
             images.push(crate::wal::WalIndexImage {
                 index_name: meta.index_name.clone(),
                 is_unique: meta.unique,
                 definition: WalIndexDefinition {
-                    table_name: meta.table_name.clone(),
+                    table_name: bare_table.to_owned(),
                     qualified_table_name: qualified,
                     schema: meta.schema.clone(),
                     columns: meta.columns.clone(),
@@ -363,8 +362,7 @@ impl Database {
         };
         let ast_metric = crate::wal::recovery::ast_metric;
         for meta in self.catalog.get_schema_indexes(&table_schema) {
-            let meta_table =
-                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
+            let meta_table = self.index_bare_table_name(&meta.schema, &meta.table_name);
             if !meta_table.eq_ignore_ascii_case(bare_table) {
                 continue;
             }
@@ -388,8 +386,8 @@ impl Database {
                 index_name: meta.name.clone(),
                 is_unique: false,
                 definition: WalIndexDefinition {
-                    table_name: meta.table_name.clone(),
-                    qualified_table_name: format!("{}.{}", table_schema, bare_table),
+                    table_name: bare_table.to_owned(),
+                    qualified_table_name: table_name.to_owned(),
                     schema: meta.schema.clone(),
                     columns: vec![vibesql_ast::IndexColumn::new_column(
                         column_name.to_string(),
@@ -540,7 +538,7 @@ impl Database {
         {
             return false;
         }
-        let bare = index.table_name.rsplit('.').next().unwrap_or(&index.table_name);
+        let bare = self.index_bare_table_name(&index.schema, &index.table_name);
         let table = self.catalog.get_table(&format!("{}.{}", index.schema, bare));
         table
             .filter(|table| table.without_rowid)

@@ -1649,28 +1649,20 @@ fn replay_table_index_images(
     table_name: &str,
     images: Vec<crate::wal::WalIndexImage>,
 ) -> Result<(), StorageError> {
+    let qualified_table = db.catalog.qualified_table_name(table_name);
+    let (table_schema, bare_table) = qualified_table
+        .split_once('.')
+        .unwrap_or((vibesql_catalog::DEFAULT_SCHEMA, qualified_table.as_ref()));
     for image in &images {
         if image.definition.kind == WalIndexKind::Fulltext
-            && !image.definition.qualified_table_name.eq_ignore_ascii_case(table_name)
+            && !image.definition.qualified_table_name.eq_ignore_ascii_case(&qualified_table)
         {
             return Err(StorageError::IoError(format!(
                 "WAL full-text index '{}' does not belong to table image '{}'",
-                image.index_name, table_name
+                image.index_name, qualified_table
             )));
         }
     }
-    let bare = |t: &str| t.rsplit_once('.').map_or(t, |(_, b)| b).to_string();
-    let (image_schema, image_table) = images
-        .first()
-        .map(|i| (i.definition.schema.clone(), bare(&i.definition.table_name)))
-        .unwrap_or_else(|| {
-            let (s, t) = table_name.split_once('.').unwrap_or(("main", table_name));
-            (s.to_string(), t.to_string())
-        });
-    let image_names: Vec<(String, String)> = images
-        .iter()
-        .map(|i| (i.definition.schema.to_lowercase(), i.index_name.to_lowercase()))
-        .collect();
 
     // Everything replay currently holds that the image supersedes:
     // - every index (any kind) on this table, and
@@ -1688,25 +1680,25 @@ fn replay_table_index_images(
         }
     };
     let supersedes = |name: &str, schema: &str, table: &str| {
-        (schema.eq_ignore_ascii_case(&image_schema)
-            && bare(table).eq_ignore_ascii_case(&image_table))
-            || image_names
-                .iter()
-                .any(|(s, n)| s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name))
+        (schema.eq_ignore_ascii_case(table_schema) && table.eq_ignore_ascii_case(bare_table))
+            || images.iter().any(|image| {
+                image.definition.schema.eq_ignore_ascii_case(schema)
+                    && image.index_name.eq_ignore_ascii_case(name)
+            })
     };
     for meta in db.iter_index_metadata() {
-        if meta.matches_table(table_name)
-            || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
-        {
-            note(&meta.index_name, &meta.schema, &meta.table_name);
+        let table = db.index_bare_table_name(&meta.schema, &meta.table_name);
+        if supersedes(&meta.index_name, &meta.schema, table) {
+            note(&meta.index_name, &meta.schema, table);
         }
     }
     for meta in db.list_fulltext_indexes_for_table(table_name) {
         note(&meta.index_name, &meta.schema, &meta.table_name);
     }
     for meta in db.catalog.list_all_indexes() {
-        if supersedes(&meta.name, &meta.schema, &meta.table_name) {
-            note(&meta.name, &meta.schema, &meta.table_name);
+        let table = db.index_bare_table_name(&meta.schema, &meta.table_name);
+        if supersedes(&meta.name, &meta.schema, table) {
+            note(&meta.name, &meta.schema, table);
         }
     }
     for (name, owner) in &existing {
