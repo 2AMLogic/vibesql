@@ -24,6 +24,16 @@ impl InsertExecutor {
         db: &mut vibesql_storage::Database,
         stmt: &vibesql_ast::InsertStmt,
     ) -> Result<usize, ExecutorError> {
+        Self::execute_preserving_sequences(db, stmt, &[])
+    }
+
+    /// During SQL dump replay, schemas with an explicit sqlite_sequence table
+    /// get their high-water marks from its saved rows.
+    pub(crate) fn execute_preserving_sequences(
+        db: &mut vibesql_storage::Database,
+        stmt: &vibesql_ast::InsertStmt,
+        saved_sequence_schemas: &[String],
+    ) -> Result<usize, ExecutorError> {
         // Wrap the top-level statement in SQLite's per-variant RAISE scope
         // handling (#5417): inside an explicit transaction, RAISE(ABORT) undoes
         // just this statement, RAISE(FAIL) keeps its partial changes, and
@@ -33,7 +43,7 @@ impl InsertExecutor {
             db,
             may_fire,
             stmt.conflict_clause,
-            |db| execution::execute_insert(db, stmt),
+            |db| execution::execute_insert(db, stmt, saved_sequence_schemas),
         )
     }
 

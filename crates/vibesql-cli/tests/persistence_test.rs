@@ -29,13 +29,74 @@ fn snapshot_home() -> TempDir {
     home
 }
 
+fn snapshot_command(home: &TempDir, db: &Path, sql: &str) -> Command {
+    let mut command = Command::new(vibesql_binary());
+    command.arg("--database").arg(db).args(["-c", sql]).env("HOME", home.path());
+    command
+}
+
 /// Run `vibesql -c <sql>` against `db` in snapshot (wal = false) mode.
 fn run_snapshot(home: &TempDir, db: &str, sql: &str) -> std::process::Output {
-    Command::new(vibesql_binary())
-        .args(["--database", db, "-c", sql])
-        .env("HOME", home.path())
-        .output()
-        .expect("Failed to execute command")
+    snapshot_command(home, Path::new(db), sql).output().expect("Failed to execute command")
+}
+
+/// Each call opens the saved snapshot in a fresh CLI process.
+fn snapshot_sql(home: &TempDir, db: &Path, sql: &str) -> Vec<Vec<String>> {
+    let out = snapshot_command(home, db, sql).args(["--format", "raw"]).output().unwrap();
+    assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .split_terminator('\x1e')
+        .map(|row| row.split('\x1f').map(str::to_owned).collect())
+        .collect()
+}
+
+#[test]
+fn autoincrement_survives_snapshot_reopen() {
+    let home = snapshot_home();
+    let db = home.path().join("rows.vbsql");
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+    sql("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    assert_eq!(sql("SELECT COUNT(*) FROM t"), [["0"]]);
+    assert!(sql("SELECT * FROM sqlite_sequence").is_empty());
+
+    sql("INSERT INTO t VALUES (NULL), (NULL), (NULL)");
+    sql("DELETE FROM t WHERE id = 3");
+    assert_eq!(sql("SELECT name, seq FROM sqlite_sequence"), [["t", "3"]]);
+
+    // A second table is emitted after sqlite_sequence in the same dump.
+    sql("CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    sql("INSERT INTO u VALUES (20), (30)");
+    sql("DELETE FROM u WHERE id = 30");
+    let sequences = "SELECT name, seq FROM sqlite_sequence ORDER BY name";
+    assert_eq!(sql(sequences), [["t", "3"], ["u", "30"]]);
+    sql("INSERT INTO t VALUES (NULL)");
+    sql("INSERT INTO u VALUES (NULL)");
+    assert_eq!(sql("SELECT id FROM t ORDER BY id"), [["1"], ["2"], ["4"]]);
+    assert_eq!(sql("SELECT id FROM u ORDER BY id"), [["20"], ["31"]]);
+    assert_eq!(sql(sequences), [["t", "4"], ["u", "31"]]);
+}
+
+#[test]
+fn existing_autoincrement_dump_restores_explicit_sequence_rows() {
+    let home = snapshot_home();
+    let db = home.path().join("existing.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO t VALUES (2);
+         CREATE TABLE sqlite_sequence(name,seq);
+         INSERT INTO sqlite_sequence VALUES ('t',3);
+         CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO u VALUES (10);",
+    )
+    .unwrap();
+
+    // u's sequence row was manually deleted before saving. Restoring its live
+    // row must preserve that absence just as it preserves t's saved high-water mark.
+    assert_eq!(snapshot_sql(&home, &db, "SELECT name, seq FROM sqlite_sequence"), [["t", "3"]]);
+    assert_eq!(snapshot_sql(&home, &db, "SELECT id FROM u"), [["10"]]);
 }
 
 /// Remove a database file and any WAL sibling files that a prior (WAL-enabled)

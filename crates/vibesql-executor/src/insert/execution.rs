@@ -28,8 +28,10 @@ pub struct InsertOutcome {
 pub fn execute_insert(
     db: &mut vibesql_storage::Database,
     stmt: &vibesql_ast::InsertStmt,
+    saved_sequence_schemas: &[String],
 ) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, None, None).map(|outcome| outcome.affected_rows)
+    execute_insert_internal(db, stmt, None, None, saved_sequence_schemas)
+        .map(|outcome| outcome.affected_rows)
 }
 
 /// Execute an INSERT statement, capturing RETURNING rows (SQLite 3.35.0+)
@@ -45,7 +47,7 @@ pub fn execute_insert_returning(
     db: &mut vibesql_storage::Database,
     stmt: &vibesql_ast::InsertStmt,
 ) -> Result<InsertOutcome, ExecutorError> {
-    execute_insert_internal(db, stmt, None, None)
+    execute_insert_internal(db, stmt, None, None, &[])
 }
 
 /// Execute an INSERT statement with procedural context
@@ -55,7 +57,7 @@ pub fn execute_insert_with_procedural_context(
     stmt: &vibesql_ast::InsertStmt,
     procedural_context: &crate::procedural::ExecutionContext,
 ) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, Some(procedural_context), None)
+    execute_insert_internal(db, stmt, Some(procedural_context), None, &[])
         .map(|outcome| outcome.affected_rows)
 }
 
@@ -67,7 +69,7 @@ pub fn execute_insert_with_trigger_context(
     stmt: &vibesql_ast::InsertStmt,
     trigger_context: &crate::trigger_execution::TriggerContext,
 ) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, None, Some(trigger_context))
+    execute_insert_internal(db, stmt, None, Some(trigger_context), &[])
         .map(|outcome| outcome.affected_rows)
 }
 
@@ -301,6 +303,7 @@ fn execute_insert_internal(
     stmt: &vibesql_ast::InsertStmt,
     procedural_context: Option<&crate::procedural::ExecutionContext>,
     trigger_context: Option<&crate::trigger_execution::TriggerContext>,
+    saved_sequence_schemas: &[String],
 ) -> Result<InsertOutcome, ExecutorError> {
     // Build full table name for error messages and privilege checks
     let full_table_name = match &stmt.schema_name {
@@ -1895,7 +1898,11 @@ fn execute_insert_internal(
     // (including the assertion-rollback path above), so a statement that
     // ultimately errors out never reaches it — matching sqlite3's
     // whole-statement rollback of the bookkeeping too.
-    if schema.is_autoincrement {
+    if schema.is_autoincrement
+        && !saved_sequence_schemas
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(&autoinc_owner_schema))
+    {
         crate::autoincrement::bump_sequence_after_insert(
             db,
             &schema.name,
