@@ -16,20 +16,14 @@ Pytest collects these files (configured in the root `pyproject.toml` under
 
 | File | Covers | Needs `vibesql` bindings? |
 |------|--------|---------------------------|
-| `test_generate_punchlist.py` | Storing SQLLogicTest results in VibeSQL, SQL dump export/import | **Yes** |
 | `test_process_test_results.py` | Test-result processing helpers | No |
+| `test_results_schema_bindings.py` | Loading the SQLLogicTest results schema, querying results, and saving and loading binary snapshots | **Yes** |
 | `test_tcl_parser.py` | Static TCL test-file parser | No |
 | `test_tcl_triage.py` | TCL failure triage helpers | No |
 
 > **Naming caveat:** `test_results_config.py` matches the `test_*.py` glob but
 > is a shared **config module** imported by other scripts, not a test file. It
 > is explicitly excluded from collection in `pyproject.toml` — keep it that way.
-
-> **Known bug:** two `test_generate_punchlist.py` tests are marked
-> `@unittest.expectedFailure` pending #6359 (the bindings' statement cache
-> replays the first execution's parameters for repeated parameterized SQL).
-> They will report *unexpected success* once #6359 is fixed — remove the
-> decorators then.
 
 ### Running the suite
 
