@@ -6,7 +6,9 @@ use std::{
 };
 
 use vibesql_ast::{PseudoTable, TriggerEvent, TriggerGranularity, TriggerTiming};
-use vibesql_catalog::{TableSchema, TriggerDefinition, DEFAULT_SCHEMA};
+use vibesql_catalog::{
+    TableSchema, TriggerDefinition, UnqualifiedResolutionRestrictionGuard, DEFAULT_SCHEMA,
+};
 use vibesql_storage::{Database, Row};
 use vibesql_types::SqlValue;
 
@@ -476,10 +478,11 @@ impl TriggerFirer {
             return Ok(());
         }
 
-        let schema = Self::resolve_trigger_schema(db, table_name)?;
+        let schema = Self::resolve_subject_schema(db, table_name, dml_schema)?;
         let null_row = Row::new(vec![SqlValue::Null; schema.columns.len()]);
 
         for trigger in &triggers {
+            let _owner = Self::restrict_to_owning_schema(db, trigger);
             let when_expr = match trigger.when_condition.as_deref() {
                 Some(expr) => expr,
                 None => continue,
@@ -563,7 +566,8 @@ impl TriggerFirer {
                     // Restricting to column references keeps this side-effect
                     // free (no RAISE()/function/subquery is ever evaluated).
                     if null_ctx_schema.is_none() {
-                        null_ctx_schema = Self::resolve_trigger_schema(db, table_name).ok();
+                        null_ctx_schema =
+                            Self::resolve_subject_schema(db, table_name, dml_schema).ok();
                     }
                     if let Some(schema) = &null_ctx_schema {
                         Self::validate_body_select_column_refs(db, schema, select)?;
@@ -699,7 +703,41 @@ impl TriggerFirer {
         // the non-recursive common case is unaffected. The depth *limit* is
         // still enforced by `RecursionGuard` in the per-timing entry points; this
         // only guarantees we have stack to reach that limit cleanly.
+        let _owner = Self::restrict_to_owning_schema(db, trigger);
         grow_stack_for_trigger(|| Self::execute_trigger_inner(db, trigger, old_row, new_row))
+    }
+
+    /// Resolve bare names as a non-temp trigger does while the guard lives: in
+    /// its own schema only, so a same-named temp table does not stand in for
+    /// the table it is defined on when resolving `OLD`/`NEW` or `WHEN` (#6975).
+    ///
+    /// `None` when that table is not in the trigger's own schema (a view, a
+    /// qualified target, or one reached through `SET SCHEMA`).
+    fn restrict_to_owning_schema(
+        db: &Database,
+        trigger: &TriggerDefinition,
+    ) -> Option<UnqualifiedResolutionRestrictionGuard> {
+        if trigger.is_temp() {
+            return None;
+        }
+        let owner = trigger.schema.as_deref().unwrap_or(DEFAULT_SCHEMA);
+        let owner = db.catalog.canonical_schema_name(owner);
+        db.catalog
+            .table_exists(&format!("{owner}.{}", trigger.table_name))
+            .then(|| db.catalog.scoped_unqualified_resolution_restriction(Some(owner)))
+    }
+
+    /// The schema of the table a DML statement targets, looked up in the schema
+    /// the target resolved to when the caller knows it.
+    fn resolve_subject_schema(
+        db: &Database,
+        table_name: &str,
+        dml_schema: Option<&str>,
+    ) -> Result<TableSchema, ExecutorError> {
+        let _target = dml_schema.map(|schema| {
+            db.catalog.scoped_unqualified_resolution_restriction(Some(schema.to_string()))
+        });
+        Self::resolve_trigger_schema(db, table_name)
     }
 
     /// Inner body of [`Self::execute_trigger`], run on a guaranteed-sufficient

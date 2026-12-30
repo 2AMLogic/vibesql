@@ -189,7 +189,9 @@ fn is_without_rowid_pk_autoindex(
         return false;
     }
     // Defensive: the internal PK index only ever exists on a WITHOUT ROWID table.
-    catalog.get_table(&index.table_name).is_some_and(|table| table.without_rowid)
+    // `table_name` may be bare, which would resolve temp-first (#6975).
+    let bare = index.table_name.rsplit_once('.').map_or(index.table_name.as_str(), |(_, t)| t);
+    catalog.get_table(&format!("{}.{bare}", index.schema)).is_some_and(|table| table.without_rowid)
 }
 
 /// Build a single sqlite_master-format row.
@@ -288,11 +290,11 @@ pub fn execute_sqlite_schema_query_for_schema(
     let table_names =
         if is_main { catalog.list_tables() } else { catalog.list_tables_in_schema(schema_name) };
     for table_name in table_names {
-        // Look up via the schema-qualified name for an attached alias so the
-        // attachment's own copy is read even if a same-named main table
-        // exists (must not cross-contaminate, #6436).
-        let lookup_name =
-            if is_main { table_name.clone() } else { format!("{schema_name}.{table_name}") };
+        // Look up via the schema-qualified name so this schema's own copy is
+        // read: a bare name resolves temp-first (#6975), and an attachment's
+        // table may share its name with a main one (#6436).
+        let owner = if is_main { catalog.get_current_schema() } else { schema_name };
+        let lookup_name = format!("{owner}.{table_name}");
         if let Some(table) = catalog.get_table(&lookup_name) {
             let sql = generate_create_table_sql(table);
             // SQLite echoes the *original* declared case in sqlite_master, even
@@ -532,6 +534,9 @@ pub fn execute_sqlite_schema_update(
     }
 
     for (table_name, new_sql) in table_updates {
+        // The rows came from `sqlite_master`, so name the current schema's
+        // table: a bare name would reach a same-named temp table (#6975).
+        let table_name = format!("{}.{table_name}", database.catalog.get_current_schema());
         // Update the storage-side schema, then mirror it into the catalog —
         // the two hold separate copies that must stay identical (same pattern
         // as ALTER TABLE's sync_catalog_schema_from_storage, issue #5625).

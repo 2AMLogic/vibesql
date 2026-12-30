@@ -1356,17 +1356,17 @@ fn test_drop_trigger_fallback_keyword_name() {
 // -- Schema-qualified ON target (e_delete-2.2.1.1 / e_update-2.1.1) --------
 
 #[test]
-fn test_create_trigger_on_main_qualified_target_strips_qualifier() {
+fn test_create_trigger_on_main_qualified_target_preserves_qualifier() {
     // `ON main.t7` previously used `parse_identifier()`, which cannot consume
     // the `schema.` prefix and hit a bare `near ".": syntax error`. The
-    // `main.` qualifier is a no-op for resolution (main tables are stored
-    // unqualified), so `table_name` drops it — matching the unqualified form.
+    // `main.` qualifier is preserved: a bare name resolves temp-first, so the
+    // executor needs it to bind to main when `temp.t7` exists (#6975).
     let sql = "CREATE TRIGGER tr1 AFTER INSERT ON main.t7 BEGIN SELECT 1; END;";
     let result = Parser::parse_sql(sql);
     assert!(result.is_ok(), "Failed to parse: {:?}", result.err());
     match result.unwrap() {
         Statement::CreateTrigger(trigger) => {
-            assert_eq!(trigger.table_name, "t7");
+            assert_eq!(trigger.table_name, "main.t7");
         }
         _ => panic!("Expected CreateTrigger statement"),
     }
@@ -1374,10 +1374,8 @@ fn test_create_trigger_on_main_qualified_target_strips_qualifier() {
 
 #[test]
 fn test_create_trigger_on_temp_qualified_target_preserves_qualifier() {
-    // `ON temp.t7`: the `temp.` qualifier is preserved verbatim because
-    // `Database::get_table` special-cases it (mapping to the session's temp
-    // schema), unlike a bare `main.` qualifier which has no separate storage
-    // namespace.
+    // `ON temp.t7`: the `temp.` qualifier is preserved (lowercased), and
+    // `Database::get_table` maps it to the session's temp schema.
     let sql = "CREATE TRIGGER tr1 AFTER INSERT ON temp.t7 BEGIN SELECT 1; END;";
     let result = Parser::parse_sql(sql);
     assert!(result.is_ok(), "Failed to parse: {:?}", result.err());
@@ -1401,7 +1399,7 @@ fn test_create_trigger_on_both_name_and_target_qualified() {
         Statement::CreateTrigger(trigger) => {
             assert_eq!(trigger.trigger_name, "tr1");
             assert_eq!(trigger.schema.as_deref(), Some("main"));
-            assert_eq!(trigger.table_name, "t7");
+            assert_eq!(trigger.table_name, "main.t7");
         }
         _ => panic!("Expected CreateTrigger statement"),
     }

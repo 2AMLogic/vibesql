@@ -51,28 +51,65 @@ impl TriggerExecutor {
         // trigger and the temp table exists; anything else keeps the
         // pre-existing path, including its `no such table` diagnostics.
         let normalized_stmt;
-        let stmt = match stmt.table_name.split_once('.') {
-            Some((qualifier, bare))
-                if qualifier.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
-                    && stmt
-                        .schema
-                        .as_deref()
-                        .is_none_or(|s| s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA))
-                    && db.catalog.table_exists(&stmt.table_name) =>
-            {
-                normalized_stmt = CreateTriggerStmt {
-                    table_name: bare.to_string(),
-                    schema: Some(
-                        stmt.schema
-                            .clone()
-                            .unwrap_or_else(|| vibesql_catalog::TEMP_SCHEMA.to_string()),
-                    ),
-                    ..stmt.clone()
-                };
-                &normalized_stmt
-            }
-            _ => stmt,
-        };
+        let stmt =
+            match stmt.table_name.split_once('.') {
+                Some((qualifier, bare))
+                    if qualifier.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                        && stmt.schema.as_deref().is_none_or(|s| {
+                            s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                        })
+                        && db.catalog.table_exists(&stmt.table_name) =>
+                {
+                    normalized_stmt = CreateTriggerStmt {
+                        table_name: bare.to_string(),
+                        schema: Some(
+                            stmt.schema
+                                .clone()
+                                .unwrap_or_else(|| vibesql_catalog::TEMP_SCHEMA.to_string()),
+                        ),
+                        ..stmt.clone()
+                    };
+                    &normalized_stmt
+                }
+                Some((qualifier, bare))
+                    if qualifier.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) =>
+                {
+                    // `ON main.<table>` binds to main even when a temp table
+                    // shadows the bare name (#6975): store the bare target and,
+                    // unless this is a temp trigger, the main schema. A target
+                    // missing from main keeps its qualifier, for `no such table:
+                    // main.<table>`. A TEMP trigger's bare target still resolves
+                    // temp-first, so it cannot yet express a shadowed main table.
+                    //
+                    // Only a temp trigger may reach across databases.
+                    if stmt.schema.as_deref().is_some_and(|s| {
+                        !s.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
+                            && !s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                            && db.catalog.schema_exists(&db.catalog.canonical_schema_name(s))
+                    }) {
+                        return Err(ExecutorError::SqliteCompatError(format!(
+                            "trigger {} cannot reference objects in database {}",
+                            stmt.trigger_name, qualifier
+                        )));
+                    }
+                    if db.catalog.table_exists(&stmt.table_name)
+                        || db.catalog.get_view(&stmt.table_name).is_some()
+                    {
+                        normalized_stmt =
+                            CreateTriggerStmt {
+                                table_name: bare.to_string(),
+                                schema: Some(stmt.schema.clone().unwrap_or_else(|| {
+                                    vibesql_catalog::DEFAULT_SCHEMA.to_string()
+                                })),
+                                ..stmt.clone()
+                            };
+                        &normalized_stmt
+                    } else {
+                        stmt
+                    }
+                }
+                _ => stmt,
+            };
 
         // A schema qualifier must name `main`, `temp`, or an existing
         // (e.g. ATTACHed — #6310) schema. The parser defers this check to
