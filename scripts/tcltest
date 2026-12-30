@@ -710,22 +710,20 @@ print_compatibility_metric() {
         # 'skipped' (the Bucket-A out-of-scope exclusions) and counts marker rows
         # (timeout/incomplete/error) as failures — identical inclusion rules to
         # CLAUDE.md's canonical pass-rate query.
-        local passed scored excluded files rate
-        passed="$("$VIBESQL_BIN" "$RESULTS_DB" --format raw -c "
-            SELECT COALESCE(SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END), 0)
+        # All four counts come from ONE SELECT, so the database is opened once and
+        # the numbers describe the same state even if a runner is still appending.
+        local counts passed scored excluded files rate
+        counts="$("$VIBESQL_BIN" "$RESULTS_DB" --format raw -c "
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status IN ('passed','failed','timeout','incomplete','error') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+                COUNT(DISTINCT file_path)
             FROM tcl_test_results WHERE run_id = $run_id
-        " 2>/dev/null | tr -cd '0-9')" || passed=""
-        scored="$("$VIBESQL_BIN" "$RESULTS_DB" --format raw -c "
-            SELECT COALESCE(SUM(CASE WHEN status IN ('passed','failed','timeout','incomplete','error') THEN 1 ELSE 0 END), 0)
-            FROM tcl_test_results WHERE run_id = $run_id
-        " 2>/dev/null | tr -cd '0-9')" || scored=""
-        excluded="$("$VIBESQL_BIN" "$RESULTS_DB" --format raw -c "
-            SELECT COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0)
-            FROM tcl_test_results WHERE run_id = $run_id
-        " 2>/dev/null | tr -cd '0-9')" || excluded=""
-        files="$("$VIBESQL_BIN" "$RESULTS_DB" --format raw -c "
-            SELECT COUNT(DISTINCT file_path) FROM tcl_test_results WHERE run_id = $run_id
-        " 2>/dev/null | tr -cd '0-9')" || files=""
+        " 2>/dev/null | tr -cd '0-9\037\036')" || counts=""
+        # Raw format: \x1f between fields, \x1e terminating the row. A failed
+        # lookup leaves every field empty.
+        IFS=$'\037' read -r passed scored excluded files <<< "${counts%$'\036'}"
 
         if [ -n "$scored" ] && [ "$scored" -gt 0 ] 2>/dev/null; then
             # 1-dp rate via integer math (avoid depending on awk/bc availability).
