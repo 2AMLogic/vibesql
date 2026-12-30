@@ -605,7 +605,7 @@ pub(super) fn execute_rename_table(
         &old_table_bare_name,
         &stmt.new_table_name,
         &rename_seq_schema,
-    );
+    )?;
 
     // Propagate the rename into dependent triggers, child-table foreign keys,
     // and views that reference the old table name — but only in SQLite's

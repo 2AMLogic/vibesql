@@ -51,6 +51,13 @@ fn snapshot_sql(home: &TempDir, db: &Path, sql: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn snapshot_error(home: &TempDir, db: &Path, sql: &str, expected: &str) {
+    let out = snapshot_command(home, db, sql).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{sql} unexpectedly succeeded");
+    assert!(stderr.contains(expected), "{sql}: {stderr}");
+}
+
 #[test]
 fn autoincrement_survives_snapshot_reopen() {
     let home = snapshot_home();
@@ -146,16 +153,132 @@ fn snapshot_sequence_check_failure_rolls_back_insert() {
     .unwrap();
 
     for stmt in ["INSERT INTO t VALUES (NULL)", "INSERT OR FAIL INTO t VALUES (NULL)"] {
-        let out = snapshot_command(&home, &db, stmt).output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{stmt} unexpectedly succeeded");
-        assert!(stderr.contains("CHECK constraint failed: seq <= 41"), "{stmt}: {stderr}");
+        snapshot_error(&home, &db, stmt, "CHECK constraint failed: seq <= 41");
         assert_eq!(snapshot_sql(&home, &db, "SELECT id FROM t"), [["40"]]);
         assert_eq!(
             snapshot_sql(&home, &db, "SELECT name, seq, note FROM sqlite_sequence"),
             [["t", "41", "kept"]]
         );
     }
+}
+
+#[test]
+fn snapshot_sequence_checks_deferred_foreign_keys_at_commit() {
+    let home = snapshot_home();
+    let db = home.path().join("deferred.vbsql");
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    // Either the user row or the new counter can queue the violation.
+    let fk = "REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED";
+    for (child, counter) in [(fk, ""), ("", fk)] {
+        fs::write(
+            &db,
+            format!(
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER {child});
+                 CREATE TABLE sqlite_sequence(name,seq,note INTEGER DEFAULT 99 {counter});"
+            ),
+        )
+        .unwrap();
+
+        snapshot_error(
+            &home,
+            &db,
+            "PRAGMA foreign_keys=ON; INSERT INTO t(pid) VALUES (99)",
+            "FOREIGN KEY constraint failed",
+        );
+        assert!(sql("SELECT * FROM t").is_empty());
+        assert!(sql("SELECT * FROM sqlite_sequence").is_empty());
+
+        sql("PRAGMA foreign_keys=ON; BEGIN; INSERT INTO t(pid) VALUES (99);
+             INSERT INTO parent VALUES (99); COMMIT");
+        assert_eq!(sql("SELECT id, pid FROM t"), [["1", "99"]]);
+        assert_eq!(sql("SELECT name, seq, note FROM sqlite_sequence"), [["t", "1", "99"]]);
+    }
+}
+
+#[test]
+fn snapshot_sequence_check_failure_rolls_back_rename() {
+    let home = snapshot_home();
+    let db = home.path().join("rename.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TABLE sqlite_sequence(name,seq,note TEXT CHECK(name <> 'retired'));
+         INSERT INTO sqlite_sequence VALUES ('t',41,'kept');",
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    let counters = "SELECT name, seq, note FROM sqlite_sequence";
+
+    snapshot_error(
+        &home,
+        &db,
+        "ALTER TABLE t RENAME TO retired",
+        "CHECK constraint failed: name <> 'retired'",
+    );
+    assert_eq!(sql("SELECT name FROM sqlite_schema WHERE name IN ('t', 'retired')"), [["t"]]);
+    assert_eq!(sql(counters), [["t", "41", "kept"]]);
+
+    sql("ALTER TABLE t RENAME TO u");
+    assert_eq!(sql(counters), [["u", "41", "kept"]]);
+    sql("INSERT INTO u VALUES (NULL)");
+    assert_eq!(sql("SELECT id FROM u"), [["42"]]);
+}
+
+#[test]
+fn snapshot_sequence_rename_checks_deferred_foreign_keys_at_commit() {
+    let home = snapshot_home();
+    let db = home.path().join("rename_fk.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE parent(name TEXT PRIMARY KEY);
+         INSERT INTO parent VALUES ('t');
+         CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TABLE sqlite_sequence(seq, name TEXT REFERENCES parent(name) DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO sqlite_sequence VALUES (41,'t');",
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    snapshot_error(
+        &home,
+        &db,
+        "PRAGMA foreign_keys=ON; ALTER TABLE t RENAME TO u",
+        "FOREIGN KEY constraint failed",
+    );
+    assert!(sql("SELECT id FROM t").is_empty());
+    assert_eq!(sql("SELECT seq, name FROM sqlite_sequence"), [["41", "t"]]);
+
+    sql("PRAGMA foreign_keys=ON; BEGIN; ALTER TABLE t RENAME TO u;
+         INSERT INTO parent VALUES ('u'); COMMIT");
+    assert_eq!(sql("SELECT seq, name FROM sqlite_sequence"), [["41", "u"]]);
+    assert!(sql("PRAGMA foreign_key_check").is_empty());
+}
+
+#[test]
+fn snapshot_reordered_sequence_follows_rename_truncate_and_drop() {
+    let home = snapshot_home();
+    let db = home.path().join("reordered.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TABLE other(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TABLE sqlite_sequence(seq,name);
+         INSERT INTO sqlite_sequence VALUES (41,'t'), (7,'other');",
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    let counters = "SELECT seq, name FROM sqlite_sequence ORDER BY name";
+
+    sql("ALTER TABLE t RENAME TO u");
+    assert_eq!(sql(counters), [["7", "other"], ["41", "u"]]);
+    sql("INSERT INTO u VALUES (NULL)");
+    assert_eq!(sql("SELECT id FROM u"), [["42"]]);
+    sql("TRUNCATE TABLE u RESTART IDENTITY");
+    assert_eq!(sql(counters), [["7", "other"]]);
+    sql("INSERT INTO u VALUES (NULL)");
+    assert_eq!(sql("SELECT id FROM u"), [["1"]]);
+    sql("DROP TABLE u");
+    assert_eq!(sql(counters), [["7", "other"]]);
 }
 
 #[test]

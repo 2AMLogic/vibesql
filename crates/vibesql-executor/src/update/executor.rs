@@ -52,16 +52,17 @@ pub(crate) fn apply_conflict_update(
     update_selected_row(database, table_name, Some(schema), target, assignments)
 }
 
-/// Validate and write the existing counter inside the originating INSERT's scope.
-pub(crate) fn update_sequence_counter(
+/// Validate a counter increment or rename inside the originating statement's scope.
+pub(crate) fn update_sequence_column(
     database: &mut Database,
     table_name: &str,
     index: usize,
     row: Row,
-    seq: SqlValue,
+    column: &str,
+    value: SqlValue,
 ) -> Result<(), ExecutorError> {
     let target = SelectedRow { index, row, sequence_write: true };
-    let assignment = vibesql_ast::Assignment::single("seq".to_owned(), Expression::Literal(seq));
+    let assignment = vibesql_ast::Assignment::single(column.to_owned(), Expression::Literal(value));
     update_selected_row(database, table_name, None, target, vec![assignment]).map(|_| ())
 }
 
@@ -123,7 +124,7 @@ pub(super) fn execute_internal(
         });
     }
 
-    // Counter maintenance uses the privilege of the originating INSERT.
+    // Sequence maintenance uses the privilege of the originating statement.
     if !selected.as_ref().is_some_and(|target| target.sequence_write) {
         PrivilegeChecker::check_update(database, &stmt.table_name)?;
     }

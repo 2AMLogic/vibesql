@@ -121,9 +121,9 @@ impl AlterTableExecutor {
             .check_wal_table_image_fits(table_name)
             .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
 
-        // The ALTER itself can grow the image past that limit, which is only
-        // known once the table has been changed (issue #6912).
-        if database.persistence_enabled() {
+        // A rename can fail while updating sqlite_sequence after rebuilding
+        // the table. Both changes need the same rollback scope even without WAL.
+        if database.persistence_enabled() || matches!(stmt, AlterTableStmt::RenameTable(_)) {
             run_atomically(database, |db| Self::apply(stmt, db, table_name, alter_sql))
         } else {
             Self::apply(stmt, database, table_name, alter_sql)
@@ -211,7 +211,7 @@ impl AlterTableExecutor {
     }
 }
 
-/// Run a persisted ALTER as one unit: on any error, including a failure to log
+/// Run an ALTER as one unit: on any error, including a failure to log
 /// its table image or to write what it logged to the WAL, restore the pre-statement catalog, tables
 /// and indexes, and leave crash recovery to discard the WAL ops the statement already emitted.
 ///
@@ -231,13 +231,22 @@ fn run_atomically<T>(
     statement: impl FnOnce(&mut Database) -> Result<T, ExecutorError>,
 ) -> Result<T, ExecutorError> {
     let storage = |e: vibesql_storage::StorageError| ExecutorError::StorageError(e.to_string());
+    let explicit = database.in_transaction();
     let logged = |db: &mut Database| {
+        let fk_queue_start = db.deferred_fk_violations().len();
         let value = statement(db)?;
+        // The sequence UPDATE can queue violations. Only an explicit transaction
+        // can defer them beyond this statement.
+        if explicit {
+            crate::transaction::check_statement_scoped_fk_violations(db, fk_queue_start)?;
+        } else {
+            crate::transaction::CommitExecutor::check_deferred_fk_only(db)?;
+        }
         db.sync_persistence().map_err(storage)?;
         Ok(value)
     };
 
-    if database.in_transaction() {
+    if explicit {
         database.arm_statement_savepoint();
         let result = logged(database);
         if result.is_ok() {

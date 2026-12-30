@@ -198,6 +198,25 @@ fn insert_or_fail_does_not_apply_to_a_foreign_key_violation() {
 }
 
 #[test]
+fn insert_or_fail_rolls_back_prefix_with_deferred_foreign_key_violation() {
+    let mut db = Database::new();
+    db.set_foreign_keys_enabled(true);
+    exec(&mut db, "CREATE TABLE p(id INTEGER PRIMARY KEY)").unwrap();
+    exec(
+        &mut db,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+
+    // The duplicate key stops the insert, but the retained prefix would
+    // violate its foreign key at the implicit commit.
+    let err = exec(&mut db, "INSERT OR FAIL INTO c VALUES (1,99), (1,99)").unwrap_err();
+    assert!(err.contains("FOREIGN KEY"), "{err}");
+    assert!(!db.in_transaction());
+    assert!(query_all(&db, "SELECT id FROM c").is_empty());
+}
+
+#[test]
 fn insert_or_rollback_does_not_apply_to_a_foreign_key_violation() {
     // Same carve-out for `OR ROLLBACK`: a FK violation inside an explicit
     // transaction must NOT terminate the transaction — it gets the default

@@ -308,68 +308,25 @@ where
 {
     db.begin_transaction()?;
 
-    // See the identical comment in `run_inside_transaction`: capture the
-    // deferred-FK queue length before the statement runs so the
-    // statement-end check below only considers violations this statement
-    // itself queued (#6170).
-    let fk_queue_start = db.deferred_fk_violations().len();
-
-    match f(db).and_then(|v| {
-        crate::transaction::check_statement_scoped_fk_violations(db, fk_queue_start)?;
-        Ok(v)
-    }) {
-        Ok(v) => {
-            // Statement succeeded: commit the implicit transaction so the
-            // changes (and their WAL ops) become durable as one auto-commit
-            // unit. A failed commit surfaces as the statement's error.
-            commit_implicit(db)?;
-            Ok(v)
-        }
-        Err(ExecutorError::Raise { action, message }) => {
-            // Map the RAISE variant onto the implicit transaction, mirroring
-            // the savepoint scopes (the implicit txn *is* the statement scope
-            // here, so statement-rollback == transaction-rollback):
-            //   ABORT / ROLLBACK -> undo the whole statement
-            //   FAIL             -> keep the rows applied before the abort
-            match action {
-                RaiseAction::Fail => {
-                    commit_implicit_best_effort(db);
-                }
-                _ => {
-                    rollback_implicit_best_effort(db);
-                }
-            }
-            Err(ExecutorError::Raise { action, message })
-        }
-        Err(other) => {
-            // Any other error (constraint violation, FK failure, …) rolls back
-            // the whole statement — SQLite's statement atomicity. This undoes
-            // partial multi-row / cascade changes that the executor's own
-            // targeted rollback may have left behind. In auto-commit the
-            // implicit transaction *is* the statement, so `OR ROLLBACK` needs
-            // no different handling here than the default (both discard the
-            // whole statement); `OR FAIL` commits the partial changes instead,
-            // mirroring `RAISE(FAIL)` above, unless the error uses ABORT scope.
-            match error_conflict_clause(&other, conflict_clause) {
-                Some(ConflictClause::Fail) => commit_implicit_best_effort(db),
-                _ => rollback_implicit_best_effort(db),
-            }
-            Err(other)
-        }
+    let result = f(db);
+    let should_commit = match &result {
+        Ok(_) => true,
+        Err(ExecutorError::Raise { action, .. }) => *action == RaiseAction::Fail,
+        Err(error) => error_conflict_clause(error, conflict_clause) == Some(ConflictClause::Fail),
+    };
+    if !should_commit {
+        rollback_implicit_best_effort(db);
+        return result;
     }
-}
 
-/// Commit the implicit auto-commit transaction, propagating a commit failure as
-/// an executor error (so e.g. a deferred-FK COMMIT abort surfaces correctly).
-fn commit_implicit(db: &mut Database) -> Result<(), ExecutorError> {
-    db.commit_transaction().map_err(ExecutorError::from)
-}
-
-/// Commit the implicit transaction on a path that already carries the error to
-/// return (RAISE(FAIL)); a commit failure here cannot change the reported
-/// error, so it is best-effort.
-fn commit_implicit_best_effort(db: &mut Database) {
-    let _ = db.commit_transaction();
+    // This statement ends the transaction. Recheck the entire queue, including
+    // deferred violations and any writes retained by OR FAIL or RAISE(FAIL).
+    if let Err(error) = crate::transaction::CommitExecutor::check_deferred_fk_only(db) {
+        rollback_implicit_best_effort(db);
+        return Err(error);
+    }
+    db.commit_transaction()?;
+    result
 }
 
 /// Roll back the implicit transaction, best-effort: the statement already has

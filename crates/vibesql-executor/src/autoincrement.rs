@@ -163,16 +163,18 @@ fn parse_seq_value(value: &SqlValue) -> Option<i64> {
     }
 }
 
-/// Find the first sequence row with an exact, case-sensitive name match.
-fn lookup_sequence_row<'a>(table: &'a Table, table_display_name: &str) -> Option<(usize, &'a Row)> {
-    let name_col = table.schema.get_column_index("name")?;
-    table
-        .scan_live()
-        .find(|(_, row)| sequence_name_matches(row.values.get(name_col), table_display_name))
+/// Resolve the saved layout once per scan and match the exact display name.
+fn sequence_name_filter<'a>(table: &Table, name: &'a str) -> impl Fn(&Row) -> bool + Clone + 'a {
+    let name_col = table.schema.get_column_index("name");
+    move |row| {
+        let value = name_col.and_then(|index| row.values.get(index));
+        matches!(value, Some(SqlValue::Varchar(s) | SqlValue::Character(s)) if s.as_str() == name)
+    }
 }
 
-fn sequence_name_matches(value: Option<&SqlValue>, name: &str) -> bool {
-    matches!(value, Some(SqlValue::Varchar(s) | SqlValue::Character(s)) if s.as_str() == name)
+fn lookup_sequence_row<'a>(table: &'a Table, table_display_name: &str) -> Option<(usize, &'a Row)> {
+    let matches = sequence_name_filter(table, table_display_name);
+    table.scan_live().find(|(_, row)| matches(row))
 }
 
 fn read_sequence_value(table: &Table, row: &Row) -> Option<i64> {
@@ -289,7 +291,7 @@ pub fn bump_sequence_after_insert(
             database
                 .update_row_matching(
                     &seq_table,
-                    |row| sequence_name_matches(row.values.first(), table_display_name),
+                    sequence_name_filter(table, table_display_name),
                     vec![("seq", seq)],
                 )
                 .map(|_| ())
@@ -302,7 +304,7 @@ pub fn bump_sequence_after_insert(
 
     if let Some((index, row)) = existing {
         let row = row.clone();
-        crate::update::update_sequence_counter(database, &seq_table, index, row, seq)
+        crate::update::update_sequence_column(database, &seq_table, index, row, "seq", seq)
     } else {
         let name = SqlValue::Varchar(arcstr::ArcStr::from(table_display_name));
         crate::insert::insert_sequence_counter(database, owning_schema, name, seq)
@@ -327,15 +329,10 @@ pub fn remove_sequence_entry(
     owning_schema: &str,
 ) -> Result<(), ExecutorError> {
     let seq_table = sequence_table_in(owning_schema);
-    if database.get_table(&seq_table).is_none() {
+    let Some(table) = database.get_table(&seq_table) else {
         return Ok(());
-    }
-    let name = table_display_name.to_string();
-    database
-        .delete_row_matching(&seq_table, move |row| {
-            matches!(row.values.first(), Some(SqlValue::Varchar(s)) if s.as_str() == name)
-        })
-        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    };
+    database.delete_row_matching(&seq_table, sequence_name_filter(table, table_display_name))?;
     Ok(())
 }
 
@@ -363,18 +360,17 @@ pub fn rename_sequence_entry(
     old_display_name: &str,
     new_display_name: &str,
     owning_schema: &str,
-) {
+) -> Result<(), ExecutorError> {
     let seq_table = sequence_table_in(owning_schema);
-    if database.get_table(&seq_table).is_none() {
-        return;
-    }
-    let old_name = old_display_name.to_string();
-    let new_name = new_display_name.to_string();
-    let _ = database.update_row_matching(
-        &seq_table,
-        move |row| matches!(row.values.first(), Some(SqlValue::Varchar(s)) if s.as_str() == old_name),
-        vec![("name", SqlValue::Varchar(arcstr::ArcStr::from(new_name)))],
-    );
+    let Some((index, row)) = database
+        .get_table(&seq_table)
+        .and_then(|table| lookup_sequence_row(table, old_display_name))
+    else {
+        return Ok(());
+    };
+    let row = row.clone();
+    let name = SqlValue::Varchar(arcstr::ArcStr::from(new_display_name));
+    crate::update::update_sequence_column(database, &seq_table, index, row, "name", name)
 }
 
 #[cfg(test)]
@@ -460,7 +456,7 @@ mod tests {
         bump_sequence_after_insert(&mut db, "t1", "main", 11).unwrap();
         bump_sequence_after_insert(&mut db, "other", "main", 3).unwrap();
 
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
 
         assert_eq!(lookup_in(&db, "main", "t1"), None);
         assert_eq!(lookup_in(&db, "main", "t2"), Some(Some(11)));
@@ -473,11 +469,11 @@ mod tests {
         // Renaming a table that never had a sqlite_sequence row (or before
         // sqlite_sequence exists at all) must not error or create one.
         let mut db = Database::new();
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
         assert!(db.catalog.get_table(SQLITE_SEQUENCE_TABLE).is_none());
 
         bump_sequence_after_insert(&mut db, "unrelated", "main", 1).unwrap();
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
         assert_eq!(lookup_in(&db, "main", "t2"), None);
         assert_eq!(lookup_in(&db, "main", "unrelated"), Some(Some(1)));
     }
