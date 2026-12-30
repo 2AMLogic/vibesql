@@ -38,6 +38,22 @@ impl SequenceMode<'_> {
             Self::WriteCounter => false,
         }
     }
+
+    /// Whether `value` is a saved `sqlite_sequence` name that dump replay must
+    /// store as text. Older builds wrote counters without column affinity, so
+    /// `'0123'` can sit in a NUMERIC column.
+    fn replays_counter_name(
+        self,
+        table: &str,
+        column: &str,
+        value: &vibesql_types::SqlValue,
+    ) -> bool {
+        use vibesql_types::SqlValue;
+        matches!(self, Self::Replay(_))
+            && crate::autoincrement::is_sqlite_sequence_table(table)
+            && column.eq_ignore_ascii_case("name")
+            && matches!(value, SqlValue::Varchar(_) | SqlValue::Character(_))
+    }
 }
 
 fn insert_table_identifier(stmt: &vibesql_ast::InsertStmt) -> TableIdentifier {
@@ -1008,7 +1024,14 @@ fn execute_insert_internal(
             // STRICT tables (issue #5837) apply SQLite's rigid strict-datatype
             // rules (with lossless coercions) in place of the default affinity
             // coercion, erroring with `cannot store <T> value in <T> column ...`.
-            let coerced_value = if let Some(st) = schema.strict_type_of(*col_idx) {
+            let keep_saved_name = sequence_mode.replays_counter_name(
+                &schema.name,
+                &schema.columns[*col_idx].name,
+                &value,
+            );
+            let coerced_value = if keep_saved_name {
+                value
+            } else if let Some(st) = schema.strict_type_of(*col_idx) {
                 crate::strict::enforce_strict_type(
                     value,
                     st,

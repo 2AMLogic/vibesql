@@ -151,16 +151,16 @@ fn parse_seq_value(value: &SqlValue) -> Option<i64> {
         SqlValue::Integer(v) | SqlValue::Bigint(v) => Some(*v),
         SqlValue::Smallint(v) => Some(*v as i64),
         SqlValue::Unsigned(v) => i64::try_from(*v).ok(),
-        SqlValue::Real(f) | SqlValue::Double(f) | SqlValue::Numeric(f) => {
-            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
-                Some(*f as i64)
-            } else {
-                None
-            }
-        }
+        SqlValue::Float(f) => parse_seq_real(f64::from(*f)),
+        SqlValue::Real(f) | SqlValue::Double(f) | SqlValue::Numeric(f) => parse_seq_real(*f),
         SqlValue::Varchar(s) | SqlValue::Character(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
+}
+
+fn parse_seq_real(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, which is out of range.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
 /// Resolve the saved layout once per scan and match the exact display name.
@@ -177,20 +177,30 @@ fn lookup_sequence_row<'a>(table: &'a Table, table_display_name: &str) -> Option
     table.scan_live().find(|(_, row)| matches(row))
 }
 
-/// A saved definition can give `name` an affinity that rewrites the table name
-/// (NUMERIC stores `"0123"` as 123). Such a row can no longer be matched to its
-/// table, so fail the originating statement, which rolls the write back.
-fn ensure_counter_name_preserved(
+/// A saved definition can give `name` or `seq` a type that rewrites the value
+/// (NUMERIC stores `"0123"` as 123; REAL rounds integers above 2^53). Such a
+/// counter is lost or lowered, so fail the originating statement, which rolls
+/// the write back.
+fn ensure_counter_preserved(
     database: &Database,
     seq_table: &str,
     name: &str,
+    seq: Option<i64>,
 ) -> Result<(), ExecutorError> {
-    if database.get_table(seq_table).and_then(|t| lookup_sequence_row(t, name)).is_some() {
-        return Ok(());
+    let Some((table, (_, row))) = database
+        .get_table(seq_table)
+        .and_then(|table| Some((table, lookup_sequence_row(table, name)?)))
+    else {
+        return Err(ExecutorError::SqliteCompatError(format!(
+            "sqlite_sequence cannot store table name {name:?}"
+        )));
+    };
+    match seq {
+        Some(seq) if read_sequence_value(table, row) != Some(seq) => Err(
+            ExecutorError::SqliteCompatError(format!("sqlite_sequence cannot store value {seq}")),
+        ),
+        _ => Ok(()),
     }
-    Err(ExecutorError::SqliteCompatError(format!(
-        "sqlite_sequence cannot store table name {name:?}"
-    )))
 }
 
 fn read_sequence_value(table: &Table, row: &Row) -> Option<i64> {
@@ -295,12 +305,11 @@ pub fn bump_sequence_after_insert(
         .get_table(&seq_table)
         .ok_or_else(|| ExecutorError::TableNotFound(seq_table.clone()))?;
     let existing = lookup_sequence_row(table, table_display_name);
-    let seq = SqlValue::Integer(
-        existing
-            .and_then(|(_, row)| read_sequence_value(table, row))
-            .unwrap_or(i64::MIN)
-            .max(min_value),
-    );
+    let high_water_mark = existing
+        .and_then(|(_, row)| read_sequence_value(table, row))
+        .unwrap_or(i64::MIN)
+        .max(min_value);
+    let seq = SqlValue::Integer(high_water_mark);
 
     if is_standard_sequence(database, &seq_table) {
         let result = if existing.is_some() {
@@ -320,12 +329,12 @@ pub fn bump_sequence_after_insert(
 
     if let Some((index, row)) = existing {
         let row = row.clone();
-        crate::update::update_sequence_column(database, &seq_table, index, row, "seq", seq)
+        crate::update::update_sequence_column(database, &seq_table, index, row, "seq", seq)?;
     } else {
         let name = SqlValue::Varchar(arcstr::ArcStr::from(table_display_name));
         crate::insert::insert_sequence_counter(database, owning_schema, name, seq)?;
-        ensure_counter_name_preserved(database, &seq_table, table_display_name)
     }
+    ensure_counter_preserved(database, &seq_table, table_display_name, Some(high_water_mark))
 }
 
 /// Remove the `sqlite_sequence` entry for a dropped or truncated AUTOINCREMENT
@@ -406,7 +415,7 @@ pub fn rename_sequence_entry(
     let row = row.clone();
     let name = SqlValue::Varchar(arcstr::ArcStr::from(new_display_name));
     crate::update::update_sequence_column(database, &seq_table, index, row, "name", name)?;
-    ensure_counter_name_preserved(database, &seq_table, new_display_name)
+    ensure_counter_preserved(database, &seq_table, new_display_name, None)
 }
 
 #[cfg(test)]

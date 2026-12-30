@@ -230,6 +230,59 @@ fn snapshot_sequence_rejects_names_its_affinity_would_rewrite() {
 }
 
 #[test]
+fn snapshot_typed_sequence_keeps_exact_high_water_mark() {
+    let home = snapshot_home();
+    for seq_type in ["FLOAT", "REAL"] {
+        let db = home.path().join(format!("{seq_type}.vbsql"));
+        fs::write(
+            &db,
+            format!(
+                "CREATE TABLE sqlite_sequence(name, seq {seq_type});
+                 CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);"
+            ),
+        )
+        .unwrap();
+        let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+        sql("INSERT INTO t VALUES (1), (2), (3)");
+        sql("DELETE FROM t WHERE id = 3");
+        sql("ALTER TABLE t RENAME TO u");
+        assert_eq!(sql("INSERT INTO u DEFAULT VALUES RETURNING id"), [["4"]], "{seq_type}");
+
+        // Neither float type can hold 2^53 + 1, so the whole write is refused.
+        snapshot_error(
+            &home,
+            &db,
+            "INSERT INTO u VALUES (9007199254740993)",
+            "sqlite_sequence cannot store value 9007199254740993",
+        );
+        assert_eq!(sql("SELECT id FROM u ORDER BY id"), [["1"], ["2"], ["4"]]);
+        sql("DELETE FROM u WHERE id = 4");
+        assert_eq!(sql("INSERT INTO u DEFAULT VALUES RETURNING id"), [["5"]], "{seq_type}");
+    }
+}
+
+#[test]
+fn snapshot_replay_keeps_counter_names_older_builds_wrote_directly() {
+    let home = snapshot_home();
+    let db = home.path().join("legacy.vbsql");
+    // Older builds bypassed affinity when writing counter names.
+    fs::write(
+        &db,
+        r#"CREATE TABLE sqlite_sequence(name NUMERIC UNIQUE, seq);
+           CREATE TABLE "0123"(id INTEGER PRIMARY KEY AUTOINCREMENT);
+           INSERT INTO sqlite_sequence VALUES ('0123', 3);"#,
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+    assert_eq!(sql("SELECT name, typeof(name), seq FROM sqlite_sequence"), [["0123", "text", "3"]]);
+
+    sql("ALTER TABLE \"0123\" RENAME TO t");
+    assert_eq!(sql("INSERT INTO t DEFAULT VALUES RETURNING id"), [["4"]]);
+}
+
+#[test]
 fn snapshot_sequence_check_failure_rolls_back_rename() {
     let home = snapshot_home();
     let db = home.path().join("rename.vbsql");
