@@ -111,6 +111,9 @@ impl VisitResult {
 ///
 /// Default implementations return `VisitResult::Continue` for all methods.
 pub trait ExpressionVisitor {
+    /// Visit a named FROM source, including sources in nested SELECTs.
+    fn visit_from_table(&mut self, _name: &str) {}
+
     /// Called before visiting an expression's children (pre-order)
     fn pre_visit_expression(&mut self, _expr: &Expression) -> VisitResult {
         VisitResult::Continue
@@ -573,6 +576,14 @@ fn walk_window_spec<V: ExpressionVisitor>(visitor: &mut V, spec: &WindowSpec) ->
 ///
 /// The transformation happens in post-order (children are transformed first).
 pub trait ExpressionMutVisitor {
+    /// Override to give nested query blocks their own name-resolution scope.
+    fn visit_select(&mut self, stmt: SelectStmt) -> SelectStmt
+    where
+        Self: Sized,
+    {
+        transform_select_children(self, stmt)
+    }
+
     /// Called before transforming children, can skip the node
     fn pre_visit_expression(&mut self, _expr: &Expression) -> VisitResult {
         VisitResult::Continue
@@ -1050,7 +1061,7 @@ pub fn walk_select<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
 /// Walk a FROM clause
 fn walk_from_clause<V: ExpressionVisitor>(visitor: &mut V, from: &FromClause) {
     match from {
-        FromClause::Table { .. } => {}
+        FromClause::Table { name, .. } => visitor.visit_from_table(name),
         FromClause::Subquery { query, .. } => walk_select(visitor, query),
         FromClause::Join { left, right, condition, .. } => {
             walk_from_clause(visitor, left);
@@ -1322,6 +1333,14 @@ fn walk_delete<V: ExpressionVisitor>(visitor: &mut V, stmt: &DeleteStmt) {
 
 /// Transform a SELECT statement using a mutable visitor
 pub fn transform_select<V: ExpressionMutVisitor>(visitor: &mut V, stmt: SelectStmt) -> SelectStmt {
+    visitor.visit_select(stmt)
+}
+
+/// Transform the children of a SELECT after the visitor has entered its scope.
+pub fn transform_select_children<V: ExpressionMutVisitor>(
+    visitor: &mut V,
+    stmt: SelectStmt,
+) -> SelectStmt {
     SelectStmt {
         with_clause: stmt.with_clause.map(|ctes| {
             ctes.into_iter()

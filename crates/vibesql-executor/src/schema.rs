@@ -762,66 +762,35 @@ impl CombinedSchema {
         table: Option<&str>,
         column: &str,
     ) -> Option<String> {
-        // Try the current level first.
-        if let Some(table_name) = table {
-            // Qualified column reference (table.column).
-            let table_id = TableIdentifier::unquoted(table_name);
-            if let Some((_start_index, schema)) = self.table_schemas.get(&table_id) {
-                if let Some(col_idx) = schema.get_column_index(column) {
-                    return schema.columns[col_idx].collation.clone();
-                }
-            }
-        } else {
-            // Unqualified column reference - search all non-alias tables.
-            for (table_id, (_start_index, schema)) in &self.table_schemas {
-                if self.alias_tables.contains(table_id) {
-                    continue;
-                }
-                if let Some(col_idx) = schema.get_column_index(column) {
-                    return schema.columns[col_idx].collation.clone();
-                }
-            }
+        if let Some(col) = self.column_schema(table, column) {
+            return col.collation.clone();
         }
-
-        // Not found at this level - follow the outer_schema chain so a
-        // correlated reference reaches the enclosing scope that declares it.
-        if let Some(outer) = &self.outer_schema {
-            return outer.get_column_collation_in_chain(table, column);
-        }
-
-        None
+        self.outer_schema.as_ref()?.get_column_collation_in_chain(table, column)
     }
 
-    /// Get the type affinity for a column by name
-    ///
-    /// Returns the SQLite type affinity for the column, which determines how
-    /// type coercion is performed in comparisons.
+    /// Get the SQLite type affinity for a column in this scope.
     pub fn get_column_affinity(
         &self,
         table: Option<&str>,
         column: &str,
     ) -> Option<vibesql_types::TypeAffinity> {
-        if let Some(table_name) = table {
-            // Qualified column reference (table.column)
-            let table_id = TableIdentifier::unquoted(table_name);
-            if let Some((_start_index, schema)) = self.table_schemas.get(&table_id) {
-                if let Some(col_idx) = schema.get_column_index(column) {
-                    return Some(schema.columns[col_idx].data_type.sqlite_affinity());
-                }
-            }
-        } else {
-            // Unqualified column reference - search all tables
-            for (table_id, (_start_index, schema)) in &self.table_schemas {
-                // Skip alias tables for unqualified column resolution
-                if self.alias_tables.contains(table_id) {
-                    continue;
-                }
-                if let Some(col_idx) = schema.get_column_index(column) {
-                    return Some(schema.columns[col_idx].data_type.sqlite_affinity());
-                }
-            }
+        self.column_schema(table, column).map(|col| col.data_type.sqlite_affinity())
+    }
+
+    /// Look up a declaration by the same table name or alias used to read its value.
+    pub(crate) fn column_schema(
+        &self,
+        table: Option<&str>,
+        column: &str,
+    ) -> Option<&vibesql_catalog::ColumnSchema> {
+        if let Some(table) = table {
+            let (_, schema) = self.get_table(table)?;
+            return schema.get_column(column);
         }
-        None
+        self.table_schemas
+            .iter()
+            .filter(|(key, _)| !self.alias_tables.contains(*key))
+            .find_map(|(_, (_, schema))| schema.get_column(column))
     }
 
     /// Check if an unqualified column reference is ambiguous
