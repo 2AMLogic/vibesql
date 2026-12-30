@@ -555,7 +555,7 @@ EOF
             local summary total passed failed pass_rate
             summary=$(jq -r '
                 (.summary // .)
-                | [.total // .total_tested_files // 0, .passed // 0, .failed // 0, .pass_rate // 0]
+                | [.total // .total_tested_files // .total_tested // 0, .passed // 0, .failed // 0, .pass_rate // 0]
                 | @tsv
             ' "$results_file")
             IFS=$'\t' read -r total passed failed pass_rate <<< "$summary"
@@ -581,7 +581,7 @@ EOF
                 echo ""
 
                 # Group by directory
-                jq -r '.detailed_failures[]? | "### \(.file_path | split("/")[0])/\n- [ ] \(.file_path) - \(.failures[0].error_message[:100] // "Unknown error")"' "$results_file" 2>/dev/null | sed -n '1,100p'
+                jq -r '.detailed_failures[]? | "### \(.file_path | split("/")[0])/\n- [ ] \(.file_path) - \(.failures[0].error_message // "Unknown error" | .[:100] | gsub("[\r\n]+"; " "))"' "$results_file" 2>/dev/null
             fi
         else
             echo "⚠️  Could not parse results file (jq not installed or invalid JSON)"
