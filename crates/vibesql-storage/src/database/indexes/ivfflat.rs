@@ -12,6 +12,8 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 
 use vibesql_ast::VectorDistanceMetric;
 
+use super::distance::{compute_distance, l2_distance};
+
 /// IVFFlat index structure for approximate nearest neighbor search
 #[derive(Debug, Clone)]
 pub struct IVFFlatIndex {
@@ -196,7 +198,7 @@ impl IVFFlatIndex {
 
         for list_idx in nearest_centroids {
             for (row_id, vector) in &self.inverted_lists[list_idx] {
-                let distance = self.compute_distance(query, vector);
+                let distance = compute_distance(self.metric, query, vector);
 
                 if heap.len() < k {
                     heap.push(SearchResult { row_id: *row_id, distance });
@@ -222,7 +224,7 @@ impl IVFFlatIndex {
 
         for list in &self.inverted_lists {
             for (row_id, vector) in list {
-                let distance = self.compute_distance(query, vector);
+                let distance = compute_distance(self.metric, query, vector);
 
                 if heap.len() < k {
                     heap.push(SearchResult { row_id: *row_id, distance });
@@ -241,47 +243,13 @@ impl IVFFlatIndex {
         Ok(results)
     }
 
-    /// Compute distance between two vectors based on the configured metric
-    fn compute_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        match self.metric {
-            VectorDistanceMetric::L2 => self.l2_distance(a, b),
-            VectorDistanceMetric::Cosine => self.cosine_distance(a, b),
-            VectorDistanceMetric::InnerProduct => self.inner_product_distance(a, b),
-        }
-    }
-
-    /// Compute L2 (Euclidean) distance
-    fn l2_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
-    }
-
-    /// Compute cosine distance (1 - cosine similarity)
-    fn cosine_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-        let norm_a: f64 = a.iter().map(|x| x.powi(2)).sum::<f64>().sqrt();
-        let norm_b: f64 = b.iter().map(|x| x.powi(2)).sum::<f64>().sqrt();
-
-        if norm_a == 0.0 || norm_b == 0.0 {
-            1.0 // Max distance for zero vectors
-        } else {
-            1.0 - (dot / (norm_a * norm_b))
-        }
-    }
-
-    /// Compute inner product distance (negative inner product for distance ordering)
-    fn inner_product_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        // For inner product, larger values are more similar
-        // So we negate to make it a distance (smaller = more similar)
-        -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>()
-    }
-
     /// Find the index of the nearest centroid to a vector
     fn find_nearest_centroid(&self, vector: &[f64]) -> usize {
         let mut best_idx = 0;
         let mut best_dist = f64::INFINITY;
 
         for (idx, centroid) in self.centroids.iter().enumerate() {
-            let dist = self.compute_distance(vector, centroid);
+            let dist = compute_distance(self.metric, vector, centroid);
             if dist < best_dist {
                 best_dist = dist;
                 best_idx = idx;
@@ -297,7 +265,7 @@ impl IVFFlatIndex {
             .centroids
             .iter()
             .enumerate()
-            .map(|(idx, centroid)| (idx, self.compute_distance(vector, centroid)))
+            .map(|(idx, centroid)| (idx, compute_distance(self.metric, vector, centroid)))
             .collect();
 
         distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
@@ -340,7 +308,7 @@ impl IVFFlatIndex {
                 let mut best_dist = f64::INFINITY;
 
                 for (idx, centroid) in centroids.iter().enumerate() {
-                    let dist = self.compute_distance(vector, centroid);
+                    let dist = compute_distance(self.metric, vector, centroid);
                     if dist < best_dist {
                         best_dist = dist;
                         best_idx = idx;
@@ -371,7 +339,7 @@ impl IVFFlatIndex {
                     }
 
                     // Track convergence
-                    let shift = self.l2_distance(&centroids[idx], &new_centroid);
+                    let shift = l2_distance(&centroids[idx], &new_centroid);
                     max_shift = max_shift.max(shift);
 
                     new_centroids.push(new_centroid);
@@ -409,7 +377,7 @@ impl IVFFlatIndex {
             let distances: Vec<f64> = vectors
                 .iter()
                 .map(|(_, v)| {
-                    centroids.iter().map(|c| self.l2_distance(v, c)).fold(f64::INFINITY, f64::min)
+                    centroids.iter().map(|c| l2_distance(v, c)).fold(f64::INFINITY, f64::min)
                 })
                 .collect();
 
@@ -502,6 +470,50 @@ mod tests {
         let results = index.search(&[1.0, 0.1], 2).unwrap();
         assert!(!results.is_empty());
         assert_eq!(results[0].0, 0);
+    }
+
+    #[test]
+    fn test_ivfflat_search_scores_per_metric() {
+        use VectorDistanceMetric::{Cosine, InnerProduct, L2};
+
+        // (metric, stored, query, expected score)
+        let cases = [
+            (L2, [3.0, 4.0], [1.0, 0.0], 20.0_f64.sqrt()),
+            (Cosine, [3.0, 4.0], [1.0, 0.0], 0.4),
+            (InnerProduct, [3.0, 4.0], [1.0, 0.0], -3.0),
+            (Cosine, [3.0, 4.0], [0.0, 0.0], 1.0),
+            (Cosine, [0.0, 0.0], [1.0, 0.0], 1.0),
+        ];
+
+        for (metric, stored, query, expected) in cases {
+            // `insert` alone leaves the index untrained (exhaustive search);
+            // `build` trains it (centroid-probing search).
+            let mut untrained = IVFFlatIndex::new(2, 1, metric);
+            untrained.insert(0, stored.to_vec()).unwrap();
+            let mut trained = IVFFlatIndex::new(2, 1, metric);
+            trained.build(vec![(0, stored.to_vec())]).unwrap();
+
+            for index in [untrained, trained] {
+                let results = index.search(&query, 1).unwrap();
+                assert_eq!(results.len(), 1);
+                assert!(
+                    (results[0].1 - expected).abs() < 1e-12,
+                    "{metric:?} {stored:?} {query:?}: got {}, expected {expected}",
+                    results[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ivfflat_kmeans_seeding_uses_l2() {
+        let index = IVFFlatIndex::new(2, 2, VectorDistanceMetric::Cosine);
+        let vectors = vec![(0, vec![1.0, 0.0]), (1, vec![10.0, 0.0]), (2, vec![0.0, 1.0])];
+
+        // The second seed is the farthest point by L2 ([10, 0]), not by the
+        // configured cosine metric ([0, 1]).
+        let seeds = index.kmeans_plusplus_init(&vectors, 2);
+        assert_eq!(seeds, vec![vec![1.0, 0.0], vec![10.0, 0.0]]);
     }
 
     #[test]
