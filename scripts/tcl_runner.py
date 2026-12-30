@@ -1452,7 +1452,6 @@ def main():
         total_failed = 0
         total_skipped = 0
         all_failed_tests = []
-        all_results: list[TestResult] = []
         # Run-universe accounting (issue #5821): every attempted file must be
         # visible in the summary, either via real results or a marker row.
         files_attempted = len(file_paths)
@@ -1551,8 +1550,8 @@ def main():
             total_failed += failed
             total_skipped += skipped
             all_failed_tests.extend(failed_tests)
-            all_results.extend(results)
-            results_pending_persist.extend(results)
+            if run_id is not None:
+                results_pending_persist.extend(results)
             files_processed += 1
 
             statuses = {r.status for r in results}
@@ -1627,7 +1626,7 @@ def main():
                     for file_path in file_paths
                 }
                 for future in as_completed(futures):
-                    file_path = futures[future]
+                    file_path = futures.pop(future)
                     try:
                         result_tuple = future.result()
                     except Exception as e:
