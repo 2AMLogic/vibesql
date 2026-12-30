@@ -18,6 +18,7 @@ Pytest collects these files (configured in the root `pyproject.toml` under
 |------|--------|---------------------------|
 | `test_process_test_results.py` | Test-result processing helpers | No |
 | `test_results_schema_bindings.py` | Loading the SQLLogicTest results schema, querying results, and saving and loading binary snapshots | **Yes** |
+| `test_sqllogictest_punchlist.py` | SQLLogicTest Markdown reports from results JSON (requires `jq`) | No |
 | `test_tcl_parser.py` | Static TCL test-file parser | No |
 | `test_tcl_triage.py` | TCL failure triage helpers | No |
 

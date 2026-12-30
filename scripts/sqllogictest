@@ -552,10 +552,13 @@ EOF
 
         # Parse JSON and generate summary
         if command -v jq &> /dev/null && [ -f "$results_file" ]; then
-            local total=$(jq -r '.total // 0' "$results_file")
-            local passed=$(jq -r '.passed // 0' "$results_file")
-            local failed=$(jq -r '.failed // 0' "$results_file")
-            local pass_rate=$(jq -r '.pass_rate // 0' "$results_file")
+            local summary total passed failed pass_rate
+            summary=$(jq -r '
+                (.summary // .)
+                | [.total // .total_tested_files // 0, .passed // 0, .failed // 0, .pass_rate // 0]
+                | @tsv
+            ' "$results_file")
+            IFS=$'\t' read -r total passed failed pass_rate <<< "$summary"
 
             echo "Pass rate: ${pass_rate}% ($passed/$total files)"
             echo ""
@@ -563,7 +566,13 @@ EOF
             # Progress by category
             echo "## Progress by Category"
             echo ""
-            jq -r '.categories | to_entries[] | select(.value != null) | "- [\(if .value.passed == (.value.total - .value.skipped) then "x" else " " end)] \(.key): \(.value.pass_rate)% (\(.value.passed)/\((.value.total - .value.skipped)))"' "$results_file" 2>/dev/null || echo "No category data available"
+            jq -r '
+                .categories | to_entries[] | select(.value != null)
+                | (.value.total - (.value.skipped // 0)) as $total
+                | .value.passed as $passed
+                | (.value.pass_rate // (if $total > 0 then 100 * $passed / $total else 0 end)) as $rate
+                | "- [\(if $passed == $total then "x" else " " end)] \(.key): \($rate)% (\($passed)/\($total))"
+            ' "$results_file" 2>/dev/null || echo "No category data available"
             echo ""
 
             # Failing files
@@ -572,7 +581,7 @@ EOF
                 echo ""
 
                 # Group by directory
-                jq -r '.detailed_failures[]? | "### \(.file_path | split("/")[0])/\n- [ ] \(.file_path) - \(.failures[0].error_message[:100] // "Unknown error")"' "$results_file" 2>/dev/null | head -100
+                jq -r '.detailed_failures[]? | "### \(.file_path | split("/")[0])/\n- [ ] \(.file_path) - \(.failures[0].error_message[:100] // "Unknown error")"' "$results_file" 2>/dev/null | sed -n '1,100p'
             fi
         else
             echo "⚠️  Could not parse results file (jq not installed or invalid JSON)"
