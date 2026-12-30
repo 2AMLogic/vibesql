@@ -13,6 +13,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -30,38 +31,24 @@ def get_repo_root() -> Path:
     return Path(__file__).parent.parent
 
 
-def query_db(sql: str, db_path: str = RESULTS_DB) -> List[str]:
-    """Query the database and return results as lines."""
+def query_db(sql: str, db_path: str = RESULTS_DB) -> List[Dict[str, Optional[str]]]:
+    """Query the database and return one column-name -> value dict per row.
+
+    The CLI's JSON output encodes each value as a string, or null for SQL NULL.
+    Returns an empty list if the query fails.
+    """
     try:
         result = subprocess.run(
-            [VIBESQL_BIN, db_path, "-c", sql],
+            [VIBESQL_BIN, db_path, "--format", "json", "-c", sql],
             capture_output=True,
             text=True,
             timeout=30,
         )
         if result.returncode != 0:
             return []
-        # Skip header lines and return data
-        # Table format:
-        # +--------+-----+
-        # | col1   | col2|  <-- Header row (skip)
-        # +--------+-----+
-        # | val1   | val2|  <-- Data rows
-        # +--------+-----+
-        lines = result.stdout.strip().split('\n')
-        data_lines = []
-        separator_count = 0
-        for line in lines:
-            if line.startswith('+'):
-                separator_count += 1
-                if separator_count >= 3:
-                    break  # End of data (closing border)
-                continue
-            if separator_count >= 2 and line.startswith('|'):
-                # After 2nd separator, we're in data rows
-                parts = [p.strip() for p in line.split('|')[1:-1]]
-                data_lines.append(parts)
-        return data_lines
+        # A row-count trailer follows the array, so decode only the leading value.
+        rows, _ = json.JSONDecoder().raw_decode(result.stdout.lstrip())
+        return rows
     except Exception as e:
         print(f"Error querying database: {e}", file=sys.stderr)
         return []
@@ -93,23 +80,18 @@ def get_latest_run() -> Optional[Dict]:
         return None
 
     row = rows[0]
-    # machine_tag is a nullable/newer column: guard against short rows from a
-    # legacy DB where the SELECT fell back to fewer columns.
-    machine_tag = row[10] if len(row) > 10 else None
-    if machine_tag in ("", "NULL"):
-        machine_tag = None
     return {
-        "run_id": int(row[0]) if row[0] else 0,
-        "started_at": row[1],
-        "completed_at": row[2],
-        "git_commit": row[3],
-        "total_files": int(row[4]) if row[4] else 0,
-        "total_tests": int(row[5]) if row[5] else 0,
-        "passed": int(row[6]) if row[6] else 0,
-        "failed": int(row[7]) if row[7] else 0,
-        "skipped": int(row[8]) if row[8] else 0,
-        "parse_errors": int(row[9]) if row[9] else 0,
-        "machine_tag": machine_tag,
+        "run_id": int(row["run_id"]) if row["run_id"] else 0,
+        "started_at": row["started_at"],
+        "completed_at": row["completed_at"],
+        "git_commit": row["git_commit"],
+        "total_files": int(row["total_files"]) if row["total_files"] else 0,
+        "total_tests": int(row["total_tests"]) if row["total_tests"] else 0,
+        "passed": int(row["passed"]) if row["passed"] else 0,
+        "failed": int(row["failed"]) if row["failed"] else 0,
+        "skipped": int(row["skipped"]) if row["skipped"] else 0,
+        "parse_errors": int(row["parse_errors"]) if row["parse_errors"] else 0,
+        "machine_tag": row.get("machine_tag") or None,
     }
 
 
@@ -129,59 +111,30 @@ def get_results_by_file(run_id: int) -> List[Dict]:
 
     return [
         {
-            "file": row[0].split('/')[-1] if '/' in row[0] else row[0],
-            "path": row[0],
-            "total": int(row[1]) if row[1] else 0,
-            "passed": int(row[2]) if row[2] else 0,
-            "failed": int(row[3]) if row[3] else 0,
-            "skipped": int(row[4]) if row[4] else 0,
+            "file": row["file_path"].split('/')[-1],
+            "path": row["file_path"],
+            "total": int(row["total"]) if row["total"] else 0,
+            "passed": int(row["passed"]) if row["passed"] else 0,
+            "failed": int(row["failed"]) if row["failed"] else 0,
+            "skipped": int(row["skipped"]) if row["skipped"] else 0,
         }
         for row in rows
     ]
 
 
-def get_results_by_category(run_id: int) -> Dict[str, Dict]:
-    """Get test results grouped by category (test file prefix)."""
-    rows = query_db(f"""
-        SELECT file_path,
-               status,
-               COUNT(*) as count
-        FROM tcl_test_results
-        WHERE run_id = {run_id}
-        GROUP BY file_path, status
-    """)
-
+def get_results_by_category(by_file: List[Dict]) -> Dict[str, Dict]:
+    """Fold per-file totals into categories (test file prefix)."""
     # Group by category (file name prefix like 'select', 'where', etc.)
     categories: Dict[str, Dict] = {}
 
-    for row in rows:
-        file_path = row[0]
-        status = row[1]
-        count = int(row[2]) if row[2] else 0
-
-        # Extract category from filename
-        filename = file_path.split('/')[-1] if '/' in file_path else file_path
+    for entry in by_file:
         # Remove .test extension and trailing numbers
-        import re
-        category = re.sub(r'\d*\.test$', '', filename)
-        if not category:
-            category = "other"
-
-        if category not in categories:
-            categories[category] = {
-                "total": 0,
-                "passed": 0,
-                "failed": 0,
-                "skipped": 0,
-            }
-
-        categories[category]["total"] += count
-        if status == "passed":
-            categories[category]["passed"] += count
-        elif status == "failed":
-            categories[category]["failed"] += count
-        elif status == "skipped":
-            categories[category]["skipped"] += count
+        category = re.sub(r'\d*\.test$', '', entry["file"]) or "other"
+        totals = categories.setdefault(
+            category, {"total": 0, "passed": 0, "failed": 0, "skipped": 0}
+        )
+        for key in totals:
+            totals[key] += entry[key]
 
     # Calculate pass rates
     for cat in categories.values():
@@ -207,8 +160,8 @@ def get_failure_patterns(run_id: int, limit: int = 20) -> List[Dict]:
 
     return [
         {
-            "error": row[0][:100] if row[0] else "Unknown",
-            "count": int(row[1]) if row[1] else 0,
+            "error": row["error_message"][:100] if row["error_message"] else "Unknown",
+            "count": int(row["count"]) if row["count"] else 0,
         }
         for row in rows
     ]
@@ -226,15 +179,18 @@ def get_run_history(limit: int = 10) -> List[Dict]:
 
     return [
         {
-            "run_id": int(row[0]) if row[0] else 0,
-            "date": row[1],
-            "commit": row[2],
-            "total": int(row[3]) if row[3] else 0,
-            "passed": int(row[4]) if row[4] else 0,
-            "failed": int(row[5]) if row[5] else 0,
-            "skipped": int(row[6]) if row[6] else 0,
-            "pass_rate": round(int(row[4]) / (int(row[3]) - int(row[6])) * 100, 1)
-                if row[3] and row[6] and int(row[3]) > int(row[6]) else 0.0,
+            "run_id": int(row["run_id"]) if row["run_id"] else 0,
+            "date": row["started_at"],
+            "commit": row["git_commit"],
+            "total": int(row["total_tests"]) if row["total_tests"] else 0,
+            "passed": int(row["passed"]) if row["passed"] else 0,
+            "failed": int(row["failed"]) if row["failed"] else 0,
+            "skipped": int(row["skipped"]) if row["skipped"] else 0,
+            "pass_rate": round(
+                int(row["passed"]) / (int(row["total_tests"]) - int(row["skipped"])) * 100, 1
+            )
+                if row["total_tests"] and row["skipped"]
+                and int(row["total_tests"]) > int(row["skipped"]) else 0.0,
         }
         for row in rows
     ]
@@ -264,6 +220,8 @@ def export_tcl_results(output_dir: Optional[Path] = None, verbose: bool = False)
     if verbose:
         print(f"Exporting run {run_id} from {latest_run['started_at']}")
 
+    by_file = get_results_by_file(run_id)
+
     # Build export data
     export_data = {
         "version": "1.0",
@@ -279,8 +237,8 @@ def export_tcl_results(output_dir: Optional[Path] = None, verbose: bool = False)
             # machine_tag: which host produced this run (None -> "unknown/local")
             "machine_tag": latest_run.get("machine_tag"),
         },
-        "categories": get_results_by_category(run_id),
-        "by_file": get_results_by_file(run_id),
+        "categories": get_results_by_category(by_file),
+        "by_file": by_file,
         "failure_patterns": get_failure_patterns(run_id),
         "history": get_run_history(),
     }
