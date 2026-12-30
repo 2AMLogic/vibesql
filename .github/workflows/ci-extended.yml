@@ -226,7 +226,8 @@ jobs:
 
       - name: Check for regression
         run: |
-          python3 scripts/check_tcl_regression.py tcl_output.txt
+          set -o pipefail
+          python3 scripts/check_tcl_regression.py tcl_output.txt 2>&1 | tee tcl_regression.txt
 
       - name: Display TCL test results
         if: always()
@@ -240,15 +241,14 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
             grep -E "^(Total tests|Passed|Failed|Skipped):" tcl_output.txt >> $GITHUB_STEP_SUMMARY || true
             echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+          # Baseline comparison: publish the checker's own output. The file is
+          # absent when the checker step was skipped, so no verdict is shown.
+          if [ -f tcl_regression.txt ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
-            # Check baseline comparison
-            if grep -q "REGRESSION DETECTED" tcl_output.txt 2>/dev/null; then
-              echo "Status: REGRESSION DETECTED" >> $GITHUB_STEP_SUMMARY
-            elif grep -q "IMPROVEMENT" tcl_output.txt 2>/dev/null; then
-              echo "Status: IMPROVED" >> $GITHUB_STEP_SUMMARY
-            else
-              echo "Status: PASS (no regression)" >> $GITHUB_STEP_SUMMARY
-            fi
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat tcl_regression.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
   # ============================================================================
