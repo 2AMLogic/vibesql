@@ -59,36 +59,14 @@ use crate::errors::ExecutorError;
 /// trigger, this statement could still fire a `RAISE()` even if `table`
 /// itself has none. We arm the savepoint conservatively in that case so a
 /// cascade-fired `RAISE(ABORT)` rolls back the whole statement (matching
-/// sqlite3 3.51). The check is cheap: it only walks the catalog, and only
-/// when FKs are on.
+/// sqlite3 3.51).
 pub(crate) fn table_may_fire_trigger(db: &Database, table: &str) -> bool {
     if db.catalog.get_triggers_for_table(table, None).next().is_some() {
         return true;
     }
 
-    // O(1) short-circuit for the dominant hot path: a database with zero
-    // triggers can never fire a `RAISE()` (or any cascade-reached trigger),
-    // regardless of FK state. Returning here avoids the allocating
-    // `list_tables()` walk below on *every* trigger-free auto-commit write —
-    // including the very common `PRAGMA foreign_keys=ON` + no-triggers case.
-    if !db.catalog.has_any_triggers() {
-        return false;
-    }
-
-    // Cascade can reach another table's trigger only when FK enforcement is
-    // active. Bail out cheaply otherwise.
-    if !db.foreign_keys_enabled() {
-        return false;
-    }
-
-    // Conservative: any trigger anywhere in the DB could be reached by a
-    // cascade chain rooted at `table`. We don't trace the full FK graph here
-    // — arming an unused savepoint is harmless (it is released on success),
-    // whereas missing one would silently skip statement rollback.
-    db.catalog
-        .list_tables()
-        .iter()
-        .any(|t| db.catalog.get_triggers_for_table(t, None).next().is_some())
+    // Include triggers on children in TEMP and attached databases.
+    db.foreign_keys_enabled() && db.catalog.has_any_triggers()
 }
 
 /// Apply the transaction-scope rollback for a `RAISE(action, msg)` that

@@ -350,7 +350,7 @@ fn execute_insert_internal(
         };
 
     // Check if target is a VIEW with INSTEAD OF triggers
-    if let Some(view_def) = db.catalog.get_view(&stmt.table_name).cloned() {
+    if let Some(view_def) = db.catalog.get_view(&full_table_name).cloned() {
         // SQLite: the upsert syntax cannot target a view, even when INSTEAD
         // OF INSERT triggers exist (upsert1-910).
         if !stmt.on_conflict.is_empty() {
@@ -411,7 +411,11 @@ fn execute_insert_internal(
     // the statement forms real SQLite reports it for — see
     // `insert_checks_fk_descendants` for the empirically-verified matrix.
     let check_descendants = insert_checks_fk_descendants(stmt, trigger_context.is_some());
-    crate::foreign_key_check::validate_fk_schema_for_dml(db, table_name, check_descendants)?;
+    crate::foreign_key_check::validate_fk_schema_for_dml(
+        db,
+        &storage_table_name,
+        check_descendants,
+    )?;
 
     // Schema-aware trigger firing (triggerD-3.1/3.2): resolve which schema this
     // INSERT's target table actually lives in (temp shadows main for unqualified
@@ -441,7 +445,7 @@ fn execute_insert_internal(
     if trigger_context.is_none() {
         crate::TriggerFirer::validate_trigger_bodies_for_event(
             db,
-            table_name,
+            &storage_table_name,
             vibesql_ast::TriggerEvent::Insert,
             dml_schema.as_deref(),
         )?;
@@ -508,10 +512,25 @@ fn execute_insert_internal(
             // Note: bulk transfer doesn't support CTEs, so skip if with_clause is present.
             // RETURNING also gates this fast path: it returns early with only a
             // count, but RETURNING must project the actually-inserted NEW rows.
-            if stmt.columns.is_empty() && stmt.with_clause.is_none() && stmt.returning.is_none() {
+            if stmt.columns.is_empty()
+                && stmt.with_clause.is_none()
+                && stmt.returning.is_none()
+                && stmt.conflict_clause.is_none()
+                && stmt.on_conflict.is_empty()
+                && stmt.on_duplicate_key_update.is_none()
+                && db
+                    .catalog
+                    .get_triggers_for_table_in_schema(
+                        table_name,
+                        Some(vibesql_ast::TriggerEvent::Insert),
+                        dml_schema.as_deref(),
+                    )
+                    .next()
+                    .is_none()
+            {
                 // Only attempt bulk transfer for INSERT INTO table SELECT (no column list)
                 if let Some(count) =
-                    super::bulk_transfer::try_bulk_transfer(db, table_name, select_stmt)?
+                    super::bulk_transfer::try_bulk_transfer(db, &storage_table_name, select_stmt)?
                 {
                     // Fast path succeeded, return early
                     return Ok(InsertOutcome {
@@ -1199,7 +1218,7 @@ fn execute_insert_internal(
         // pre-#5418 proceed behavior (#5418).
         let _stmt_outcome = crate::TriggerFirer::execute_before_statement_triggers_in_schema(
             db,
-            table_name,
+            &storage_table_name,
             vibesql_ast::TriggerEvent::Insert,
             dml_schema.as_deref(),
         )?;
@@ -1423,108 +1442,18 @@ fn execute_insert_internal(
             // Set when a REPLACE conflict resolution fixes this row's rowid
             // before triggers fire; the BEFORE INSERT trigger then observes
             // the fixed rowid rather than the unwritten-rowid sentinel.
-            let mut replace_fixed_rowid = false;
-            // Check if ON DUPLICATE KEY UPDATE is specified
-            if let Some(ref assignments) = stmt.on_duplicate_key_update {
-                // Try to update an existing row if there's a conflict
-                let update_result = super::duplicate_key_update::handle_duplicate_key_update(
-                    db,
-                    table_name,
-                    &schema,
-                    &full_row_values,
-                    assignments,
-                )?;
-
-                if let Some(updated_row_id) = update_result {
-                    // Row was updated, count it
-                    rows_inserted += 1;
-
-                    // RETURNING: SQLite/MySQL return the post-UPDATE row for
-                    // upserts that take the update arm.
-                    if capture_returning {
-                        if let Some(updated_row) = db
-                            .get_table(table_name)
-                            .and_then(|table| table.scan().get(updated_row_id))
-                        {
-                            returned_rows.push(updated_row.clone());
-                        }
-                    }
-                    continue;
-                }
-                // No conflict, fall through to insert
-            } else if on_conflict_needs_row_dispatch {
-                // SQLite generalized upsert (upsert5): select the leftmost
-                // ON CONFLICT clause whose target matches a constraint this
-                // row actually violates (a target-less clause matches any),
-                // then apply that clause's DO NOTHING / DO UPDATE action.
-                match super::on_conflict_update::dispatch_on_conflict_clauses(
-                    db,
-                    table_name,
-                    &schema,
-                    &full_row_values,
-                    &stmt.on_conflict,
-                    cte_results.as_ref(),
-                )? {
-                    super::on_conflict_update::ClauseDispatch::Updated(updated_row_id) => {
-                        // Row was updated, count it toward affected rows
-                        rows_inserted += 1;
-                        upsert_updated_rows += 1;
-
-                        // RETURNING: SQLite returns the post-UPDATE row for
-                        // upserts that take the update arm.
-                        if capture_returning {
-                            if let Some(updated_row) = db
-                                .get_table(table_name)
-                                .and_then(|table| table.scan().get(updated_row_id))
-                            {
-                                returned_rows.push(updated_row.clone());
-                            }
-                        }
-                        continue;
-                    }
-                    super::on_conflict_update::ClauseDispatch::SkipRow => {
-                        // A DO NOTHING clause fired, or DO UPDATE ... WHERE
-                        // was false/NULL: the row is neither inserted nor
-                        // updated (SQLite semantics).
-                        continue;
-                    }
-                    super::on_conflict_update::ClauseDispatch::NoConflict => {
-                        // No unique constraint violated; fall through to a
-                        // normal insert.
-                    }
-                    super::on_conflict_update::ClauseDispatch::UnmatchedConflict(message) => {
-                        // The row conflicts, but no clause's target matches
-                        // the violated constraint: the statement's conflict
-                        // resolution algorithm still applies (upsert5
-                        // section 3 — REPLACE must delete the conflicting
-                        // rows rather than insert a duplicate key).
-                        match stmt.conflict_clause {
-                            Some(vibesql_ast::ConflictClause::Replace) => {
-                                explicit_rowid = Some(resolve_replace_conflicts_for_row(
-                                    db,
-                                    table_name,
-                                    &storage_table_name,
-                                    &schema,
-                                    &full_row_values,
-                                    explicit_rowid,
-                                )?);
-                                replace_fixed_rowid = true;
-                            }
-                            Some(vibesql_ast::ConflictClause::Ignore) => continue,
-                            _ => return Err(ExecutorError::ConstraintViolation(message)),
-                        }
-                    }
-                }
-            } else if matches!(stmt.conflict_clause, Some(vibesql_ast::ConflictClause::Replace)) {
+            let dispatch_upsert =
+                stmt.on_duplicate_key_update.is_some() || on_conflict_needs_row_dispatch;
+            let replace_fixed_rowid = !dispatch_upsert
+                && matches!(stmt.conflict_clause, Some(vibesql_ast::ConflictClause::Replace));
+            if replace_fixed_rowid {
                 explicit_rowid = Some(resolve_replace_conflicts_for_row(
                     db,
-                    table_name,
                     &storage_table_name,
                     &schema,
                     &full_row_values,
                     explicit_rowid,
                 )?);
-                replace_fixed_rowid = true;
             }
 
             // Fire BEFORE INSERT triggers only if triggers exist.
@@ -1559,7 +1488,7 @@ fn execute_insert_internal(
                 // skip the insert and continue with the next row (SQLite).
                 if crate::TriggerFirer::execute_before_triggers_in_schema(
                     db,
-                    table_name,
+                    &storage_table_name,
                     vibesql_ast::TriggerEvent::Insert,
                     None,
                     Some(&row_to_insert),
@@ -1606,6 +1535,75 @@ fn execute_insert_internal(
                     // auto rowid is carried in `explicit_rowid`, which flows into
                     // the stored row and last_insert_rowid() below.
                     explicit_rowid = Some(recomputed as u64);
+                }
+            }
+
+            // BEFORE INSERT runs for an upsert candidate even when its conflict
+            // arm updates an existing row. Its body can change which row conflicts.
+            if dispatch_upsert {
+                let outcome = if let Some(assignments) = &stmt.on_duplicate_key_update {
+                    super::on_conflict_update::handle_on_conflict_update(
+                        db,
+                        &storage_table_name,
+                        &schema,
+                        &full_row_values,
+                        None,
+                        None,
+                        assignments,
+                        None,
+                        cte_results.as_ref(),
+                    )?
+                } else {
+                    super::on_conflict_update::dispatch_on_conflict_clauses(
+                        db,
+                        &storage_table_name,
+                        &schema,
+                        &full_row_values,
+                        &stmt.on_conflict,
+                        cte_results.as_ref(),
+                    )?
+                };
+                match outcome {
+                    super::on_conflict_update::ClauseDispatch::Updated(row) => {
+                        rows_inserted += 1;
+                        if stmt.on_duplicate_key_update.is_none() {
+                            upsert_updated_rows += 1;
+                        }
+                        if capture_returning {
+                            returned_rows.push(*row);
+                        }
+                        continue;
+                    }
+                    super::on_conflict_update::ClauseDispatch::SkipRow => {
+                        // A DO NOTHING clause fired, or DO UPDATE ... WHERE
+                        // was false/NULL: the row is neither inserted nor
+                        // updated (SQLite semantics).
+                        continue;
+                    }
+                    super::on_conflict_update::ClauseDispatch::NoConflict => {
+                        // No unique constraint violated; fall through to a
+                        // normal insert.
+                    }
+                    super::on_conflict_update::ClauseDispatch::UnmatchedConflict(message) => {
+                        // The row conflicts, but no clause's target matches
+                        // the violated constraint: the statement's conflict
+                        // resolution algorithm still applies (upsert5
+                        // section 3 — REPLACE must delete the conflicting
+                        // rows rather than insert a duplicate key).
+                        match stmt.conflict_clause {
+                            Some(vibesql_ast::ConflictClause::Replace) => {
+                                explicit_rowid = Some(resolve_replace_conflicts_for_row(
+                                    db,
+                                    &storage_table_name,
+                                    &schema,
+                                    &full_row_values,
+                                    explicit_rowid,
+                                )?);
+                            }
+                            Some(vibesql_ast::ConflictClause::Ignore) => continue,
+                            _ => return Err(ExecutorError::ConstraintViolation(message)),
+                        }
+                    }
                 }
             }
 
@@ -1784,7 +1782,7 @@ fn execute_insert_internal(
                 // the error (RAISE / non-RAISE) path; drop the Ok outcome.
                 let _after_outcome = crate::TriggerFirer::execute_after_triggers_in_schema(
                     db,
-                    table_name,
+                    &storage_table_name,
                     vibesql_ast::TriggerEvent::Insert,
                     None,
                     Some(&after_row),
@@ -1825,7 +1823,7 @@ fn execute_insert_internal(
         // must-use outcome (#5418).
         let _stmt_outcome = crate::TriggerFirer::execute_after_statement_triggers_in_schema(
             db,
-            table_name,
+            &storage_table_name,
             vibesql_ast::TriggerEvent::Insert,
             dml_schema.as_deref(),
         )?;
@@ -1964,7 +1962,6 @@ fn execute_insert_internal(
 /// section 3): REPLACE resolution still applies to unmatched conflicts.
 fn resolve_replace_conflicts_for_row(
     db: &mut vibesql_storage::Database,
-    table_name: &str,
     storage_table_name: &str,
     schema: &vibesql_catalog::TableSchema,
     full_row_values: &[vibesql_types::SqlValue],
@@ -2000,7 +1997,6 @@ fn resolve_replace_conflicts_for_row(
     // AFTER DELETE triggers.
     let replace_result = super::replace::handle_replace_conflicts(
         db,
-        table_name,
         storage_table_name,
         schema,
         full_row_values,
@@ -2023,7 +2019,7 @@ fn resolve_replace_conflicts_for_row(
     super::constraints::enforce_primary_key_constraint(
         db,
         schema,
-        table_name,
+        storage_table_name,
         full_row_values,
         &[], // No batch values to check against
     )?;
@@ -2031,7 +2027,7 @@ fn resolve_replace_conflicts_for_row(
     super::constraints::enforce_unique_constraints(
         db,
         schema,
-        table_name,
+        storage_table_name,
         full_row_values,
         &[], // No batch values to check against
     )?;
@@ -2041,7 +2037,7 @@ fn resolve_replace_conflicts_for_row(
     super::constraints::enforce_unique_indexes(
         db,
         schema,
-        table_name,
+        storage_table_name,
         full_row_values,
         &super::constraints::BatchUniqueIndexKeys::default(),
     )?;
@@ -2059,7 +2055,7 @@ fn resolve_replace_conflicts_for_row(
     // state. `validate_foreign_key_constraints` is a no-op when
     // `PRAGMA foreign_keys` is off and only re-does the read-only
     // existence/deferred-queue work — it does not re-run PK/UNIQUE checks.
-    super::foreign_keys::validate_foreign_key_constraints(db, table_name, full_row_values)?;
+    super::foreign_keys::validate_foreign_key_constraints(db, storage_table_name, full_row_values)?;
 
     // Release the reservation now that all delete triggers have fired.
     // The REPLACE INSERT uses the returned rowid as its explicit rowid, so it

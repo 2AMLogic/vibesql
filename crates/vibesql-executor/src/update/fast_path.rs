@@ -36,10 +36,8 @@ pub(super) fn try_fast_path_update(
     stmt: &UpdateStmt,
     database: &mut Database,
     schema: &vibesql_catalog::TableSchema,
+    table_name: &str,
 ) -> Result<Option<usize>, ExecutorError> {
-    // Use canonical table name from schema for all storage operations
-    let table_name = &schema.name;
-
     // Tuple/row assignments (`SET (a, b) = ...`) need the row-value unpacking
     // in the main path; the fast paths evaluate each assignment as a scalar.
     if stmt.assignments.iter().any(|a| a.is_tuple()) {
@@ -92,10 +90,19 @@ pub(super) fn try_fast_path_update(
         }
     }; // table borrow ends here
 
+    // Both PK fast paths bypass FK actions. Use normal UPDATE whenever
+    // the row could participate in a relationship in the target schema.
+    if database.foreign_keys_enabled()
+        && (!schema.foreign_keys.is_empty()
+            || crate::truncate_validation::is_fk_referenced(database, table_name)?)
+    {
+        return Ok(None);
+    }
+
     // SUPER-FAST PATH: All literal assignments to non-indexed, non-PK, non-unique columns
     // This path avoids ALL row cloning by updating columns in-place
     // Extended from single-assignment to support multiple assignments (ONEPASS optimization)
-    if let Some(result) = try_super_fast_path(stmt, database, schema, row_index)? {
+    if let Some(result) = try_super_fast_path(stmt, database, schema, table_name, row_index)? {
         return Ok(Some(result));
     }
 
@@ -107,66 +114,6 @@ pub(super) fn try_fast_path_update(
     // Skip fast path if table has unique constraints (need validation)
     if !schema.unique_constraints.is_empty() {
         return Ok(None);
-    }
-
-    // Check if we're updating PK columns - if so, check for CASCADE requirements
-    if let Some(ref pk_idx) = schema.get_primary_key_indices() {
-        let updates_pk = stmt.assignments.iter().any(|a| {
-            schema.get_column_index(&a.column).map(|idx| pk_idx.contains(&idx)).unwrap_or(false)
-        });
-        if updates_pk {
-            // Check if ANY table in database has foreign keys (might need CASCADE)
-            let has_any_fks = database.catalog.list_tables().iter().any(|table_name| {
-                database
-                    .catalog
-                    .get_table(table_name)
-                    .map(|s| !s.foreign_keys.is_empty())
-                    .unwrap_or(false)
-            });
-            if has_any_fks {
-                return Ok(None); // Use normal path for CASCADE handling
-            }
-        }
-    }
-
-    // The PK-only check above misses a real referential-integrity hazard:
-    // another table's FOREIGN KEY can target THIS table's parent key on a
-    // column set that is NOT this table's own PRIMARY KEY -- e.g.
-    // `FOREIGN KEY(x,y) REFERENCES tce71(a,b)` where tce71's actual PRIMARY
-    // KEY is only `a` and the composite parent key `(a,b)` is backed by a
-    // separate UNIQUE INDEX or table-level UNIQUE constraint (fkey2-
-    // ce7c13.1.2/1.3/1.5/1.6). Without this check, `UPDATE tce71 SET b=201`
-    // touches no PK column, `updates_pk` is false, and the fast path applied
-    // the write directly with ZERO foreign-key enforcement -- silently
-    // orphaning `tce72`'s reference. Fall back to the normal path whenever
-    // an assigned column is part of any OTHER table's FK parent key that
-    // references this table, using the same lazy parent-index resolution
-    // the normal path already relies on (`resolved_parent_indices_for_fk`)
-    // so a FK declared before its parent table existed still resolves
-    // correctly here.
-    {
-        let assigned_indices: HashSet<usize> =
-            stmt.assignments.iter().filter_map(|a| schema.get_column_index(&a.column)).collect();
-        let touches_incoming_fk_parent_key = !assigned_indices.is_empty()
-            && database.catalog.list_tables().iter().any(|other_table_name| {
-                database
-                    .catalog
-                    .get_table(other_table_name)
-                    .map(|other_schema| {
-                        other_schema.foreign_keys.iter().any(|fk| {
-                            fk.parent_table.eq_ignore_ascii_case(table_name)
-                                && crate::foreign_key_check::resolved_parent_indices_for_fk(
-                                    database, fk,
-                                )
-                                .iter()
-                                .any(|idx| assigned_indices.contains(idx))
-                        })
-                    })
-                    .unwrap_or(false)
-            });
-        if touches_incoming_fk_parent_key {
-            return Ok(None); // Use normal path for FK enforcement
-        }
     }
 
     // Re-borrow table to get the old row
@@ -240,7 +187,7 @@ pub(super) fn try_fast_path_update(
             // SQLite-compatible format: "NOT NULL constraint failed: <table>.<column>"
             return Err(ExecutorError::SqliteCompatError(format!(
                 "NOT NULL constraint failed: {}.{}",
-                table_name, column.name
+                schema.name, column.name
             )));
         }
     }
@@ -328,11 +275,9 @@ fn try_super_fast_path(
     stmt: &UpdateStmt,
     database: &mut Database,
     schema: &vibesql_catalog::TableSchema,
+    table_name: &str,
     row_index: usize,
 ) -> Result<Option<usize>, ExecutorError> {
-    // Use canonical table name from schema for all storage operations
-    let table_name = &schema.name;
-
     // CHECK constraints may reference columns the UPDATE does not touch (e.g.
     // `CHECK(b > a)` with only `b` assigned) or the rowid, so they can only be
     // evaluated against a fully-materialized row. The super-fast path mutates
@@ -410,7 +355,7 @@ fn try_super_fast_path(
             // SQLite-compatible format: "NOT NULL constraint failed: <table>.<column>"
             return Err(ExecutorError::SqliteCompatError(format!(
                 "NOT NULL constraint failed: {}.{}",
-                table_name, column.name
+                schema.name, column.name
             )));
         }
 

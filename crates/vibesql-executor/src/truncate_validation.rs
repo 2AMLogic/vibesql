@@ -53,15 +53,17 @@ pub(crate) fn is_fk_referenced(
     database: &Database,
     parent_table_name: &str,
 ) -> Result<bool, ExecutorError> {
+    let (_scope, parent_table_name) =
+        crate::foreign_key_check::scope_fk_tables(database, parent_table_name);
     // Scan all tables to find foreign keys that reference this table
-    for table_name in database.catalog.list_tables() {
+    for table_name in crate::foreign_key_check::fk_tables(database) {
         let child_schema = database
             .catalog
             .get_table(&table_name)
             .ok_or_else(|| ExecutorError::TableNotFound(table_name.clone()))?;
 
         for fk in &child_schema.foreign_keys {
-            if fk.parent_table == parent_table_name {
+            if fk.parent_table.eq_ignore_ascii_case(parent_table_name) {
                 return Ok(true); // Found a reference
             }
         }

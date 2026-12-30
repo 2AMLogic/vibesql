@@ -219,8 +219,7 @@ fn execute_bulk_transfer(
     // #5313); gate the per-row call on a single catalog lookup.
     let has_schema_expr_indexes = db
         .catalog
-        .get_table_indexes(dest_table)
-        .iter()
+        .indexes_for_resolved_table(dest_table)
         .any(|idx| idx.is_partial() || idx.columns.iter().any(|c| c.is_expression()));
 
     // Collect all validated rows for batch insert

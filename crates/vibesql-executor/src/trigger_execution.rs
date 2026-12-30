@@ -387,6 +387,16 @@ impl TriggerFirer {
         Self::find_triggers_in_schema(db, table_name, timing, event, None)
     }
 
+    fn dml_schema<'a>(
+        db: &Database,
+        table_name: &str,
+        owner: Option<&'a str>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        owner.map(std::borrow::Cow::Borrowed).or_else(|| {
+            db.catalog.resolve_table_schema_name(table_name).map(std::borrow::Cow::Owned)
+        })
+    }
+
     /// Find triggers for a table and event, restricted to the schema the DML
     /// target table resolved to.
     ///
@@ -403,9 +413,10 @@ impl TriggerFirer {
         event: TriggerEvent,
         dml_schema: Option<&str>,
     ) -> Vec<TriggerDefinition> {
+        let dml_schema = Self::dml_schema(db, table_name, dml_schema);
         let mut triggers: Vec<TriggerDefinition> = db
             .catalog
-            .get_triggers_for_table_in_schema(table_name, Some(event.clone()), dml_schema)
+            .get_triggers_for_table_in_schema(table_name, Some(event.clone()), dml_schema.as_deref())
             .filter(|trigger| trigger.timing == timing && trigger.enabled) // Skip disabled triggers
             .cloned()
             .collect();
@@ -453,9 +464,10 @@ impl TriggerFirer {
         event: TriggerEvent,
         dml_schema: Option<&str>,
     ) -> Result<(), ExecutorError> {
+        let dml_schema = Self::dml_schema(db, table_name, dml_schema);
         let triggers = db
             .catalog
-            .get_triggers_for_table_in_schema(table_name, Some(event), dml_schema)
+            .get_triggers_for_table_in_schema(table_name, Some(event), dml_schema.as_deref())
             .filter(|trigger| trigger.enabled && trigger.when_condition.is_some())
             .cloned()
             .collect::<Vec<_>>();
@@ -478,7 +490,7 @@ impl TriggerFirer {
             // only care about column/table resolution here, not the verdict.
             match Self::evaluate_when_condition(
                 db,
-                &trigger.table_name,
+                table_name,
                 when_expr,
                 Some(&null_row),
                 Some(&null_row),
@@ -516,9 +528,10 @@ impl TriggerFirer {
         event: TriggerEvent,
         dml_schema: Option<&str>,
     ) -> Result<(), ExecutorError> {
+        let dml_schema = Self::dml_schema(db, table_name, dml_schema);
         let triggers = db
             .catalog
-            .get_triggers_for_table_in_schema(table_name, Some(event), dml_schema)
+            .get_triggers_for_table_in_schema(table_name, Some(event), dml_schema.as_deref())
             .filter(|trigger| trigger.enabled)
             .cloned()
             .collect::<Vec<_>>();
@@ -697,15 +710,16 @@ impl TriggerFirer {
         old_row: Option<&Row>,
         new_row: Option<&Row>,
     ) -> Result<TriggerOutcome, ExecutorError> {
+        let target = db
+            .catalog
+            .trigger_bound_schema(trigger)
+            .map(|owner| format!("{owner}.{}", trigger.table_name));
+        let target = target.as_deref().unwrap_or(&trigger.table_name);
+
         // 1. Evaluate WHEN condition (if present)
         if let Some(when_expr) = &trigger.when_condition {
-            let condition_result = Self::evaluate_when_condition(
-                db,
-                &trigger.table_name,
-                when_expr,
-                old_row,
-                new_row,
-            )?;
+            let condition_result =
+                Self::evaluate_when_condition(db, target, when_expr, old_row, new_row)?;
 
             // Skip trigger execution if WHEN condition is false
             if !condition_result {
@@ -720,7 +734,7 @@ impl TriggerFirer {
         let _active = ActiveTriggerGuard::new(&trigger.name);
 
         // 2. Execute trigger action
-        Self::execute_trigger_action(db, trigger, old_row, new_row)
+        Self::execute_trigger_action(db, trigger, target, old_row, new_row)
     }
 
     /// Evaluate WHEN condition for a trigger
@@ -791,6 +805,7 @@ impl TriggerFirer {
     fn execute_trigger_action(
         db: &mut Database,
         trigger: &TriggerDefinition,
+        target: &str,
         old_row: Option<&Row>,
         new_row: Option<&Row>,
     ) -> Result<TriggerOutcome, ExecutorError> {
@@ -804,10 +819,10 @@ impl TriggerFirer {
 
         // Get table schema for trigger context.
         // For INSTEAD OF triggers on views, build schema from the view definition.
-        let schema = Self::resolve_trigger_schema(db, &trigger.table_name)?;
+        let schema = Self::resolve_trigger_schema(db, target)?;
         // INSTEAD OF triggers fire on a view (not a table); the rowid
         // pseudo-column is unavailable there (#5485 / #5492).
-        let is_view = db.catalog.get_table(&trigger.table_name).is_none();
+        let is_view = db.catalog.get_table(target).is_none();
 
         // Create trigger context for OLD/NEW pseudo-variable resolution
         let trigger_context = TriggerContext { old_row, new_row, table_schema: &schema, is_view };

@@ -48,13 +48,34 @@ use crate::evaluator::expressions::eval::format_float_for_text_comparison;
 /// suite exercises it.
 pub(crate) type ChildFkIndex = HashMap<String, Vec<String>>;
 
+/// REFERENCES names are local to the database that owns the DML target.
+/// Keep that resolution in effect only while checking or applying FK actions;
+/// expressions in the outer statement retain their ordinary search path.
+pub(crate) fn scope_fk_tables<'a>(
+    db: &Database,
+    target: &'a str,
+) -> (vibesql_catalog::UnqualifiedResolutionRestrictionGuard, &'a str) {
+    let (owner, table) = match target.split_once('.') {
+        Some((owner, table)) => (Some(db.catalog.canonical_schema_name(owner)), table),
+        None => (db.catalog.resolve_table_schema_name(target), target),
+    };
+    (db.catalog.scoped_unqualified_resolution_restriction(owner), table)
+}
+
+pub(crate) fn fk_tables(db: &Database) -> Vec<String> {
+    match db.catalog.unqualified_resolution_restricted_to() {
+        Some(schema) => db.catalog.list_tables_in_schema(&schema),
+        None => db.catalog.list_tables(),
+    }
+}
+
 /// Scan the catalog once and build a [`ChildFkIndex`] mapping each parent
 /// table name (lowercased) to the child tables that declare an FK against
 /// it (a child may appear under a parent more than once if it has multiple
 /// FKs targeting that same parent).
 pub(crate) fn build_child_fk_index(db: &Database) -> ChildFkIndex {
     let mut index: ChildFkIndex = HashMap::new();
-    for table_name in db.catalog.list_tables() {
+    for table_name in fk_tables(db) {
         let Some(schema) = db.catalog.get_table(&table_name) else {
             continue;
         };
@@ -207,6 +228,7 @@ pub fn validate_fk_schema_for_dml(
         return Ok(());
     }
 
+    let (_scope, table_name) = scope_fk_tables(db, table_name);
     if db.catalog.get_table(table_name).is_none() {
         return Ok(());
     }
@@ -232,7 +254,8 @@ pub fn validate_fk_schema_for_dml(
     // form could surface (the overwhelmingly common case) — no FK at all in the ordinary mode, no
     // *deferred* FK in `deferred_only` mode. This keeps the hot single-row-INSERT path down to one
     // cheap catalog scan.
-    let has_relevant_fk = db.catalog.list_tables().iter().any(|t| {
+    let tables = fk_tables(db);
+    let has_relevant_fk = tables.iter().any(|t| {
         db.catalog
             .get_table(t)
             .map(|s| s.foreign_keys.iter().any(|fk| !deferred_only || fk_is_deferred(fk)))
@@ -263,12 +286,12 @@ pub fn validate_fk_schema_for_dml(
     visited.insert(table_name.to_ascii_lowercase());
     let mut frontier = vec![table_name.to_string()];
     while let Some(current) = frontier.pop() {
-        for other_name in db.catalog.list_tables() {
+        for other_name in &tables {
             let key = other_name.to_ascii_lowercase();
             if visited.contains(&key) {
                 continue;
             }
-            let Some(other_schema) = db.catalog.get_table(&other_name) else {
+            let Some(other_schema) = db.catalog.get_table(other_name) else {
                 continue;
             };
             let references_current = other_schema
@@ -287,11 +310,11 @@ pub fn validate_fk_schema_for_dml(
     // every outgoing FK edge from a table in the closure whose parent is *also* in the closure.
     // This catches a broken edge at a convergence node regardless of which chain's discovery
     // order happened to reach that node first in pass 1.
-    for other_name in db.catalog.list_tables() {
+    for other_name in &tables {
         if !visited.contains(&other_name.to_ascii_lowercase()) {
             continue;
         }
-        let Some(other_schema) = db.catalog.get_table(&other_name) else {
+        let Some(other_schema) = db.catalog.get_table(other_name) else {
             continue;
         };
         for fk in &other_schema.foreign_keys {
@@ -303,7 +326,7 @@ pub fn validate_fk_schema_for_dml(
             if deferred_only && !fk_is_deferred(fk) {
                 continue;
             }
-            if let Some(err) = check_fk_definition_error(db, &other_name, fk) {
+            if let Some(err) = check_fk_definition_error(db, other_name, fk) {
                 return Err(err);
             }
         }
@@ -387,7 +410,7 @@ fn parent_has_matching_key(db: &Database, parent: &TableSchema, parent_indices: 
     //    differs from the underlying column's own declared collation (its
     //    `CREATE TABLE`-time collation, defaulting to BINARY) cannot back an
     //    FK (e_fkey-18.5).
-    for index in db.catalog.get_table_indexes(&parent.name) {
+    for index in db.catalog.indexes_for_resolved_table(&parent.name) {
         if !index.is_unique || index.has_expression_columns() || index.is_partial() {
             continue;
         }
@@ -448,6 +471,15 @@ pub fn changed_columns_touch_any_key(
     table: &TableSchema,
     changed_columns: &[usize],
 ) -> bool {
+    changed_columns_touch_key_in_table(db, &table.name, table, changed_columns)
+}
+
+pub(crate) fn changed_columns_touch_key_in_table(
+    db: &Database,
+    table_name: &str,
+    table: &TableSchema,
+    changed_columns: &[usize],
+) -> bool {
     if changed_columns.is_empty() {
         return false;
     }
@@ -461,7 +493,7 @@ pub fn changed_columns_touch_any_key(
             return true;
         }
     }
-    for index in db.catalog.get_table_indexes(&table.name) {
+    for index in db.catalog.indexes_for_resolved_table(table_name) {
         if !index.is_unique || index.has_expression_columns() {
             continue;
         }
@@ -932,7 +964,7 @@ pub(crate) fn check_fk_row_existence(
         in_txn && (session_defer || (fk.is_deferrable && fk.initially_deferred) || could_self_heal);
     if should_defer {
         return Ok(FkRowCheck::Deferred(DeferredFkViolation {
-            child_table: table_name.to_string(),
+            child_table: db.catalog.qualified_table_name(table_name).into_owned(),
             fk_index: fk_idx,
             child_row: full_row_values.to_vec(),
             kind: DeferredFkViolationKind::ChildInsertOrUpdate,
@@ -1295,7 +1327,7 @@ mod tests {
         let outcome = check_fk_row_existence(&db, "c", &fk, 0, &fk_values, &full_row, &[]).unwrap();
         match outcome {
             FkRowCheck::Deferred(v) => {
-                assert_eq!(v.child_table, "c");
+                assert_eq!(v.child_table, "main.c");
                 assert_eq!(v.fk_index, 0);
                 assert_eq!(v.child_row, full_row);
                 assert_eq!(v.kind, DeferredFkViolationKind::ChildInsertOrUpdate);

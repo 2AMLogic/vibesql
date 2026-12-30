@@ -30,6 +30,7 @@ pub fn validate_foreign_key_constraints(
         return Ok(());
     }
 
+    let (_scope, table_name) = crate::foreign_key_check::scope_fk_tables(db, table_name);
     let schema = db
         .catalog
         .get_table(table_name)
