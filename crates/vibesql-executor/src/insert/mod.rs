@@ -10,8 +10,9 @@ mod row_validator;
 pub mod validation;
 
 pub use execution::InsertOutcome;
-pub(crate) use execution::{coerce_rowid_affinity, RowidAffinity};
+pub(crate) use execution::{coerce_rowid_affinity, insert_sequence_counter, RowidAffinity};
 
+use self::execution::{execute_top_level, SequenceMode};
 use crate::errors::ExecutorError;
 
 /// Executor for INSERT statements
@@ -24,7 +25,7 @@ impl InsertExecutor {
         db: &mut vibesql_storage::Database,
         stmt: &vibesql_ast::InsertStmt,
     ) -> Result<usize, ExecutorError> {
-        Self::execute_preserving_sequences(db, stmt, &[])
+        execute_top_level(db, stmt, None, SequenceMode::Track).map(|outcome| outcome.affected_rows)
     }
 
     /// During SQL dump replay, schemas with an explicit sqlite_sequence table
@@ -34,17 +35,8 @@ impl InsertExecutor {
         stmt: &vibesql_ast::InsertStmt,
         saved_sequence_schemas: &[String],
     ) -> Result<usize, ExecutorError> {
-        // Wrap the top-level statement in SQLite's per-variant RAISE scope
-        // handling (#5417): inside an explicit transaction, RAISE(ABORT) undoes
-        // just this statement, RAISE(FAIL) keeps its partial changes, and
-        // RAISE(ROLLBACK) rolls back the whole transaction.
-        let may_fire = crate::raise_scope::table_may_fire_trigger(db, &stmt.table_name);
-        crate::raise_scope::run_top_level_dml_with_conflict_scope(
-            db,
-            may_fire,
-            stmt.conflict_clause,
-            |db| execution::execute_insert(db, stmt, saved_sequence_schemas),
-        )
+        execute_top_level(db, stmt, None, SequenceMode::Replay(saved_sequence_schemas))
+            .map(|outcome| outcome.affected_rows)
     }
 
     /// Execute an INSERT statement, capturing RETURNING rows (SQLite 3.35.0+)
@@ -62,18 +54,7 @@ impl InsertExecutor {
         db: &mut vibesql_storage::Database,
         stmt: &vibesql_ast::InsertStmt,
     ) -> Result<InsertOutcome, ExecutorError> {
-        // Per-variant RAISE scope for RETURNING DML (#5432, follow-on to #5417):
-        // a RAISE fired from a trigger during a RETURNING INSERT gets the same
-        // statement-savepoint scope as the bare `execute` path. When the RAISE
-        // aborts the statement the error propagates (no rows returned) and the
-        // chosen variant's scope is applied.
-        let may_fire = crate::raise_scope::table_may_fire_trigger(db, &stmt.table_name);
-        crate::raise_scope::run_top_level_dml_with_conflict_scope(
-            db,
-            may_fire,
-            stmt.conflict_clause,
-            |db| execution::execute_insert_returning(db, stmt),
-        )
+        execute_top_level(db, stmt, None, SequenceMode::Track)
     }
 
     /// Execute an INSERT statement with procedural context
@@ -84,16 +65,8 @@ impl InsertExecutor {
         stmt: &vibesql_ast::InsertStmt,
         procedural_context: &crate::procedural::ExecutionContext,
     ) -> Result<usize, ExecutorError> {
-        // Per-variant RAISE scope for procedural-context DML (#5432): a RAISE
-        // fired from a trigger inside a procedure/script gets the same
-        // statement-savepoint scope as the bare `execute` path.
-        let may_fire = crate::raise_scope::table_may_fire_trigger(db, &stmt.table_name);
-        crate::raise_scope::run_top_level_dml_with_conflict_scope(
-            db,
-            may_fire,
-            stmt.conflict_clause,
-            |db| execution::execute_insert_with_procedural_context(db, stmt, procedural_context),
-        )
+        execute_top_level(db, stmt, Some(procedural_context), SequenceMode::Track)
+            .map(|outcome| outcome.affected_rows)
     }
 }
 

@@ -217,3 +217,32 @@ fn insert_or_rollback_does_not_apply_to_a_foreign_key_violation() {
     exec(&mut db, "COMMIT").expect("COMMIT should still succeed: transaction stayed open");
     assert_eq!(query_all(&db, "SELECT count(*) FROM pp"), vec![SqlValue::Integer(1)]);
 }
+
+#[test]
+fn rejected_sequence_counter_leaves_prior_transaction_writes_committable() {
+    let mut db = Database::new();
+    db.set_writable_schema(true);
+    exec(&mut db, "CREATE TABLE sqlite_sequence(name,seq,CHECK(name <> 'blocked'))").unwrap();
+    db.set_writable_schema(false);
+    exec(&mut db, "CREATE TABLE allowed(id INTEGER PRIMARY KEY AUTOINCREMENT)").unwrap();
+    exec(&mut db, "CREATE TABLE blocked(id INTEGER PRIMARY KEY AUTOINCREMENT)").unwrap();
+
+    exec(&mut db, "BEGIN").unwrap();
+    exec(&mut db, "INSERT INTO allowed VALUES(7)").unwrap();
+    assert_eq!(db.last_insert_rowid(), 7);
+    let stmt = vibesql_parser::Parser::parse_sql(
+        "INSERT OR ROLLBACK INTO blocked VALUES(NULL) RETURNING id",
+    )
+    .unwrap();
+    let Statement::Insert(insert) = stmt else { panic!("expected INSERT") };
+    let err = crate::InsertExecutor::execute_returning(&mut db, &insert).unwrap_err();
+    assert_eq!(err.to_string(), "CHECK constraint failed: name <> 'blocked'");
+    exec(&mut db, "COMMIT").unwrap();
+
+    assert_eq!(query_all(&db, "SELECT id FROM allowed"), [SqlValue::Integer(7)]);
+    assert!(query_all(&db, "SELECT id FROM blocked").is_empty());
+    assert_eq!(
+        query_all(&db, "SELECT name, seq FROM sqlite_sequence"),
+        [SqlValue::Varchar("allowed".into()), SqlValue::Integer(7)]
+    );
+}

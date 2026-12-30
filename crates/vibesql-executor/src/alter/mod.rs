@@ -72,7 +72,7 @@ impl AlterTableExecutor {
         };
 
         // SQLite refuses to ALTER any of its own schema/statistics tables
-        // (`sqlite_master`/`sqlite_schema`, `sqlite_stat1..4`, `sqlite_sequence`) with a single
+        // (`sqlite_master`/`sqlite_schema` and `sqlite_stat1..4`) with a single
         // uniform message across *every* ALTER TABLE sub-command — RENAME TO,
         // RENAME COLUMN, ADD COLUMN, DROP COLUMN, ADD/DROP CONSTRAINT, ALTER
         // COLUMN — `table <name> may not be altered`. The schema table is a
@@ -94,15 +94,23 @@ impl AlterTableExecutor {
             // specific message (verified against sqlite3 3.51.0).
             return Err(ExecutorError::Other("table sqlite_master may not be altered".to_string()));
         }
-        let (_, object) = crate::information_schema::parse_qualified_name(table_name);
-        if crate::sqlite_stat::is_sqlite_stat_table(table_name)
-            || crate::autoincrement::is_sqlite_sequence_table(object)
-        {
-            // The statistics tables (`sqlite_stat1..4`) and `sqlite_sequence`
-            // echo the actual name as spelled in the statement. Keeping
-            // `sqlite_sequence` at `(name, seq)` also means the counter update
-            // that follows an INSERT has no defaults or constraints to apply.
+        if crate::sqlite_stat::is_sqlite_stat_table(table_name) {
             return Err(ExecutorError::Other(format!("table {} may not be altered", table_name)));
+        }
+        let (_, object) = crate::information_schema::parse_qualified_name(table_name);
+        if crate::autoincrement::is_sqlite_sequence_table(object) {
+            // sqlite_sequence is a real table and exists only after the first
+            // AUTOINCREMENT table is created in the resolved schema.
+            if database.catalog.get_table(table_name).is_some() {
+                return Err(ExecutorError::SqliteCompatError(
+                    "table sqlite_sequence may not be altered".to_owned(),
+                ));
+            }
+            if database.catalog.get_view(table_name).is_none() {
+                return Err(ExecutorError::SqliteCompatError(format!(
+                    "no such table: {table_name}"
+                )));
+            }
         }
 
         PrivilegeChecker::check_alter(database, table_name)?;

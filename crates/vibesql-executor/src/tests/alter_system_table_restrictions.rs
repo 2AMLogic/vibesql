@@ -93,6 +93,10 @@ fn rename_view_is_rejected_with_view_specific_message() {
 #[test]
 fn alter_sqlite_sequence_is_rejected_and_leaves_it_unchanged() {
     let mut db = Database::new();
+    for table in ["sqlite_sequence", "main.sqlite_sequence"] {
+        let sql = format!("ALTER TABLE {table} ADD COLUMN x");
+        assert_eq!(exec(&mut db, &sql).unwrap_err().to_string(), format!("no such table: {table}"));
+    }
     exec(&mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)").expect("create");
     for sql in [
         "ALTER TABLE sqlite_sequence ADD COLUMN note TEXT DEFAULT 'ready' CHECK(note IS NOT NULL)",
@@ -100,9 +104,14 @@ fn alter_sqlite_sequence_is_rejected_and_leaves_it_unchanged() {
         "ALTER TABLE sqlite_sequence RENAME COLUMN seq TO s",
         "ALTER TABLE sqlite_sequence DROP COLUMN seq",
         "ALTER TABLE main.sqlite_sequence ADD COLUMN note TEXT",
+        "ALTER TABLE SqLiTe_SeQuEnCe ADD COLUMN x",
     ] {
         let err = exec(&mut db, sql).unwrap_err().to_string();
-        assert!(err.ends_with("sqlite_sequence may not be altered"), "{sql}: {err}");
+        assert_eq!(err, "table sqlite_sequence may not be altered", "{sql}");
+    }
+    for table in ["temp.sqlite_sequence", "TeMp.SqLiTe_SeQuEnCe"] {
+        let sql = format!("ALTER TABLE {table} ADD COLUMN x");
+        assert_eq!(exec(&mut db, &sql).unwrap_err().to_string(), format!("no such table: {table}"));
     }
     let table = db.get_table("main.sqlite_sequence").expect("sqlite_sequence");
     assert_eq!(table.schema.columns.len(), 2);

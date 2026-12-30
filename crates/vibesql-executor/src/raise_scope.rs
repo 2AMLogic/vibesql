@@ -49,9 +49,8 @@ use crate::errors::ExecutorError;
 
 /// Cheap pre-check: does `table` carry any trigger that could fire a `RAISE`?
 ///
-/// A `RAISE()` can only originate from a trigger body, so a table with no
-/// triggers can never need a statement savepoint. This lets the common
-/// (trigger-free) DML path skip the snapshot entirely.
+/// A `RAISE()` can only originate from a trigger body. Trigger-free DML
+/// can skip the snapshot when its own writes do not require it.
 ///
 /// FK cascade caveat (#5440): a DELETE/UPDATE on `table` can cascade into
 /// child tables and fire *their* row triggers, which may `RAISE(ABORT)`. So
@@ -141,11 +140,8 @@ pub(crate) fn apply_raise_scope(
 ///    `TxnBegin`/`TxnCommit`/`TxnRollback` WAL markers, so crash recovery buffers and
 ///    applies-or-discards the statement atomically too.
 ///
-/// In both modes the work only happens when `may_fire_trigger` is true (the
-/// only way a `RAISE()` can fire, and the only way a single statement applies
-/// rows incrementally across trigger programs). When no trigger can fire this
-/// is a thin pass-through with zero transaction/snapshot cost — preserving the
-/// hot path for the common trigger-free statement.
+/// A trigger-free statement that can perform its writes atomically on its own
+/// skips the transaction/snapshot cost.
 pub(crate) fn run_top_level_dml<T, F>(
     db: &mut Database,
     may_fire_trigger: bool,
@@ -174,7 +170,7 @@ where
 /// default (`ABORT`).
 pub(crate) fn run_top_level_dml_with_conflict_scope<T, F>(
     db: &mut Database,
-    may_fire_trigger: bool,
+    needs_statement_scope: bool,
     conflict_clause: Option<ConflictClause>,
     f: F,
 ) -> Result<T, ExecutorError>
@@ -186,12 +182,10 @@ where
     // when the table has no triggers at all — a bare constraint violation
     // must still get the ROLLBACK/FAIL scope rather than the trigger-free
     // fast path's "just propagate the error" behavior.
-    let needs_scope_wrapper = may_fire_trigger
+    let needs_scope_wrapper = needs_statement_scope
         || matches!(conflict_clause, Some(ConflictClause::Rollback) | Some(ConflictClause::Fail));
 
-    // Fast path: nothing can RAISE, no trigger program can apply rows
-    // incrementally, and the statement's own conflict clause needs no special
-    // transaction scope — run directly with no transaction/snapshot overhead.
+    // Fast path for statements that can run without a transaction snapshot.
     if !needs_scope_wrapper {
         return f(db);
     }
@@ -200,6 +194,19 @@ where
         run_inside_transaction(db, conflict_clause, f)
     } else {
         run_auto_commit(db, conflict_clause, f)
+    }
+}
+
+/// Foreign key violations and internal sequence-write failures always use
+/// statement rollback. Other failures follow the caller's conflict clause.
+fn error_conflict_clause(
+    error: &ExecutorError,
+    conflict_clause: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    if error.is_foreign_key_violation() || matches!(error, ExecutorError::SequenceWriteFailed(_)) {
+        None
+    } else {
+        conflict_clause
     }
 }
 
@@ -243,14 +250,7 @@ where
             Err(apply_raise_scope(db, action, message))
         }
         Err(other) => {
-            // A FOREIGN KEY violation is exempt from the statement's own
-            // conflict clause — SQLite always treats it as ABORT regardless of
-            // `OR IGNORE`/`OR FAIL`/`OR ROLLBACK`/`OR REPLACE` on the statement
-            // (fkey2-20.2.x/20.3.x). Route it through the default arm below
-            // even when `conflict_clause` says otherwise.
-            let scoped_clause =
-                if other.is_foreign_key_violation() { None } else { conflict_clause };
-            match scoped_clause {
+            match error_conflict_clause(&other, conflict_clause) {
                 Some(ConflictClause::Rollback) => {
                     // `OR ROLLBACK`: abort the entire enclosing transaction,
                     // exactly like `RAISE(ROLLBACK)` (R-59980-59522).
@@ -298,10 +298,6 @@ where
 /// Statement-scope handling in auto-commit mode (#5464): wrap the statement in
 /// an implicit transaction so its partial changes can be rolled back as a unit,
 /// matching SQLite's implicit per-statement transaction.
-///
-/// If the implicit `begin_transaction` fails (it should not in auto-commit, but
-/// be defensive) we fall back to running `f` directly — no worse than the
-/// pre-#5464 behavior.
 fn run_auto_commit<T, F>(
     db: &mut Database,
     conflict_clause: Option<ConflictClause>,
@@ -310,9 +306,7 @@ fn run_auto_commit<T, F>(
 where
     F: FnOnce(&mut Database) -> Result<T, ExecutorError>,
 {
-    if db.begin_transaction().is_err() {
-        return f(db);
-    }
+    db.begin_transaction()?;
 
     // See the identical comment in `run_inside_transaction`: capture the
     // deferred-FK queue length before the statement runs so the
@@ -355,12 +349,8 @@ where
             // implicit transaction *is* the statement, so `OR ROLLBACK` needs
             // no different handling here than the default (both discard the
             // whole statement); `OR FAIL` commits the partial changes instead,
-            // mirroring `RAISE(FAIL)` above — except a FOREIGN KEY violation,
-            // which is exempt from the statement's own conflict clause and
-            // always gets the default (rollback) scope (fkey2-20.2.x/20.3.x).
-            let scoped_clause =
-                if other.is_foreign_key_violation() { None } else { conflict_clause };
-            match scoped_clause {
+            // mirroring `RAISE(FAIL)` above, unless the error uses ABORT scope.
+            match error_conflict_clause(&other, conflict_clause) {
                 Some(ConflictClause::Fail) => commit_implicit_best_effort(db),
                 _ => rollback_implicit_best_effort(db),
             }

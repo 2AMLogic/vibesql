@@ -32,12 +32,12 @@ use crate::{
     sqlite_schema::is_sqlite_schema_table_ref,
 };
 
-/// A conflict arm has already selected one physical row. Reuse UPDATE's
-/// constraint, trigger, FK and index handling, and give INSERT the NEW row
-/// image for RETURNING (an AFTER trigger may already have changed storage).
-pub(super) struct ConflictRow {
+/// A row selected by an INSERT's conflict arm or sequence lookup. After the
+/// update, `row` carries the NEW image (before any AFTER-trigger changes).
+pub(super) struct SelectedRow {
     index: usize,
     row: Row,
+    sequence_write: bool,
 }
 
 pub(crate) fn apply_conflict_update(
@@ -46,6 +46,30 @@ pub(crate) fn apply_conflict_update(
     schema: &vibesql_catalog::TableSchema,
     index: usize,
     row: Row,
+    assignments: Vec<vibesql_ast::Assignment>,
+) -> Result<Option<Row>, ExecutorError> {
+    let target = SelectedRow { index, row, sequence_write: false };
+    update_selected_row(database, table_name, Some(schema), target, assignments)
+}
+
+/// Validate and write the existing counter inside the originating INSERT's scope.
+pub(crate) fn update_sequence_counter(
+    database: &mut Database,
+    table_name: &str,
+    index: usize,
+    row: Row,
+    seq: SqlValue,
+) -> Result<(), ExecutorError> {
+    let target = SelectedRow { index, row, sequence_write: true };
+    let assignment = vibesql_ast::Assignment::single("seq".to_owned(), Expression::Literal(seq));
+    update_selected_row(database, table_name, None, target, vec![assignment]).map(|_| ())
+}
+
+fn update_selected_row(
+    database: &mut Database,
+    table_name: &str,
+    schema: Option<&vibesql_catalog::TableSchema>,
+    mut target: SelectedRow,
     assignments: Vec<vibesql_ast::Assignment>,
 ) -> Result<Option<Row>, ExecutorError> {
     let stmt = UpdateStmt {
@@ -63,9 +87,7 @@ pub(crate) fn apply_conflict_update(
         conflict_clause: None,
         returning: None,
     };
-    let mut target = ConflictRow { index, row };
-    let (count, _) =
-        execute_internal(&stmt, database, Some(schema), None, None, Some(&mut target))?;
+    let (count, _) = execute_internal(&stmt, database, schema, None, None, Some(&mut target))?;
     Ok((count > 0).then_some(target.row))
 }
 
@@ -80,7 +102,7 @@ pub(super) fn execute_internal(
     schema: Option<&vibesql_catalog::TableSchema>,
     procedural_context: Option<&crate::procedural::ExecutionContext>,
     trigger_context: Option<&crate::trigger_execution::TriggerContext>,
-    conflict: Option<&mut ConflictRow>,
+    selected: Option<&mut SelectedRow>,
 ) -> Result<(usize, Option<crate::select::SelectResult>), ExecutorError> {
     // Check if target is sqlite_master/sqlite_schema. Read-only by default;
     // under PRAGMA writable_schema=ON, a supported subset of UPDATEs rewrites
@@ -101,8 +123,10 @@ pub(super) fn execute_internal(
         });
     }
 
-    // Check UPDATE privilege on the table
-    PrivilegeChecker::check_update(database, &stmt.table_name)?;
+    // Counter maintenance uses the privilege of the originating INSERT.
+    if !selected.as_ref().is_some_and(|target| target.sequence_write) {
+        PrivilegeChecker::check_update(database, &stmt.table_name)?;
+    }
 
     // Check if target is a VIEW with INSTEAD OF triggers
     if let Some(view_def) = database.catalog.get_view(&stmt.table_name).cloned() {
@@ -187,7 +211,7 @@ pub(super) fn execute_internal(
     // STATEMENT-level triggers only fire at the top level (not within another
     // trigger's body), matching the INSERT path's `trigger_context.is_none()`
     // gate on statement triggers.
-    let fire_statement_triggers = has_triggers && trigger_context.is_none() && conflict.is_none();
+    let fire_statement_triggers = has_triggers && trigger_context.is_none() && selected.is_none();
 
     // Resolve trigger WHEN clauses at statement-prepare time (SQLite semantics).
     // A trigger `WHEN nosuchcol` must error `no such column: nosuchcol` even when
@@ -351,7 +375,7 @@ pub(super) fn execute_internal(
     // row selection so the WHERE-clause scan + PK fast path honor
     // visibility. Off-state collapses to the pre-MVCC live-row filter.
     let snapshot = crate::mvcc::read_snapshot(database);
-    let mut candidate_rows = if let Some(target) = conflict.as_ref() {
+    let mut candidate_rows = if let Some(target) = selected.as_ref() {
         vec![(target.index, target.row.clone())]
     } else {
         RowSelector::new(schema).select_rows(
@@ -713,8 +737,8 @@ pub(super) fn execute_internal(
                 validate_rowid_relocation(&updates, schema, table_for_check)?;
             }
         }
-    } else if conflict.is_some() {
-        // Upserts check every unique candidate, including partial and expression indexes.
+    } else if selected.is_some() {
+        // Single-row writes check every unique candidate, including partial and expression indexes.
         for u in &updates {
             crate::insert::validate_upsert_uniqueness(
                 database,
@@ -1382,7 +1406,7 @@ pub(super) fn execute_internal(
         return Err(e);
     }
 
-    if let Some(target) = conflict {
+    if let Some(target) = selected {
         if let Some(applied) = updates.pop() {
             target.row = applied.new_row;
         }

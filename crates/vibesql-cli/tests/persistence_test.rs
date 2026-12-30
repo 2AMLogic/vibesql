@@ -110,6 +110,55 @@ fn altered_sqlite_sequence_survives_snapshot_reopen() {
 }
 
 #[test]
+fn snapshot_sequence_uses_saved_column_default() {
+    let home = snapshot_home();
+    let db = home.path().join("default.vbsql");
+    for constraint in ["CHECK(note IS NOT NULL)", "NOT NULL"] {
+        fs::write(
+            &db,
+            format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+                 CREATE TABLE sqlite_sequence(name,seq,note TEXT DEFAULT 'ready' {constraint});"
+            ),
+        )
+        .unwrap();
+
+        snapshot_sql(&home, &db, "INSERT INTO t VALUES (NULL)");
+        assert_eq!(snapshot_sql(&home, &db, "SELECT id FROM t"), [["1"]]);
+        assert_eq!(
+            snapshot_sql(&home, &db, "SELECT name, seq, note FROM sqlite_sequence"),
+            [["t", "1", "ready"]]
+        );
+    }
+}
+
+#[test]
+fn snapshot_sequence_check_failure_rolls_back_insert() {
+    let home = snapshot_home();
+    let db = home.path().join("checked.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO t VALUES (40);
+         CREATE TABLE sqlite_sequence(name,seq,note TEXT CHECK(seq <= 41));
+         INSERT INTO sqlite_sequence VALUES ('t',41,'kept');",
+    )
+    .unwrap();
+
+    for stmt in ["INSERT INTO t VALUES (NULL)", "INSERT OR FAIL INTO t VALUES (NULL)"] {
+        let out = snapshot_command(&home, &db, stmt).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stmt} unexpectedly succeeded");
+        assert!(stderr.contains("CHECK constraint failed: seq <= 41"), "{stmt}: {stderr}");
+        assert_eq!(snapshot_sql(&home, &db, "SELECT id FROM t"), [["40"]]);
+        assert_eq!(
+            snapshot_sql(&home, &db, "SELECT name, seq, note FROM sqlite_sequence"),
+            [["t", "41", "kept"]]
+        );
+    }
+}
+
+#[test]
 fn existing_autoincrement_dump_restores_explicit_sequence_rows() {
     let home = snapshot_home();
     let db = home.path().join("existing.vbsql");
