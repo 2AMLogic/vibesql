@@ -1244,6 +1244,24 @@ def run_native_tcl(test_file: str, shim_path: str, verbose: bool = False, timeou
 
     Returns: (passed, failed, skipped, failed_test_names, per_test_results)
     """
+    try:
+        return _run_native_tcl_file(test_file, shim_path, verbose, timeout)
+    except Exception as e:
+        print(f"Error running {test_file}: {e}")
+        error_result = TestResult(
+            test_name="RUNNER ERROR",
+            file_path=test_file,
+            test_type="native-tcl",
+            status="error",
+            sql="",
+            error_message=str(e)[:500],
+        )
+        return 0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result]
+
+
+def _run_native_tcl_file(
+    test_file: str, shim_path: str, verbose: bool, timeout: float,
+) -> tuple[int, int, int, list[str], list[TestResult]]:
     # Isolate each file's worker in its own throwaway working directory. The
     # shim's sqlite3 command only pid-isolates the filenames ":memory:" and
     # "test.db"; every other DB filename the suite uses (test2.db, corrupt.db,
@@ -1360,22 +1378,6 @@ def run_native_tcl(test_file: str, shim_path: str, verbose: bool = False, timeou
         ))
         failed_tests.append("TIMEOUT")
         return passed, failed + 1, skipped, failed_tests, per_test_results
-
-    except Exception as e:
-        # Runner-level failure (tclsh missing, OS error, ...). Emit an explicit
-        # `error` marker row so the file stays in the universe instead of
-        # contributing zero rows, and count it as a failure so the run exits
-        # non-zero.
-        print(f"Error running {test_file}: {e}")
-        error_result = TestResult(
-            test_name="RUNNER ERROR",
-            file_path=test_file,
-            test_type="native-tcl",
-            status="error",
-            sql="",
-            error_message=str(e)[:500],
-        )
-        return 0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result]
 
     finally:
         # Always remove the per-file working directory, on every exit path
@@ -1628,23 +1630,7 @@ def main():
                 }
                 for future in as_completed(futures):
                     file_path = futures[future]
-                    try:
-                        result_tuple = future.result()
-                    except Exception as e:
-                        # Runner-level failure that escaped run_native_tcl's own
-                        # guard: keep the file in the universe with an error
-                        # marker row so it never silently vanishes (#5821).
-                        print(f"Error running {file_path}: {e}")
-                        error_result = TestResult(
-                            test_name="RUNNER ERROR",
-                            file_path=file_path,
-                            test_type="native-tcl",
-                            status="error",
-                            sql="",
-                            error_message=str(e)[:500],
-                        )
-                        result_tuple = (0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result])
-                    process_completed_file(file_path, result_tuple)
+                    process_completed_file(file_path, future.result())
 
         # Print summary
         total_tests = total_passed + total_failed + total_skipped
