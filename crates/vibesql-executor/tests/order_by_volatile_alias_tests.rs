@@ -52,8 +52,24 @@ fn int_values(rows: &[vibesql_storage::Row]) -> Vec<i64> {
         .collect()
 }
 
+/// Any nonempty, strictly increasing subset of `0..=4`. `random()` decides which
+/// buckets get drawn, so a missing bucket is not a failure.
+fn is_valid_bucket_result(vals: &[i64]) -> bool {
+    !vals.is_empty()
+        && vals.iter().all(|v| (0..=4).contains(v))
+        && vals.windows(2).all(|w| w[0] < w[1])
+}
+
 #[test]
 fn distinct_volatile_alias_order_by_is_evaluated_once() {
+    // Check the check itself before relying on it.
+    for vals in [&[0, 1, 2, 3, 4][..], &[1, 2, 3, 4], &[2]] {
+        assert!(is_valid_bucket_result(vals), "should accept {vals:?}");
+    }
+    for vals in [&[][..], &[1, 1], &[-1, 2], &[1, 5], &[2, 1]] {
+        assert!(!is_valid_bucket_result(vals), "should reject {vals:?}");
+    }
+
     let db = setup_db();
 
     // Run several times — random() makes this probabilistic, and a regression
@@ -62,14 +78,8 @@ fn distinct_volatile_alias_order_by_is_evaluated_once() {
         let rows = execute_query(&db, "SELECT DISTINCT abs(random())%5 AS r FROM cnt ORDER BY r");
         let vals = int_values(&rows);
 
-        // With 50 rows and 5 buckets, all of 0..=4 are present with overwhelming
-        // probability; assert the exact SQLite expectation.
-        assert_eq!(vals, vec![0, 1, 2, 3, 4], "DISTINCT volatile ORDER BY mismatch");
-
-        // Output must be sorted (the sort key must equal the projected value).
-        let mut sorted = vals.clone();
-        sorted.sort();
-        assert_eq!(vals, sorted, "result not sorted by projected output value");
+        // Strictly increasing: the sort key must equal the projected value.
+        assert!(is_valid_bucket_result(&vals), "DISTINCT volatile ORDER BY mismatch: {vals:?}");
     }
 }
 
