@@ -610,72 +610,34 @@ class TclTestParser:
                     line_number=line_num
                 ))
 
-        # Extract standalone execsql blocks throughout the file as SETUP tests.
-        # These execute SQL without assertions and need to run in order with tests.
-        # Look for execsql that are NOT inside do_test/do_execsql_test blocks.
-        # Standalone execsql blocks should be at the beginning of a line (no indentation).
-        for match in self.EXECSQL_BLOCK_PATTERN.finditer(content):
-            start = match.start()
-            line_num = content[:start].count('\n') + 1
+        # Interleave standalone execsql and db eval setup with the assertions.
+        setup_lines = {t.line_number for t in result.tests if t.test_type == TestType.SETUP}
+        for pattern in (self.EXECSQL_BLOCK_PATTERN, self.DB_EVAL_BLOCK_PATTERN):
+            for match in pattern.finditer(content):
+                start = match.start()
+                line_start = content.rfind('\n', 0, start) + 1
+                if content[line_start:start].strip():
+                    continue
 
-            # Skip if this is inside a do_test/do_execsql_test (check for preceding patterns)
-            # Find the start of the current line
-            line_start = content.rfind('\n', 0, start) + 1
-            line_prefix = content[line_start:start]
+                # Look back for an unclosed Tcl block around this command.
+                preceding = content[max(0, start - 1000):start]
+                if preceding.count('{') > preceding.count('}'):
+                    continue
 
-            # Skip if indented (inside a test block) or has non-whitespace before
-            # Standalone setup execsql should be at the start of a line
-            if line_prefix.strip():
-                continue
+                sql = self._clean_sql(match.group(1))
+                if not sql or self._has_complex_tcl(sql) or not self._is_valid_setup_sql(sql):
+                    continue
 
-            # Check we're not inside any TCL block structure by counting braces
-            # Look back further to catch nested structures
-            preceding = content[max(0, start-1000):start]
-            open_braces = preceding.count('{') - preceding.count('}')
-            if open_braces > 0:
-                # We're inside some block, likely do_test or a loop
-                continue
-
-            sql = self._clean_sql(match.group(1))
-            if sql and not self._has_complex_tcl(sql) and self._is_valid_setup_sql(sql):
-                # Add as a SETUP test that will be interleaved with other tests
+                line_num = content.count('\n', 0, start) + 1
+                if line_num in setup_lines:
+                    continue
                 result.tests.append(ParsedTest(
                     name=f"setup-{line_num}",
                     test_type=TestType.SETUP,
                     sql=sql,
                     line_number=line_num
                 ))
-
-        # Extract standalone db eval {...} blocks throughout the file as SETUP tests.
-        # These are commonly used in TCL tests to set up tables and data.
-        for match in self.DB_EVAL_BLOCK_PATTERN.finditer(content):
-            start = match.start()
-            line_num = content[:start].count('\n') + 1
-
-            # Find the start of the current line
-            line_start = content.rfind('\n', 0, start) + 1
-            line_prefix = content[line_start:start]
-
-            # Skip if indented (inside a test block)
-            if line_prefix.strip():
-                continue
-
-            # Check we're not inside any TCL block structure
-            preceding = content[max(0, start-1000):start]
-            open_braces = preceding.count('{') - preceding.count('}')
-            if open_braces > 0:
-                continue
-
-            sql = self._clean_sql(match.group(1))
-            if sql and not self._has_complex_tcl(sql) and self._is_valid_setup_sql(sql):
-                # Check if we already have a setup at this line (avoid duplicates)
-                if not any(t.line_number == line_num and t.test_type == TestType.SETUP for t in result.tests):
-                    result.tests.append(ParsedTest(
-                        name=f"setup-{line_num}",
-                        test_type=TestType.SETUP,
-                        sql=sql,
-                        line_number=line_num
-                    ))
+                setup_lines.add(line_num)
 
         # Sort tests by line number
         result.tests.sort(key=lambda t: t.line_number)
