@@ -177,6 +177,22 @@ fn lookup_sequence_row<'a>(table: &'a Table, table_display_name: &str) -> Option
     table.scan_live().find(|(_, row)| matches(row))
 }
 
+/// A saved definition can give `name` an affinity that rewrites the table name
+/// (NUMERIC stores `"0123"` as 123). Such a row can no longer be matched to its
+/// table, so fail the originating statement, which rolls the write back.
+fn ensure_counter_name_preserved(
+    database: &Database,
+    seq_table: &str,
+    name: &str,
+) -> Result<(), ExecutorError> {
+    if database.get_table(seq_table).and_then(|t| lookup_sequence_row(t, name)).is_some() {
+        return Ok(());
+    }
+    Err(ExecutorError::SqliteCompatError(format!(
+        "sqlite_sequence cannot store table name {name:?}"
+    )))
+}
+
 fn read_sequence_value(table: &Table, row: &Row) -> Option<i64> {
     let seq_col = table.schema.get_column_index("seq")?;
     row.values.get(seq_col).and_then(parse_seq_value)
@@ -307,7 +323,8 @@ pub fn bump_sequence_after_insert(
         crate::update::update_sequence_column(database, &seq_table, index, row, "seq", seq)
     } else {
         let name = SqlValue::Varchar(arcstr::ArcStr::from(table_display_name));
-        crate::insert::insert_sequence_counter(database, owning_schema, name, seq)
+        crate::insert::insert_sequence_counter(database, owning_schema, name, seq)?;
+        ensure_counter_name_preserved(database, &seq_table, table_display_name)
     }
 }
 
@@ -388,7 +405,8 @@ pub fn rename_sequence_entry(
     };
     let row = row.clone();
     let name = SqlValue::Varchar(arcstr::ArcStr::from(new_display_name));
-    crate::update::update_sequence_column(database, &seq_table, index, row, "name", name)
+    crate::update::update_sequence_column(database, &seq_table, index, row, "name", name)?;
+    ensure_counter_name_preserved(database, &seq_table, new_display_name)
 }
 
 #[cfg(test)]

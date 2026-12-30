@@ -197,6 +197,39 @@ fn snapshot_sequence_checks_deferred_foreign_keys_at_commit() {
 }
 
 #[test]
+fn snapshot_sequence_rejects_names_its_affinity_would_rewrite() {
+    let home = snapshot_home();
+    let db = home.path().join("affinity.vbsql");
+    fs::write(
+        &db,
+        r#"CREATE TABLE sqlite_sequence(name NUMERIC UNIQUE, seq);
+           CREATE TABLE "123"(id INTEGER PRIMARY KEY AUTOINCREMENT);
+           CREATE TABLE "0123"(id INTEGER PRIMARY KEY AUTOINCREMENT);
+           CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);"#,
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    let rejected = "sqlite_sequence cannot store table name";
+
+    for table in ["123", "0123"] {
+        let insert = format!("INSERT INTO \"{table}\" DEFAULT VALUES");
+        snapshot_error(&home, &db, &insert, rejected);
+        assert!(snapshot_sql(&home, &db, &format!("SELECT id FROM \"{table}\"")).is_empty());
+    }
+    assert!(sql("SELECT * FROM sqlite_sequence").is_empty());
+
+    // A representable name keeps one counter, within a connection and across saves.
+    sql("INSERT INTO t DEFAULT VALUES; INSERT INTO t DEFAULT VALUES");
+    sql("DELETE FROM t WHERE id = 2");
+    sql("INSERT INTO t DEFAULT VALUES");
+    assert_eq!(sql("SELECT id FROM t ORDER BY id"), [["1"], ["3"]]);
+
+    snapshot_error(&home, &db, "ALTER TABLE t RENAME TO \"456\"", rejected);
+    assert_eq!(sql("SELECT name, seq FROM sqlite_sequence"), [["t", "3"]]);
+    assert_eq!(sql("SELECT id FROM t ORDER BY id"), [["1"], ["3"]]);
+}
+
+#[test]
 fn snapshot_sequence_check_failure_rolls_back_rename() {
     let home = snapshot_home();
     let db = home.path().join("rename.vbsql");
