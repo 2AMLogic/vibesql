@@ -332,7 +332,18 @@ pub fn remove_sequence_entry(
     let Some(table) = database.get_table(&seq_table) else {
         return Ok(());
     };
-    database.delete_row_matching(&seq_table, sequence_name_filter(table, table_display_name))?;
+    let matches = sequence_name_filter(table, table_display_name);
+    // A saved definition may be referenced by foreign keys, so apply their
+    // actions as a DELETE would before removing the counter.
+    let rows: Vec<Row> =
+        table.scan_live().filter(|(_, row)| matches(row)).map(|(_, row)| row.clone()).collect();
+    for row in &rows {
+        crate::delete::integrity::check_no_child_references(database, &seq_table, row)?;
+    }
+    if let Some(table) = database.get_table(&seq_table) {
+        let matches = sequence_name_filter(table, table_display_name);
+        database.delete_row_matching(&seq_table, matches)?;
+    }
     Ok(())
 }
 

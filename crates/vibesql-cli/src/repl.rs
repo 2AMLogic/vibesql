@@ -332,7 +332,7 @@ Examples:
 
 /// Check if a SQL statement is a modification (DDL/DML) that should trigger auto-save
 fn is_modification_statement(sql: &str) -> bool {
-    let upper = sql.trim().to_uppercase();
+    let upper = crate::util::normalize_statement(sql);
     upper.starts_with("CREATE ")
         || upper.starts_with("DROP ")
         || upper.starts_with("ALTER ")

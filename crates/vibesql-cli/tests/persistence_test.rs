@@ -282,6 +282,76 @@ fn snapshot_reordered_sequence_follows_rename_truncate_and_drop() {
 }
 
 #[test]
+fn snapshot_saves_truncate_in_any_layout() {
+    let home = snapshot_home();
+    let db = home.path().join("truncate_layout.vbsql");
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    sql("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+
+    for truncate in ["TRUNCATE\nTABLE t", "TRUNCATE\tTABLE t", "/* c */ TRUNCATE TABLE t"] {
+        sql("INSERT INTO t VALUES (8)");
+        sql(truncate);
+        assert!(sql("SELECT id FROM t").is_empty(), "{truncate:?}");
+        assert!(sql("SELECT name FROM sqlite_sequence").is_empty(), "{truncate:?}");
+    }
+}
+
+#[test]
+fn snapshot_sequence_foreign_key_rejects_drop_and_truncate() {
+    let home = snapshot_home();
+    let db = home.path().join("counter_parent.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO t VALUES (3);
+         CREATE TABLE sqlite_sequence(seq, name TEXT UNIQUE);
+         INSERT INTO sqlite_sequence VALUES (3,'t');
+         CREATE TABLE keep(counter TEXT REFERENCES sqlite_sequence(name) ON DELETE RESTRICT);
+         INSERT INTO keep VALUES ('t');",
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+    for stmt in ["DROP TABLE t", "TRUNCATE TABLE t RESTART IDENTITY"] {
+        snapshot_error(
+            &home,
+            &db,
+            &format!("PRAGMA foreign_keys=ON; {stmt}"),
+            "FOREIGN KEY constraint violation",
+        );
+        // The rejection must also leave a later save in the same process intact.
+        let out =
+            snapshot_command(&home, &db, &format!("PRAGMA foreign_keys=ON; BEGIN; {stmt}; COMMIT"))
+                .output()
+                .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("FOREIGN KEY constraint violation"));
+        assert_eq!(sql("SELECT id FROM t"), [["3"]], "{stmt}");
+        assert_eq!(sql("SELECT seq, name FROM sqlite_sequence"), [["3", "t"]], "{stmt}");
+        assert!(sql("PRAGMA foreign_key_check").is_empty(), "{stmt}");
+    }
+}
+
+#[test]
+fn snapshot_rename_keeps_counter_referencing_the_renamed_table() {
+    let home = snapshot_home();
+    let db = home.path().join("counter_child.vbsql");
+    fs::write(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO t VALUES (41);
+         CREATE TABLE sqlite_sequence(name, seq INTEGER REFERENCES t(id));
+         INSERT INTO sqlite_sequence VALUES ('t',41);",
+    )
+    .unwrap();
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+
+    sql("PRAGMA foreign_keys=ON; ALTER TABLE t RENAME TO u");
+    assert_eq!(sql("SELECT name, seq FROM sqlite_sequence"), [["u", "41"]]);
+    assert_eq!(sql("PRAGMA foreign_key_list(sqlite_sequence)")[0][2], "u");
+    assert!(sql("PRAGMA foreign_key_check").is_empty());
+}
+
+#[test]
 fn existing_autoincrement_dump_restores_explicit_sequence_rows() {
     let home = snapshot_home();
     let db = home.path().join("existing.vbsql");

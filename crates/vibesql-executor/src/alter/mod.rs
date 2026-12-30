@@ -124,7 +124,9 @@ impl AlterTableExecutor {
         // A rename can fail while updating sqlite_sequence after rebuilding
         // the table. Both changes need the same rollback scope even without WAL.
         if database.persistence_enabled() || matches!(stmt, AlterTableStmt::RenameTable(_)) {
-            run_atomically(database, |db| Self::apply(stmt, db, table_name, alter_sql))
+            run_atomically(database, "ALTER TABLE", |db| {
+                Self::apply(stmt, db, table_name, alter_sql)
+            })
         } else {
             Self::apply(stmt, database, table_name, alter_sql)
         }
@@ -211,7 +213,8 @@ impl AlterTableExecutor {
     }
 }
 
-/// Run an ALTER as one unit: on any error, including a failure to log
+/// Run an ALTER (or another DDL statement that also writes
+/// `sqlite_sequence`) as one unit: on any error, including a failure to log
 /// its table image or to write what it logged to the WAL, restore the pre-statement catalog, tables
 /// and indexes, and leave crash recovery to discard the WAL ops the statement already emitted.
 ///
@@ -226,8 +229,9 @@ impl AlterTableExecutor {
 /// reported as done: the error says the outcome is unknown. The WAL writer
 /// rejects everything after a failure, so later ALTERs fail until the database
 /// is reopened and recovery settles it.
-fn run_atomically<T>(
+pub(crate) fn run_atomically<T>(
     database: &mut Database,
+    statement_name: &str,
     statement: impl FnOnce(&mut Database) -> Result<T, ExecutorError>,
 ) -> Result<T, ExecutorError> {
     let storage = |e: vibesql_storage::StorageError| ExecutorError::StorageError(e.to_string());
@@ -263,7 +267,7 @@ fn run_atomically<T>(
         let closed = if result.is_ok() {
             database.commit_transaction().and_then(|()| database.sync_persistence()).map_err(|e| {
                 ExecutorError::StorageError(format!(
-                    "ALTER TABLE outcome unknown, reopen the database to see whether it was \
+                    "{statement_name} outcome unknown, reopen the database to see whether it was \
                      applied: {e}"
                 ))
             })
