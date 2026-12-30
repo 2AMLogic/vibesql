@@ -4,42 +4,73 @@ pub fn is_memory_database(path: &str) -> bool {
     path == ":memory:" || path == "file::memory:" || path.starts_with("file::memory:?")
 }
 
-/// Uppercase `sql` with comments removed and whitespace collapsed to single
-/// spaces, so keyword checks don't depend on how a statement is laid out.
-pub fn normalize_statement(sql: &str) -> String {
-    let mut code = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut quote = None;
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(end), _) => {
-                if c == end {
-                    quote = None;
-                }
-                code.push(c);
-            }
-            (None, '\'' | '"' | '`') => {
-                quote = Some(c);
-                code.push(c);
-            }
-            (None, '-') if chars.peek() == Some(&'-') => {
-                chars.by_ref().find(|&c| c == '\n');
-                code.push(' ');
-            }
-            (None, '/') if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                chars.by_ref().find(|&c| {
-                    let closed = previous == '*' && c == '/';
-                    previous = c;
-                    closed
-                });
-                code.push(' ');
-            }
-            (None, _) => code.push(c),
+/// What a statement means for auto-save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveEffect {
+    /// DDL or DML: save once no transaction is open.
+    Modification,
+    /// Ends a transaction or savepoint: save if that closed the transaction.
+    TransactionEnd,
+    /// Nothing to persist.
+    None,
+}
+
+/// Classify `sql` for auto-save from the statement the executor parses, so
+/// layout, comments, quoting and CTE prefixes cannot hide a write.
+pub fn save_effect(sql: &str) -> SaveEffect {
+    use vibesql_ast::Statement as S;
+
+    // A statement that does not parse never executes.
+    let Ok(statement) = vibesql_parser::parse_with_arena_fallback(sql) else {
+        return SaveEffect::None;
+    };
+    match statement {
+        // Includes REPLACE INTO and WITH ... INSERT.
+        S::Insert(_)
+        | S::Update(_)
+        | S::Delete(_)
+        | S::TruncateTable(_)
+        | S::AlterTable(_)
+        | S::AlterSequence(_)
+        | S::AlterTrigger(_)
+        | S::AlterCron(_)
+        | S::CreateSchema(_)
+        | S::CreateTable(_)
+        | S::CreateView(_)
+        | S::CreateIndex(_)
+        | S::CreateTrigger(_)
+        | S::CreateRole(_)
+        | S::CreateDomain(_)
+        | S::CreateSequence(_)
+        | S::CreateType(_)
+        | S::CreateCollation(_)
+        | S::CreateCharacterSet(_)
+        | S::CreateTranslation(_)
+        | S::CreateAssertion(_)
+        | S::CreateProcedure(_)
+        | S::CreateFunction(_)
+        | S::CreateCron(_)
+        | S::DropSchema(_)
+        | S::DropTable(_)
+        | S::DropView(_)
+        | S::DropIndex(_)
+        | S::DropTrigger(_)
+        | S::DropRole(_)
+        | S::DropDomain(_)
+        | S::DropSequence(_)
+        | S::DropType(_)
+        | S::DropCollation(_)
+        | S::DropCharacterSet(_)
+        | S::DropTranslation(_)
+        | S::DropAssertion(_)
+        | S::DropProcedure(_)
+        | S::DropFunction(_)
+        | S::DropCron(_) => SaveEffect::Modification,
+        S::Commit(_) | S::Rollback(_) | S::RollbackToSavepoint(_) | S::ReleaseSavepoint(_) => {
+            SaveEffect::TransactionEnd
         }
+        _ => SaveEffect::None,
     }
-    code.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
 }
 
 /// Print a loud, fail-closed error when persisting the database fails.
@@ -89,11 +120,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_statement_ignores_layout_and_comments() {
-        for sql in ["truncate\ntable t", "TRUNCATE\tTABLE t", "/* a */ -- b\n TRUNCATE/**/TABLE t"]
-        {
-            assert_eq!(normalize_statement(sql), "TRUNCATE TABLE T");
+    fn save_effect_follows_the_parsed_statement() {
+        for sql in [
+            "truncate\ntable t",
+            "/* a */ -- b\n TRUNCATE/**/TABLE t",
+            "WITH src AS (SELECT 41 AS [a--b]) INSERT INTO t SELECT * FROM src",
+            "WITH src AS (SELECT 1)\nDELETE FROM t",
+            "REPLACE INTO t VALUES (1)",
+        ] {
+            assert_eq!(save_effect(sql), SaveEffect::Modification, "{sql}");
         }
-        assert_eq!(normalize_statement("SELECT '-- x'"), "SELECT '-- X'");
+        assert_eq!(save_effect("/* a */ COMMIT"), SaveEffect::TransactionEnd);
+        assert_eq!(save_effect("SELECT ' INSERT '"), SaveEffect::None);
     }
 }

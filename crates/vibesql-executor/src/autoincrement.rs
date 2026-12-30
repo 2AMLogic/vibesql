@@ -340,9 +340,16 @@ pub fn remove_sequence_entry(
     for row in &rows {
         crate::delete::integrity::check_no_child_references(database, &seq_table, row)?;
     }
+    // Re-read the table: the foreign key actions above may have changed it.
     if let Some(table) = database.get_table(&seq_table) {
         let matches = sequence_name_filter(table, table_display_name);
-        database.delete_row_matching(&seq_table, matches)?;
+        while database.delete_row_matching(&seq_table, &matches)? {}
+        crate::expression_index_maintenance::rebuild_expression_indexes_after_compaction(
+            database, &seq_table,
+        );
+        crate::partial_index_maintenance::rebuild_partial_indexes_after_compaction(
+            database, &seq_table,
+        );
     }
     Ok(())
 }

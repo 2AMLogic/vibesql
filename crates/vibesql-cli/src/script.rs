@@ -9,7 +9,7 @@ use crate::{
     commands::MetaCommand,
     executor::{DbOpenOptions, SqlExecutor},
     formatter::{OutputFormat, ResultFormatter},
-    util::is_memory_database,
+    util::{is_memory_database, save_effect, SaveEffect},
 };
 
 /// Script executor - runs multiple SQL statements from files or stdin
@@ -217,24 +217,17 @@ impl ScriptExecutor {
     /// test that ran ROLLBACK after an INSERT/UPDATE/DELETE was
     /// observed to have lost data despite the rollback succeeding
     /// in memory). The next save naturally happens at COMMIT or
-    /// ROLLBACK statement boundary, both of which match
-    /// `is_modification_statement` only if we add them — instead, we
-    /// also force a save when the transaction state transitions back
-    /// to "no active transaction" after this statement.
+    /// ROLLBACK statement boundary: we also force a save when the
+    /// transaction state transitions back to "no active transaction"
+    /// after this statement.
     fn maybe_save_after_statement(&mut self, stmt: &str, persist_failed: &mut bool) {
         let Some(path) = self.database_path.clone() else {
             return;
         };
-        let in_txn = self.executor.in_transaction();
-        let should_save = is_modification_statement(stmt) && !in_txn;
         // Also save on the COMMIT/ROLLBACK boundary so the
         // post-commit (or post-rollback) state is durable.
-        let upper = stmt.trim().to_uppercase();
-        let is_txn_end = !in_txn
-            && (upper.starts_with("COMMIT")
-                || upper.starts_with("ROLLBACK")
-                || upper.starts_with("END"));
-        if should_save || is_txn_end {
+        let should_save = !self.executor.in_transaction() && save_effect(stmt) != SaveEffect::None;
+        if should_save {
             match self.executor.save_database(&path) {
                 Ok(()) => *persist_failed = false,
                 Err(e) => {
@@ -335,35 +328,6 @@ Dot-commands (SQLite-style):
 "
         );
     }
-}
-
-/// Check if a SQL statement is a modification (DDL/DML) that should trigger auto-save
-fn is_modification_statement(sql: &str) -> bool {
-    let upper = crate::util::normalize_statement(sql);
-    // Direct DDL/DML statements
-    if upper.starts_with("CREATE ")
-        || upper.starts_with("DROP ")
-        || upper.starts_with("ALTER ")
-        || upper.starts_with("INSERT ")
-        || upper.starts_with("UPDATE ")
-        || upper.starts_with("DELETE ")
-        || upper.starts_with("TRUNCATE ")
-        // REPLACE INTO is DML (delete conflicting rows + insert). Missing it
-        // meant a REPLACE-only session never checkpointed at exit (#5835).
-        || upper.starts_with("REPLACE ")
-    {
-        return true;
-    }
-    // CTEs (WITH clause) containing DML statements
-    // e.g., WITH RECURSIVE ... INSERT INTO ... SELECT ...
-    if upper.starts_with("WITH ") {
-        // Check if the CTE contains INSERT, UPDATE, or DELETE after the WITH clause
-        // Look for these keywords that aren't inside the CTE definition
-        if upper.contains(" INSERT ") || upper.contains(" UPDATE ") || upper.contains(" DELETE ") {
-            return true;
-        }
-    }
-    false
 }
 
 /// Parse SQL script into individual statements

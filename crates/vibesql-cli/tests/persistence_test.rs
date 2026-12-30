@@ -297,6 +297,42 @@ fn snapshot_saves_truncate_in_any_layout() {
 }
 
 #[test]
+fn snapshot_saves_cte_insert_with_comment_marker_in_identifier() {
+    let home = snapshot_home();
+    let db = home.path().join("cte_insert.vbsql");
+    let sql = |stmt| snapshot_sql(&home, &db, stmt);
+    sql("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+
+    sql("WITH src AS (SELECT 41 AS [a--b]) INSERT INTO t SELECT * FROM src");
+
+    assert_eq!(sql("SELECT id FROM t"), [["41"]]);
+}
+
+#[test]
+fn counter_removal_maintains_unique_index_before_reopen() {
+    let home = snapshot_home();
+    let db = home.path().join("unique_counter.vbsql");
+    let snapshot = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO t VALUES (41);
+         CREATE TABLE sqlite_sequence(seq, name TEXT UNIQUE);
+         INSERT INTO sqlite_sequence VALUES (41,'t');";
+
+    for removal in
+        ["TRUNCATE TABLE t", "DROP TABLE t; CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)"]
+    {
+        fs::write(&db, snapshot).unwrap();
+        // One process, so the insert sees the indexes the removal left behind.
+        let rows = snapshot_sql(
+            &home,
+            &db,
+            &format!("{removal}; INSERT INTO t VALUES (NULL); SELECT id FROM t"),
+        );
+        assert_eq!(rows.last().unwrap(), &["1"], "{removal}");
+        assert_eq!(snapshot_sql(&home, &db, "SELECT seq, name FROM sqlite_sequence"), [["1", "t"]]);
+    }
+}
+
+#[test]
 fn snapshot_sequence_foreign_key_rejects_drop_and_truncate() {
     let home = snapshot_home();
     let db = home.path().join("counter_parent.vbsql");

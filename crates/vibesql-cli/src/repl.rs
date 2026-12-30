@@ -7,7 +7,7 @@ use crate::{
     commands::MetaCommand,
     executor::{DbOpenOptions, SqlExecutor},
     formatter::{OutputFormat, ResultFormatter},
-    util::is_memory_database,
+    util::{is_memory_database, save_effect, SaveEffect},
 };
 
 #[derive(Debug, Clone)]
@@ -102,13 +102,8 @@ impl Repl {
                                 // boundary so the final state is durable.
                                 if let Some(ref path) = self.database_path {
                                     let in_txn = self.executor.in_transaction();
-                                    let should_save = is_modification_statement(&line) && !in_txn;
-                                    let upper = line.trim().to_uppercase();
-                                    let is_txn_end = !in_txn
-                                        && (upper.starts_with("COMMIT")
-                                            || upper.starts_with("ROLLBACK")
-                                            || upper.starts_with("END"));
-                                    if should_save || is_txn_end {
+                                    let effect = save_effect(&line);
+                                    if !in_txn && effect != SaveEffect::None {
                                         self.has_modifications = true;
                                         if let Err(e) = self.executor.save_database(path) {
                                             // Loud, fail-closed error (issue
@@ -122,7 +117,7 @@ impl Repl {
                                                 &e,
                                             );
                                         }
-                                    } else if is_modification_statement(&line) {
+                                    } else if effect == SaveEffect::Modification {
                                         // Mark dirty so the exit-time save runs.
                                         self.has_modifications = true;
                                     }
@@ -328,19 +323,4 @@ Examples:
 "
         );
     }
-}
-
-/// Check if a SQL statement is a modification (DDL/DML) that should trigger auto-save
-fn is_modification_statement(sql: &str) -> bool {
-    let upper = crate::util::normalize_statement(sql);
-    upper.starts_with("CREATE ")
-        || upper.starts_with("DROP ")
-        || upper.starts_with("ALTER ")
-        || upper.starts_with("INSERT ")
-        || upper.starts_with("UPDATE ")
-        || upper.starts_with("DELETE ")
-        || upper.starts_with("TRUNCATE ")
-        // REPLACE INTO is DML (delete conflicting rows + insert). Missing it
-        // meant a REPLACE-only session never checkpointed at exit (#5835).
-        || upper.starts_with("REPLACE ")
 }
