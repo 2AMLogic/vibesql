@@ -126,11 +126,23 @@ impl<'a> Arm<'a> {
             };
             let mut aliases = aliases.iter().flatten();
             for (source, relation) in sources?.iter().enumerate() {
-                if qualifier.is_some_and(|name| !matches_qualifier(relation, name)) {
-                    continue;
+                if !relation.wildcard_order_known {
+                    return None;
+                }
+                if let Some(name) = qualifier {
+                    if !matches_qualifier(relation, name) {
+                        // A join alias refers to the joined output, whose
+                        // wildcard order may differ from the base relations.
+                        if is_join_alias(relation, name) {
+                            return None;
+                        }
+                        continue;
+                    }
                 }
                 for (column, definition) in relation.columns.iter().enumerate() {
-                    if qualifier.is_none() && definition.hidden_for_star {
+                    if definition.hidden_for_qualified_star
+                        || (qualifier.is_none() && definition.hidden_for_star)
+                    {
                         continue;
                     }
                     projections.push(Projection::Column(
@@ -198,11 +210,15 @@ fn matches_qualifier(source: &WildcardSource, table: &str) -> bool {
                 .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table)))
 }
 
+fn is_join_alias(source: &WildcardSource, qualifier: &str) -> bool {
+    source.join_aliases.iter().any(|alias| alias.eq_ignore_ascii_case(qualifier))
+}
+
 fn bind_column(sources: &[WildcardSource], column: &ColumnIdentifier) -> Option<SourceColumn> {
     let table = column.table_canonical();
     let name = column.column_canonical();
     let candidates = sources.iter().enumerate().filter(|(_, source)| {
-        table.is_none_or(|table| matches_qualifier(source, table))
+        table.is_none_or(|table| matches_qualifier(source, table) || is_join_alias(source, table))
             && column.schema_canonical().is_none_or(|schema| {
                 source.owner.as_deref().is_some_and(|owner| {
                     owner.eq_ignore_ascii_case(schema)
@@ -213,8 +229,9 @@ fn bind_column(sources: &[WildcardSource], column: &ColumnIdentifier) -> Option<
     let mut declared = candidates.clone().flat_map(|(source, relation)| {
         relation.columns.iter().enumerate().filter_map(move |(index, definition)| {
             (definition.name.eq_ignore_ascii_case(name)
-                && (table.is_some() || !definition.hidden_for_star))
-                .then_some(SourceColumn { source, column: index })
+                && (!definition.hidden_for_star
+                    || table.is_some_and(|table| matches_qualifier(relation, table))))
+            .then_some(SourceColumn { source, column: index })
         })
     });
     if let Some(first) = declared.next() {

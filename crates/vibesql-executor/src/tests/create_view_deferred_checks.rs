@@ -150,6 +150,8 @@ fn alter_accepts_compound_views_whose_order_by_terms_match() {
         "SELECT 1 UNION SELECT upper(b) COLLATE nocase FROM a ORDER BY upper(b)",
         "SELECT abs(b) COLLATE nocase FROM a UNION SELECT 1 ORDER BY abs(b) COLLATE nocase COLLATE binary",
         "SELECT a.* FROM a UNION SELECT 1 ORDER BY a.b",
+        "SELECT value FROM json_each('[2]') AS j UNION SELECT 1 ORDER BY j.value",
+        "SELECT json FROM json_each('[2]') AS j UNION SELECT '[]' ORDER BY j.json",
     ] {
         let view = format!("CREATE VIEW c AS {}", body);
         let mut db = setup(&["CREATE TABLE a(b)", &view]);
@@ -193,4 +195,19 @@ fn compound_order_by_retains_the_outer_collation_for_sorting() {
     exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
     let rows = exec(&mut db, "SELECT n FROM v").unwrap();
     assert_eq!(rows.iter().map(|row| row.values[0].to_string()).collect::<Vec<_>>(), ["Z", "a"]);
+}
+
+#[test]
+fn compound_order_by_resolves_aliased_join_columns() {
+    let mut db = setup(&[
+        "CREATE TABLE a(x)",
+        "CREATE TABLE b(x)",
+        "INSERT INTO a VALUES(2)",
+        "INSERT INTO b VALUES(2)",
+        "CREATE TABLE t(c)",
+        "CREATE VIEW v AS SELECT x FROM (a JOIN b USING(x)) AS j UNION SELECT 3 ORDER BY j.x",
+    ]);
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    let rows = exec(&mut db, "SELECT * FROM v").unwrap();
+    assert_eq!(rows.iter().map(|row| row.values[0].to_string()).collect::<Vec<_>>(), ["2", "3"]);
 }

@@ -1096,6 +1096,8 @@ fn legacy_cte_schema(
 pub(super) struct WildcardColumn {
     pub(super) name: String,
     pub(super) hidden_for_star: bool,
+    /// An explicit reference can still name a virtual table's hidden column.
+    pub(super) hidden_for_qualified_star: bool,
 }
 
 /// A FROM-clause source resolved for wildcard expansion: the effective
@@ -1107,11 +1109,33 @@ pub(super) struct WildcardSource {
     pub(super) owner: Option<String>,
     /// Column index for ROWID if exposed, or columns.len() for an implicit rowid.
     pub(super) rowid_index: Option<usize>,
+    pub(super) join_aliases: Vec<String>,
+    pub(super) wildcard_order_known: bool,
+}
+
+impl WildcardSource {
+    fn new(qualifier: String, columns: Vec<WildcardColumn>) -> Self {
+        Self {
+            qualifier,
+            columns,
+            owner: None,
+            rowid_index: None,
+            join_aliases: Vec::new(),
+            wildcard_order_known: true,
+        }
+    }
 }
 
 /// Wrap plain column names as star-visible wildcard columns.
 fn visible_columns(names: Vec<String>) -> Vec<WildcardColumn> {
-    names.into_iter().map(|name| WildcardColumn { name, hidden_for_star: false }).collect()
+    names
+        .into_iter()
+        .map(|name| WildcardColumn {
+            name,
+            hidden_for_star: false,
+            hidden_for_qualified_star: false,
+        })
+        .collect()
 }
 
 /// Resolve a catalog view's output column names *statically*, without executing
@@ -1151,11 +1175,14 @@ fn expand_wildcard_names(
                 return Some(alias_names.clone());
             }
             let sources = collect_from_sources(stmt.from.as_ref()?, database, prior_ctes)?;
+            if sources.iter().any(|source| !source.wildcard_order_known) {
+                return None;
+            }
             Some(
                 sources
                     .into_iter()
                     .flat_map(|s| s.columns)
-                    .filter(|c| !c.hidden_for_star)
+                    .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                     .map(|c| c.name)
                     .collect(),
             )
@@ -1168,9 +1195,15 @@ fn expand_wildcard_names(
             sources
                 .into_iter()
                 .find(|s| s.qualifier.eq_ignore_ascii_case(qualifier))
-                // Qualified wildcards keep ALL of the source's columns,
-                // including NATURAL/USING join columns hidden from plain `*`
-                .map(|s| s.columns.into_iter().map(|c| c.name).collect())
+                // Qualified wildcards keep the source's NATURAL/USING columns.
+                .filter(|s| s.wildcard_order_known)
+                .map(|s| {
+                    s.columns
+                        .into_iter()
+                        .filter(|c| !c.hidden_for_qualified_star)
+                        .map(|c| c.name)
+                        .collect()
+                })
         }
         vibesql_ast::SelectItem::Expression { .. } => None,
     }
@@ -1232,21 +1265,12 @@ pub(super) fn collect_from_sources(
 
             let qualifier = alias.clone().unwrap_or_else(|| name.clone());
             Some(vec![WildcardSource {
-                qualifier,
-                columns: visible_columns(columns),
                 owner,
                 rowid_index,
+                ..WildcardSource::new(qualifier, visible_columns(columns))
             }])
         }
         vibesql_ast::FromClause::Join { left, right, natural, using_columns, alias, .. } => {
-            // Non-goal: aliased parenthesized NATURAL/USING joins
-            // (`(a JOIN b USING(k)) AS j`) hoist the USING columns to the
-            // front under SQLite semantics (#4916). Static expansion does not
-            // model that reordering, so fall back to legacy naming.
-            if alias.is_some() && (*natural || using_columns.is_some()) {
-                return None;
-            }
-
             let mut sources = collect_from_sources(left, database, prior_ctes)?;
             let mut right_sources = collect_from_sources(right, database, prior_ctes)?;
 
@@ -1267,13 +1291,13 @@ pub(super) fn collect_from_sources(
                     let left_visible: Vec<&str> = sources
                         .iter()
                         .flat_map(|s| s.columns.iter())
-                        .filter(|c| !c.hidden_for_star)
+                        .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                         .map(|c| c.name.as_str())
                         .collect();
                     right_sources
                         .iter()
                         .flat_map(|s| s.columns.iter())
-                        .filter(|c| !c.hidden_for_star)
+                        .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                         .filter(|c| left_visible.iter().any(|l| l.eq_ignore_ascii_case(&c.name)))
                         .map(|c| c.name.clone())
                         .collect()
@@ -1291,6 +1315,13 @@ pub(super) fn collect_from_sources(
             }
 
             sources.extend(right_sources);
+            if let Some(alias) = alias {
+                for source in &mut sources {
+                    source.join_aliases.push(alias.clone());
+                    // Aliased NATURAL/USING joins reorder wildcard output (#4916).
+                    source.wildcard_order_known &= !*natural && using_columns.is_none();
+                }
+            }
             Some(sources)
         }
         vibesql_ast::FromClause::Subquery { query, alias, column_aliases } => {
@@ -1299,12 +1330,7 @@ pub(super) fn collect_from_sources(
             } else {
                 collect_select_list_columns(query, database, prior_ctes)?
             };
-            Some(vec![WildcardSource {
-                qualifier: alias.clone(),
-                columns: visible_columns(columns),
-                owner: None,
-                rowid_index: None,
-            }])
+            Some(vec![WildcardSource::new(alias.clone(), visible_columns(columns))])
         }
         vibesql_ast::FromClause::Values { rows, alias, column_aliases } => {
             let columns = if let Some(aliases) = column_aliases {
@@ -1313,26 +1339,34 @@ pub(super) fn collect_from_sources(
                 let first_row = rows.first()?;
                 (0..first_row.len()).map(|i| format!("col{}", i)).collect()
             };
-            Some(vec![WildcardSource {
-                qualifier: alias.clone(),
-                columns: visible_columns(columns),
-                owner: None,
-                rowid_index: None,
-            }])
+            Some(vec![WildcardSource::new(alias.clone(), visible_columns(columns))])
         }
-        vibesql_ast::FromClause::TableFunction { alias, column_aliases, .. } => {
-            // Only statically resolvable when both an alias and an explicit
-            // column-alias list are present; otherwise fall back to legacy
-            // naming (the function is not yet executable to derive columns).
-            match (alias, column_aliases) {
-                (Some(qualifier), Some(aliases)) => Some(vec![WildcardSource {
-                    qualifier: qualifier.clone(),
-                    columns: visible_columns(aliases.clone()),
-                    owner: None,
-                    rowid_index: None,
-                }]),
-                _ => None,
+        vibesql_ast::FromClause::TableFunction { name, alias, column_aliases, .. } => {
+            if !matches!(name.as_str(), "json_each" | "json_tree") {
+                return None;
             }
+            let schema = super::scan::table_function::build_schema(
+                name,
+                alias.as_ref(),
+                column_aliases.as_ref(),
+            )
+            .ok()?;
+            let qualifier = alias.as_ref().unwrap_or(name);
+            let (_, table) = schema.get_table(qualifier)?;
+            let columns = table
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| WildcardColumn {
+                    name: column.name.clone(),
+                    hidden_for_star: false,
+                    hidden_for_qualified_star: schema.is_column_always_hidden(index),
+                })
+                .collect();
+            Some(vec![WildcardSource {
+                rowid_index: Some(table.columns.len()),
+                ..WildcardSource::new(qualifier.clone(), columns)
+            }])
         }
     }
 }
