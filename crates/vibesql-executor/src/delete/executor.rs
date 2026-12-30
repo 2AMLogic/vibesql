@@ -1271,6 +1271,11 @@ fn execute_truncate(database: &mut Database, table_name: &str) -> Result<usize, 
     // (see truncate/core.rs::execute_truncate).
     database.rebuild_indexes(table_name);
 
+    // The clear bypasses the per-row delete log, so log the emptied table.
+    if row_count > 0 {
+        database.emit_wal_replace_table(table_name)?;
+    }
+
     // Invalidate the database-level columnar cache since table data changed.
     // Both the table-level (via clear()) and database-level invalidations are
     // necessary because they manage separate caches at different levels.

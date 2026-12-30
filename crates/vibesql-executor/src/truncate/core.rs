@@ -84,6 +84,11 @@ pub fn execute_truncate(database: &mut Database, table_name: &str) -> Result<usi
     // This ensures auto-created indexes for PK/UNIQUE constraints are also cleared
     database.rebuild_indexes(table_name);
 
+    // The clear bypasses the per-row delete log, so log the emptied table.
+    if row_count > 0 {
+        database.emit_wal_replace_table(table_name)?;
+    }
+
     // Invalidate the database-level columnar cache since table data changed.
     // Note: table.clear() invalidates the table-level cache.
     // Both invalidations are necessary because they manage separate caches:

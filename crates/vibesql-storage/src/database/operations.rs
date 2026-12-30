@@ -806,8 +806,8 @@ impl Operations {
         self.index_manager.is_index_pending_rebuild(index_name)
     }
 
-    /// List reloaded expression indexes needing rebuild as `(index, table)`.
-    pub fn pending_expression_rebuilds(&self) -> Vec<(String, String)> {
+    /// List reloaded expression indexes needing rebuild.
+    pub fn pending_expression_rebuilds(&self) -> Vec<&super::indexes::IndexMetadata> {
         self.index_manager.pending_expression_rebuilds()
     }
 

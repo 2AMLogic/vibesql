@@ -113,6 +113,9 @@ pub struct JsonIndex {
     #[serde(default, skip_serializing_if = "JsonIndexKind::is_btree")]
     pub kind: JsonIndexKind,
     pub name: String,
+    /// Owning schema of a B-tree index (1.1+); `table` is then unqualified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     pub table: String,
     pub columns: Vec<JsonIndexColumn>,
     #[serde(default)]
@@ -297,10 +300,11 @@ impl Database {
         let mut indexes: Vec<_> = self
             .persistable_indexes_with_export_names()
             .into_iter()
-            .map(|(name, metadata)| JsonIndex {
+            .map(|(_, metadata)| JsonIndex {
                 kind: JsonIndexKind::BTree,
-                name,
-                table: metadata.persisted_table_name().into_owned(),
+                name: metadata.index_name.clone(),
+                schema: Some(metadata.schema.clone()),
+                table: self.index_bare_table_name(metadata).to_string(),
                 columns: metadata
                     .columns
                     .iter()
@@ -341,6 +345,7 @@ impl Database {
         indexes.extend(self.persistable_fulltext_indexes().map(|meta| JsonIndex {
             kind: JsonIndexKind::Fulltext,
             name: meta.index_name.clone(),
+            schema: None,
             table: format!("{}.{}", meta.schema, meta.table_name),
             columns: meta.columns.iter().cloned().map(JsonIndexColumn::FulltextField).collect(),
             unique: false,
@@ -641,7 +646,21 @@ fn json_database_to_db(json_db: JsonDatabase) -> Result<Database, StorageError> 
 
         // Only create index if it has at least one column
         if !columns.is_empty() {
-            db.create_index(json_index.name, json_index.table, json_index.unique, columns)?;
+            match json_index.schema {
+                Some(schema) => {
+                    let lookup_name = format!("{schema}.{}", json_index.table);
+                    db.create_index_for_table(
+                        json_index.name,
+                        json_index.table,
+                        &lookup_name,
+                        json_index.unique,
+                        columns,
+                    )?;
+                }
+                None => {
+                    db.create_index(json_index.name, json_index.table, json_index.unique, columns)?
+                }
+            }
         }
     }
 
@@ -764,7 +783,8 @@ fn json_value_to_sql(
             Ok(SqlValue::Character(arcstr::ArcStr::from(s.as_str())))
         }
         (serde_json::Value::String(s), DataType::Varchar { .. })
-        | (serde_json::Value::String(s), DataType::Name) => {
+        | (serde_json::Value::String(s), DataType::Name)
+        | (serde_json::Value::String(s), DataType::CharacterLargeObject) => {
             Ok(SqlValue::Varchar(arcstr::ArcStr::from(s.as_str())))
         }
         (serde_json::Value::Bool(b), DataType::Boolean) => Ok(SqlValue::Boolean(*b)),

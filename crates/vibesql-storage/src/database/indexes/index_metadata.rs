@@ -154,17 +154,6 @@ pub struct IndexMetadata {
 }
 
 impl IndexMetadata {
-    /// Table reference in snapshots, which reopen with main as the current schema.
-    pub(crate) fn persisted_table_name(&self) -> std::borrow::Cow<'_, str> {
-        if self.schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA)
-            || self.table_name.contains('.')
-        {
-            std::borrow::Cow::Borrowed(&self.table_name)
-        } else {
-            std::borrow::Cow::Owned(format!("{}.{}", self.schema, self.table_name))
-        }
-    }
-
     /// Returns `true` when this index is partial (has a WHERE predicate).
     #[inline]
     pub fn is_partial(&self) -> bool {

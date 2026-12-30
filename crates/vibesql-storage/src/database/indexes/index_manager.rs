@@ -457,16 +457,11 @@ impl IndexManager {
     }
 
     /// List the expression indexes that were reloaded with an empty body and
-    /// still need rebuilding, as `(index_name, table_name)` pairs. The executor
-    /// iterates this to repopulate each index by evaluating its expression over
-    /// the table's rows (see `rebuild_pending_expression_indexes`).
-    pub fn pending_expression_rebuilds(&self) -> Vec<(String, String)> {
-        self.pending_expression_rebuilds
-            .iter()
-            .filter_map(|key| {
-                self.indexes.get(key).map(|meta| (meta.index_name.clone(), meta.table_name.clone()))
-            })
-            .collect()
+    /// still need rebuilding. The executor repopulates each by
+    /// evaluating its expression over the table's rows (see
+    /// `rebuild_pending_expression_indexes`).
+    pub fn pending_expression_rebuilds(&self) -> Vec<&IndexMetadata> {
+        self.pending_expression_rebuilds.iter().filter_map(|key| self.indexes.get(key)).collect()
     }
 
     /// Empty the body of every expression and partial index on `table_name` and

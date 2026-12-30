@@ -418,7 +418,34 @@ impl Database {
     /// List reloaded expression indexes still needing rebuild, as
     /// `(index_name, table_name)` pairs (issue #5784).
     pub fn pending_expression_rebuilds(&self) -> Vec<(String, String)> {
-        self.operations.pending_expression_rebuilds()
+        // Schema-qualify both names: bare ones resolve temp-first, so a rebuild
+        // could read a same-named table (or fill an index) in another schema.
+        self.operations
+            .pending_expression_rebuilds()
+            .into_iter()
+            .map(|meta| {
+                (
+                    format!("{}.{}", meta.schema, meta.index_name),
+                    format!("{}.{}", meta.schema, self.index_bare_table_name(meta)),
+                )
+            })
+            .collect()
+    }
+
+    /// The table of `meta` without its schema qualifier. A stored name that is
+    /// itself a table of the owning schema is kept whole, dots included.
+    pub(crate) fn index_bare_table_name<'a>(
+        &self,
+        meta: &'a super::indexes::IndexMetadata,
+    ) -> &'a str {
+        let name = meta.table_name.as_str();
+        if self.get_table(&format!("{}.{}", meta.schema, name)).is_some() {
+            return name;
+        }
+        match name.split_once('.') {
+            Some((schema, bare)) if schema.eq_ignore_ascii_case(&meta.schema) => bare,
+            _ => name,
+        }
     }
 
     /// Repopulate a reloaded expression index body from executor-computed

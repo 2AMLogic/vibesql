@@ -978,9 +978,14 @@ impl Database {
     where
         F: FnMut(&Row) -> bool + Clone,
     {
-        let (row_index, old_values, resolved_name) = {
+        // The physical `schema.table` key: a bare display name could resolve
+        // to a same-named table in another schema when logged.
+        let key = self
+            .resolve_table_key_for_write(table_name)
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
+        let (row_index, old_values, display_name) = {
             let table = self
-                .get_table(table_name)
+                .get_table(&key)
                 .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
             let mut p = predicate.clone();
             let Some((row_index, row)) = table.scan_live().find(|(_, row)| p(row)) else {
@@ -989,14 +994,14 @@ impl Database {
             (row_index, row.values.to_vec(), table.schema.name.clone())
         };
 
-        if !self.is_temp_table(&resolved_name) {
-            self.emit_wal_delete(&resolved_name, row_index as u64, old_values);
-        }
+        // Skips session-scoped (temp / ATTACHed) tables itself.
+        self.emit_wal_delete(&key, row_index as u64, old_values);
 
-        let table_mut = self.get_table_mut(table_name).unwrap();
+        let table_mut = self.get_table_mut(&key).unwrap();
         table_mut.delete_where(predicate);
 
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&display_name);
+        self.columnar_cache.invalidate(&key);
 
         Ok(true)
     }

@@ -179,7 +179,13 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     for metadata in indexes {
         // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
-        write_string(writer, &metadata.persisted_table_name())?;
+        // v22+: encoded like the table records above.
+        let table = db.index_bare_table_name(metadata);
+        if metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.') {
+            write_string(writer, &format!("{}.{table}", metadata.schema))?;
+        } else {
+            write_string(writer, table)?;
+        }
         write_bool(writer, metadata.unique)?;
 
         // Write indexed columns
@@ -957,21 +963,29 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // loaded. Creating it as a full index and attaching the predicate
         // afterwards left the body empty, because the post-load storage rebuild
         // skips partial indexes (issue #6915).
-        let (owner, bare) =
-            table_name.split_once('.').unwrap_or((vibesql_catalog::DEFAULT_SCHEMA, &table_name));
+        // Before v22 the name is the bare name of a main table, dots included,
+        // unless main has no such table.
+        let main = vibesql_catalog::DEFAULT_SCHEMA;
+        let whole_name_in_main =
+            version < 22 && db.get_table(&format!("{main}.{table_name}")).is_some();
+        let (owner, bare) = match table_name.split_once('.') {
+            Some((owner, bare)) if !whole_name_in_main => (owner.to_string(), bare.to_string()),
+            _ => (main.to_string(), table_name),
+        };
+        let lookup_name = format!("{owner}.{bare}");
         match &where_clause {
             Some(predicate) => db.create_index_partial_deferred_for_table(
                 index_name.clone(),
-                bare.to_string(),
-                &table_name,
+                bare.clone(),
+                &lookup_name,
                 unique,
                 columns.clone(),
                 Box::new(predicate.clone()),
             ),
             None => db.create_index_for_table(
                 index_name.clone(),
-                bare.to_string(),
-                &table_name,
+                bare.clone(),
+                &lookup_name,
                 unique,
                 columns.clone(),
             ),
@@ -988,12 +1002,12 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         let catalog_columns = convert_ast_columns_to_catalog(&columns);
         let catalog_meta = vibesql_catalog::IndexMetadata::new(
             index_name.clone(),
-            bare.to_string(),
+            bare,
             vibesql_catalog::IndexType::BTree,
             catalog_columns,
             unique,
         )
-        .with_schema(owner.to_string())
+        .with_schema(owner)
         .with_where_clause(where_clause)
         .with_sql_source(sql_source);
         db.catalog.add_index(catalog_meta).map_err(|e| {

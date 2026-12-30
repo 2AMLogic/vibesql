@@ -139,11 +139,12 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
     // (`begin_depth > 0`); top-level CASE expressions split on their `;`.
     let mut case_depth: u32 = 0;
 
-    for line in content.lines() {
+    // Not `lines()`: a `\r` inside a quoted context is data.
+    for line in content.split('\n') {
         let trimmed = line.trim();
 
-        // Skip full-line comments and empty lines
-        if trimmed.starts_with("--") || trimmed.is_empty() {
+        // Skip full-line comments and empty lines, unless they are quoted text
+        if quote.is_none() && (trimmed.starts_with("--") || trimmed.is_empty()) {
             continue;
         }
 
@@ -268,17 +269,14 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
             i += 1;
         }
 
-        // Re-insert the line break that `content.lines()` stripped, rather than
-        // collapsing it to a single space. The on-disk dump stores the verbatim
-        // multi-line `CREATE TABLE` text (issue #5619); the executor captures the
-        // statement string we return here as `sqlite_master.sql`, so flattening
-        // newlines to spaces would silently rewrite the user's formatting on a
-        // .sql reload. A newline is whitespace to the SQL parser, so statement
-        // splitting and re-parsing are unaffected. The `quote.is_none()` guard
-        // matches the prior behavior (no separator injected mid-literal).
-        if quote.is_none() {
-            current_statement.push('\n');
+        // Re-insert the line break removed by the split. Inside a quoted
+        // context it is data; outside one it preserves the verbatim multi-line
+        // `CREATE TABLE` text that becomes `sqlite_master.sql` (issue #5619).
+        if quote.is_none() && current_statement.ends_with('\r') {
+            current_statement.pop();
         }
+        current_statement.push('\n');
+        escape_next = false;
     }
 
     // Handle any remaining statement

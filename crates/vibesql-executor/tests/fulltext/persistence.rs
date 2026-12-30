@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
-use vibesql_executor::load_sql_dump;
+use vibesql_executor::{load_sql_dump, rebuild_pending_expression_indexes};
 use vibesql_storage::{
-    database::indexes::fulltext::{Bm25Params, FulltextQuery},
+    database::indexes::{
+        fulltext::{Bm25Params, FulltextQuery},
+        IndexData,
+    },
     wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager},
     Database, FulltextIndexMetadata, StorageError,
 };
@@ -235,5 +238,112 @@ fn malformed_sql_dump_definitions_fail_during_load() {
     ] {
         std::fs::write(file.path(), format!("CREATE TABLE docs(body TEXT);\n{sql};")).unwrap();
         assert!(load_sql_dump(file.path()).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn committed_full_table_clears_are_logged() {
+    for (statement, checkpoint) in
+        [("DELETE FROM docs", false), ("DELETE FROM docs", true), ("TRUNCATE TABLE docs", false)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = logged_db(dir.path());
+        ok(&mut db, "CREATE TABLE docs(body TEXT)");
+        db.create_fulltext_index("Search", "docs", &["body"]).unwrap();
+        ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+        if checkpoint {
+            db.sync_persistence().unwrap();
+            let lsn = db.persistence_next_lsn().unwrap() - 1;
+            CheckpointWriter::new(dir.path().join("checkpoints"))
+                .unwrap()
+                .create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 1)
+                .unwrap();
+            db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+        }
+        ok(&mut db, "BEGIN");
+        ok(&mut db, statement);
+        ok(&mut db, "COMMIT");
+        let loaded = reopen(&db, dir.path());
+        assert_eq!(loaded.get_table("docs").unwrap().scan_live().count(), 0, "{statement}");
+        assert_index(&loaded, "main", "Search", "docs", &["body"]);
+    }
+}
+
+#[test]
+fn direct_delete_replays_in_its_own_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = logged_db(dir.path());
+    ok(&mut db, "CREATE SCHEMA archive");
+    for table in ["docs", "archive.docs"] {
+        ok(&mut db, &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY AUTOINCREMENT)"));
+        ok(&mut db, &format!("INSERT INTO {table} VALUES (7)"));
+    }
+    ok(&mut db, "DROP TABLE archive.docs");
+    let sequence_rows =
+        |db: &Database| db.get_table("main.sqlite_sequence").unwrap().scan_live().count();
+    assert_eq!(sequence_rows(&db), 1);
+    assert_eq!(sequence_rows(&reopen(&db, dir.path())), 1);
+}
+
+#[test]
+fn snapshots_keep_index_owners_and_dotted_table_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::new();
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE docs(id INTEGER, body TEXT)");
+    ok(&mut db, "CREATE TABLE archive.docs(id INTEGER, body TEXT)");
+    ok(&mut db, "INSERT INTO main.docs VALUES (10, 'a')");
+    ok(&mut db, "INSERT INTO archive.docs VALUES (20, 'b')");
+    ok(&mut db, "CREATE INDEX main.by_body ON docs(body)");
+    ok(&mut db, "CREATE INDEX archive.by_body ON docs(body)");
+    ok(&mut db, "CREATE INDEX archive.by_id ON docs(id) WHERE id > 0");
+    ok(&mut db, r#"CREATE TABLE main."archive.docs"(body TEXT)"#);
+    ok(&mut db, r#"CREATE INDEX dotted ON main."archive.docs"(body)"#);
+    db.create_fulltext_index("Search", "main.archive.docs", &["body"]).unwrap();
+
+    // Not `snapshots()`: SQL replay reads a quoted dotted name as qualified.
+    let (binary, json) = (dir.path().join("db.vbsql"), dir.path().join("db.json"));
+    db.save_binary(&binary).unwrap();
+    db.save_json(&json).unwrap();
+    for mut loaded in [Database::load_binary(&binary).unwrap(), Database::load_json(json).unwrap()]
+    {
+        assert!(rebuild_pending_expression_indexes(&mut loaded).unwrap().is_empty());
+        for name in ["main.by_body", "archive.by_body"] {
+            let (owner, bare) = name.split_once('.').unwrap();
+            let index = loaded.get_index(name).unwrap();
+            assert_eq!((index.schema.as_str(), index.index_name.as_str()), (owner, bare));
+        }
+        assert_eq!(loaded.get_index("dotted").unwrap().table_name, "archive.docs");
+        assert_index(&loaded, "main", "Search", "archive.docs", &["body"]);
+    }
+    let mut loaded = Database::load_binary(binary).unwrap();
+    rebuild_pending_expression_indexes(&mut loaded).unwrap();
+    let Some(IndexData::InMemory { data }) = loaded.get_index_data("archive.by_id") else {
+        panic!("archive.by_id has no in-memory body");
+    };
+    let keys: Vec<_> = data.keys().map(|k| format!("{:?}", k[0])).collect();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].contains("20"), "{keys:?}");
+}
+
+#[test]
+fn snapshots_keep_clob_and_multiline_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::new();
+    ok(&mut db, "CREATE TABLE docs(body CLOB)");
+    let body = "green\npear\r\n\n-- not a comment\r\ntail \\";
+    ok(&mut db, "CREATE TABLE notes(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    ok(&mut db, "INSERT INTO notes VALUES ('green\npear\r\n\n-- not a comment\r\ntail')");
+    db.create_fulltext_index("Search", "docs", &["body"]).unwrap();
+    db.create_fulltext_index("two\n\n--lines", "notes", &["body"]).unwrap();
+
+    let expected = body.trim_end_matches(" \\");
+    for loaded in snapshots(&db, dir.path()) {
+        assert_index(&loaded, "main", "Search", "docs", &["body"]);
+        assert_index(&loaded, "main", "two\n\n--lines", "notes", &["body"]);
+        let notes = loaded.get_table("notes").unwrap();
+        let (_, row) = notes.scan_live().next().unwrap();
+        assert_eq!(row.values[0], SqlValue::Varchar(expected.into()));
     }
 }

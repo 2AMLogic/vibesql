@@ -4296,8 +4296,9 @@ fn execute_all(ex: &mut SqlExecutor, statements: &[&str]) {
     }
 }
 
-/// The export targets have one index namespace, so same-named indexes of two
-/// persistent schemas need distinct names there, in either creation order.
+/// SQLite export has one index namespace, so same-named indexes of two
+/// persistent schemas need distinct names there, in either creation order. JSON
+/// records the owning schema and keeps each declared name.
 #[test]
 fn test_exports_keep_same_named_indexes_of_persistent_schemas() {
     // Returns an executor holding a `proj` index and a `main` namesake.
@@ -4324,14 +4325,16 @@ fn test_exports_keep_same_named_indexes_of_persistent_schemas() {
     for proj_first in [true, false] {
         let dir = tempfile::tempdir().unwrap();
 
-        // JSON: the file must reload, both entries intact.
+        // JSON: the file must reload, both entries intact in their schemas.
         let json_path = dir.path().join("dump.json");
         setup("t", proj_first).db.save_json(&json_path).unwrap();
         let loaded = vibesql_storage::Database::load_json(&json_path).unwrap();
-        let mut names: Vec<String> =
-            loaded.iter_index_metadata().map(|m| m.index_name.clone()).collect();
+        let mut names: Vec<(String, String)> = loaded
+            .iter_index_metadata()
+            .map(|m| (m.schema.clone(), m.index_name.clone()))
+            .collect();
         names.sort();
-        assert_eq!(names, ["proj.SaMe", "same"]);
+        assert_eq!(names, [("main".into(), "same".into()), ("proj".into(), "SaMe".into())]);
 
         // SQLite: tables share one namespace too, so theirs must differ.
         let sqlite_path = dir.path().join("dump.db");
