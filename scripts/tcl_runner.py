@@ -1067,7 +1067,6 @@ TCL_DETAIL_PREFIX = "##TCLTEST## "
 #   incomplete - the tclsh worker died early (killed by a signal, or the shim
 #                crashed before printing its "Tests run:" summary trailer)
 #   error      - the runner itself failed to launch/process the file
-MARKER_STATUSES = ("timeout", "incomplete", "error")
 
 
 def _parse_shim_output(output: str, test_file: str) -> tuple[int, int, int, list[str], list["TestResult"], str, bool]:
@@ -1157,15 +1156,17 @@ def _parse_shim_output(output: str, test_file: str) -> tuple[int, int, int, list
 
 
 def _counts_from_details(per_test_results: list["TestResult"]) -> tuple[int, int, int]:
-    """Derive (passed, failed, skipped) counts from per-test detail rows.
+    """Tally (passed, failed, skipped) from per-test detail rows in one pass.
 
-    Used when the shim's summary trailer is absent (worker killed/crashed),
-    so the trailer counts are missing or untrustworthy.
+    Rows with any other status are not counted. These are the file's totals when
+    the shim's summary trailer is absent (worker killed/crashed/timed out), and
+    the baseline for trailer reconciliation on a complete run.
     """
-    passed = sum(1 for r in per_test_results if r.status == "passed")
-    failed = sum(1 for r in per_test_results if r.status == "failed")
-    skipped = sum(1 for r in per_test_results if r.status == "skipped")
-    return passed, failed, skipped
+    counts = {"passed": 0, "failed": 0, "skipped": 0}
+    for r in per_test_results:
+        if r.status in counts:
+            counts[r.status] += 1
+    return counts["passed"], counts["failed"], counts["skipped"]
 
 
 def _reconcile_details_to_counts(
@@ -1196,12 +1197,13 @@ def _reconcile_details_to_counts(
     guarantees ``tcl_test_runs`` and ``tcl_test_results`` reconcile exactly for
     every future run.
     """
-    have = {"passed": 0, "failed": 0, "skipped": 0}
-    for r in per_test_results:
-        if r.status in have:
-            have[r.status] += 1
-    for status, target in (("passed", passed), ("failed", failed), ("skipped", skipped)):
-        deficit = target - have[status]
+    have_passed, have_failed, have_skipped = _counts_from_details(per_test_results)
+    for status, target, have in (
+        ("passed", passed, have_passed),
+        ("failed", failed, have_failed),
+        ("skipped", skipped, have_skipped),
+    ):
+        deficit = target - have
         for i in range(deficit):
             per_test_results.append(TestResult(
                 test_name=f"RECONCILE ({status} #{i + 1})",
@@ -1212,7 +1214,7 @@ def _reconcile_details_to_counts(
                 error_message=(
                     f"Synthetic reconciliation row: the shim summary trailer "
                     f"reported {target} {status} test(s) but emitted only "
-                    f"{have[status]} matching per-test detail line(s); this row "
+                    f"{have} matching per-test detail line(s); this row "
                     f"materialises the difference so tcl_test_results reconciles "
                     f"exactly with tcl_test_runs (never silently smaller)."
                 ),
