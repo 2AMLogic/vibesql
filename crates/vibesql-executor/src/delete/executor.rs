@@ -1300,11 +1300,13 @@ fn execute_delete_on_view(
     use vibesql_ast::TriggerTiming;
 
     // Find INSTEAD OF DELETE triggers for this view
-    let triggers = crate::TriggerFirer::find_triggers(
+    let triggers = crate::TriggerFirer::find_triggers_in_schema(
         database,
         &view_def.name,
         TriggerTiming::InsteadOf,
         vibesql_ast::TriggerEvent::Delete,
+        // The resolved view's schema: a temp namesake must not redirect it.
+        Some(view_def.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA)),
     );
 
     if triggers.is_empty() {

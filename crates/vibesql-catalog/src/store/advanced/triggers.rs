@@ -267,9 +267,11 @@ impl super::super::Catalog {
                 // When either side cannot be resolved, fall back to the legacy
                 // name-only match so no existing single-schema behavior regresses.
                 && match dml_schema {
-                    Some(dml) => self
-                        .trigger_bound_schema(trigger)
-                        .is_none_or(|bound| bound.eq_ignore_ascii_case(dml)),
+                    Some(dml) => self.trigger_bound_schema(trigger).is_none_or(|bound| {
+                        // View triggers are bound by logical name (`temp`).
+                        self.canonical_schema_name(&bound)
+                            .eq_ignore_ascii_case(&self.canonical_schema_name(dml))
+                    }),
                     None => true,
                 }
         })
@@ -291,7 +293,10 @@ impl super::super::Catalog {
     /// bound to, or `None` if the target table cannot be resolved (e.g. it was
     /// dropped); callers treat `None` as "do not schema-filter".
     pub fn trigger_bound_schema(&self, trigger: &TriggerDefinition) -> Option<String> {
-        if let Some(schema) = &trigger.target_schema {
+        if trigger.timing == vibesql_ast::TriggerTiming::InsteadOf {
+            // The target is a view, which table resolution cannot see.
+            self.view_trigger_schema(trigger, None)
+        } else if let Some(schema) = &trigger.target_schema {
             Some(schema.clone())
         } else if trigger.is_temp() {
             // The caller may be inside a main/attached trigger or FK action.
@@ -312,6 +317,33 @@ impl super::super::Catalog {
                 trigger.table_name
             ))
         }
+    }
+
+    /// The logical schema (`main`, `temp`, or an attached name) of the view an
+    /// `INSTEAD OF` trigger is defined on. A `TEMP` trigger with a bare target
+    /// resolves temp, then main, then attached. `dropped` names the schema of a
+    /// view being dropped, which still counts as present.
+    fn view_trigger_schema(
+        &self,
+        trigger: &TriggerDefinition,
+        dropped: Option<&str>,
+    ) -> Option<String> {
+        if let Some(schema) = &trigger.target_schema {
+            return Some(schema.clone());
+        }
+        if !trigger.is_temp() {
+            return Some(trigger.schema.as_deref().unwrap_or(crate::DEFAULT_SCHEMA).to_string());
+        }
+        let name = trigger.table_name.as_str();
+        [crate::TEMP_SCHEMA, crate::DEFAULT_SCHEMA]
+            .into_iter()
+            .chain(self.attached_databases.iter().map(|a| a.name.as_str()))
+            .chain(dropped)
+            .find(|schema| {
+                dropped.is_some_and(|d| d.eq_ignore_ascii_case(schema))
+                    || self.view_exists_in_schema(name, Some(schema))
+            })
+            .map(str::to_string)
     }
 
     /// Drop all triggers defined *on* a table (called when dropping the table).
@@ -424,12 +456,16 @@ impl super::super::Catalog {
     /// when a same-named `temp` view is dropped, and vice versa (temp shadows
     /// main).
     ///
-    /// Must be called *before* the view is removed from the catalog. `view_name`
-    /// is the bare (unqualified) view name; `view_is_temp` indicates whether the
-    /// dropped view lives in the temp schema (`ViewDefinition::is_temp`).
+    /// `view_name` is the dropped view's name and `view_schema` the schema it
+    /// lived in (`None` for main), read *before* the view was removed.
     ///
     /// Returns the names of the dropped triggers.
-    pub fn drop_view_triggers(&mut self, view_name: &str, view_is_temp: bool) -> Vec<String> {
+    pub fn drop_view_triggers(
+        &mut self,
+        view_name: &str,
+        view_schema: Option<&str>,
+    ) -> Vec<String> {
+        let view_schema = view_schema.unwrap_or(crate::DEFAULT_SCHEMA);
         // A bare/qualified view name: only the last component is the view name
         // (qualified DROP VIEW resolves to the supplied schema, but the catalog
         // stores views by bare name).
@@ -445,11 +481,11 @@ impl super::super::Catalog {
                 // view-scoped and never disturbs table triggers.
                 trigger.timing == vibesql_ast::TriggerTiming::InsteadOf
                     && trigger.table_name.eq_ignore_ascii_case(bare_view_name)
-                    // Temp-shadows-main: drop only triggers whose schema matches
-                    // the dropped view's schema (temp trigger <-> temp view,
-                    // main trigger <-> main view, including a temp trigger
-                    // pinned `ON main.<view>`).
-                    && (trigger.is_temp() && trigger.target_schema.is_none()) == view_is_temp
+                    // Only the dropped view's triggers: a namesake in another
+                    // schema keeps its own.
+                    && self
+                        .view_trigger_schema(trigger, Some(view_schema))
+                        .is_some_and(|bound| bound.eq_ignore_ascii_case(view_schema))
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -753,7 +789,7 @@ mod tests {
         catalog.create_trigger(instead_of_trigger("v_ins", "v")).unwrap();
         catalog.create_trigger(instead_of_trigger("v2_ins", "v2")).unwrap();
 
-        let dropped = catalog.drop_view_triggers("v", false);
+        let dropped = catalog.drop_view_triggers("v", None);
         assert_eq!(dropped, vec!["v_ins".to_string()]);
         assert!(catalog.get_trigger("v_ins").is_none());
         assert!(catalog.get_trigger("v2_ins").is_some());
@@ -771,7 +807,7 @@ mod tests {
         catalog.create_trigger(sample_trigger("tbl_tr", "v")).unwrap();
         catalog.create_trigger(instead_of_trigger("v_ins", "v")).unwrap();
 
-        let dropped = catalog.drop_view_triggers("v", false);
+        let dropped = catalog.drop_view_triggers("v", None);
         assert_eq!(dropped, vec!["v_ins".to_string()]);
         assert!(catalog.get_trigger("v_ins").is_none());
         assert!(catalog.get_trigger("tbl_tr").is_some());
@@ -792,13 +828,13 @@ mod tests {
             .unwrap();
 
         // Dropping the temp view removes only the temp-bound trigger.
-        let dropped = catalog.drop_view_triggers("v", true);
+        let dropped = catalog.drop_view_triggers("v", Some("temp"));
         assert_eq!(dropped, vec!["vtemp".to_string()]);
         assert!(catalog.get_trigger("vtemp").is_none());
         assert!(catalog.get_trigger("vmain").is_some());
 
         // Dropping the main view now removes the main-bound trigger.
-        let dropped_main = catalog.drop_view_triggers("v", false);
+        let dropped_main = catalog.drop_view_triggers("v", None);
         assert_eq!(dropped_main, vec!["vmain".to_string()]);
         assert!(catalog.get_trigger("vmain").is_none());
     }

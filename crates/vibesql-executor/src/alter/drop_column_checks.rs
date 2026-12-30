@@ -147,6 +147,15 @@ fn check_schema_objects(
     // references in any spelling ("T1", "main.t1", ...) simulate the drop.
     let sim = DropSimulation::new(database, dropped);
 
+    let altered_schema = table_schema_label(database, table_name);
+    let altered_name = table_name.rsplit('.').next().unwrap_or(table_name);
+    // A temp trigger pinned on the altered table (`ON main.<table>`, #7010)
+    // depends on it although another schema owns the trigger.
+    let pinned_here = |trigger: &TriggerDefinition| {
+        trigger.target_schema.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&altered_schema))
+            && trigger.table_name.eq_ignore_ascii_case(altered_name)
+    };
+
     // Iterate view/trigger definitions directly rather than via `list_*()` +
     // `get_*()`: both are keyed per schema (#6490, #6296), so a name-only
     // lookup resolves temp-first-then-main-then-attached and could skip a
@@ -175,7 +184,7 @@ fn check_schema_objects(
             database
                 .catalog
                 .iter_triggers()
-                .filter(|trigger| trigger.is_temp() == owner_is_temp)
+                .filter(|trigger| trigger.is_temp() == owner_is_temp || pinned_here(trigger))
                 .map(|trigger| {
                     (
                         object_creation_seq(database, trigger.schema.as_deref(), &trigger.name),
@@ -193,6 +202,18 @@ fn check_schema_objects(
     });
 
     for (_, object) in objects {
+        // Temp tables are invisible to main's views and triggers.
+        let object_is_temp = match &object {
+            SchemaObject::View(view) => view.is_temp(),
+            SchemaObject::Trigger(trigger) => trigger.is_temp(),
+        };
+        let _scope = (!object_is_temp
+            && altered_schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
+        .then(|| {
+            database.catalog.scoped_unqualified_resolution_restriction(Some(
+                database.catalog.canonical_schema_name(vibesql_catalog::DEFAULT_SCHEMA),
+            ))
+        });
         match object {
             SchemaObject::View(view) => {
                 // SQLite's schema re-parse resolves each view's body, so a view
@@ -449,6 +470,8 @@ pub(super) struct DropSimulation<'a> {
     /// `(canonical altered-table name, old column, new column)`; `None` when
     /// not simulating a rename.
     renamed: Option<(String, &'a str, &'a str)>,
+    /// Schema of the altered table, telling `main.t` from `temp.t`.
+    altered_schema: Option<String>,
     /// `(new table name, columns)` when simulating `ALTER TABLE ... RENAME
     /// TO <new table name>` ahead of the catalog mutation: a FROM-clause
     /// reference to the new name resolves to the renamed table's columns
@@ -458,6 +481,8 @@ pub(super) struct DropSimulation<'a> {
 
 impl<'a> DropSimulation<'a> {
     pub(super) fn new(db: &'a Database, dropped: Option<(&str, &'a str)>) -> Self {
+        let altered_schema =
+            dropped.and_then(|(table, _)| db.catalog.resolve_table_schema_name(table));
         let dropped = dropped.map(|(table, column)| {
             let canonical = db
                 .catalog
@@ -466,7 +491,7 @@ impl<'a> DropSimulation<'a> {
                 .unwrap_or_else(|| table.to_string());
             (canonical, column)
         });
-        DropSimulation { db, dropped, renamed: None, table_renamed: None }
+        DropSimulation { db, dropped, renamed: None, altered_schema, table_renamed: None }
     }
 
     /// Simulate a table as already renamed to `new_table` (whose columns are
@@ -476,6 +501,7 @@ impl<'a> DropSimulation<'a> {
             db,
             dropped: None,
             renamed: None,
+            altered_schema: None,
             table_renamed: Some((new_table.to_string(), columns)),
         }
     }
@@ -492,6 +518,7 @@ impl<'a> DropSimulation<'a> {
             db,
             dropped: None,
             renamed: Some((canonical, old_col, new_col)),
+            altered_schema: db.catalog.resolve_table_schema_name(table),
             table_renamed: None,
         }
     }
@@ -509,13 +536,16 @@ impl<'a> DropSimulation<'a> {
         }
         if let Some(schema) = self.db.catalog.get_table(name) {
             let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+            // A qualified reference into another schema is a different table.
+            let other_schema = name.contains('.')
+                && self.db.catalog.resolve_table_schema_name(name) != self.altered_schema;
             if let Some((altered, dropped_col)) = &self.dropped {
-                if schema.name.eq_ignore_ascii_case(altered) {
+                if !other_schema && schema.name.eq_ignore_ascii_case(altered) {
                     cols.retain(|c| !c.eq_ignore_ascii_case(dropped_col));
                 }
             }
             if let Some((altered, old_col, new_col)) = &self.renamed {
-                if schema.name.eq_ignore_ascii_case(altered) {
+                if !other_schema && schema.name.eq_ignore_ascii_case(altered) {
                     for c in cols.iter_mut() {
                         if c.eq_ignore_ascii_case(old_col) {
                             *c = (*new_col).to_string();

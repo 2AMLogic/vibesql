@@ -364,3 +364,74 @@ fn temp_trigger_on_main_view_is_dropped_with_the_view() {
     run_all(&mut db, &["DROP VIEW main.v"]);
     assert!(triggers_named_tm(&db).is_empty());
 }
+
+#[test]
+fn dropping_a_namesake_view_keeps_the_trigger_on_main_view() {
+    for create in ["CREATE TRIGGER", "CREATE TEMP TRIGGER"] {
+        let mut db = Database::new();
+        db.catalog.attach_database("aux", ":memory:").expect("attach aux");
+        let trigger = format!(
+            "{create} tv INSTEAD OF INSERT ON main.v BEGIN INSERT INTO log VALUES (new.a); END"
+        );
+        run_all(
+            &mut db,
+            &[
+                "CREATE TABLE log(v)",
+                "CREATE VIEW v AS SELECT 1 AS a",
+                "CREATE VIEW aux.v AS SELECT 2 AS a",
+                &trigger,
+                "DROP VIEW aux.v",
+                "INSERT INTO main.v VALUES (7)",
+            ],
+        );
+
+        assert_eq!(query(&db, "SELECT v FROM log"), ["7"], "{create}");
+    }
+}
+
+#[test]
+fn temp_namesake_neither_suppresses_nor_fires_a_main_view_trigger() {
+    for namesake in ["CREATE TEMP TABLE v(a)", "CREATE TEMP VIEW v AS SELECT 3 AS a"] {
+        let mut db = Database::new();
+        run_all(
+            &mut db,
+            &[
+                "CREATE TABLE log(v)",
+                "CREATE VIEW v AS SELECT 1 AS a",
+                "CREATE TEMP TRIGGER ti INSTEAD OF INSERT ON main.v \
+                 BEGIN INSERT INTO log VALUES (new.a); END",
+                "CREATE TEMP TRIGGER tu INSTEAD OF UPDATE ON main.v \
+                 BEGIN INSERT INTO log VALUES (new.a); END",
+                namesake,
+                "INSERT INTO main.v VALUES (7)",
+                "UPDATE main.v SET a = 8",
+            ],
+        );
+        assert_eq!(query(&db, "SELECT v FROM log"), ["7", "8"], "{namesake}");
+
+        if namesake.contains("VIEW") {
+            try_exec(&mut db, "INSERT INTO temp.v VALUES (9)").unwrap_err();
+            assert_eq!(query(&db, "SELECT v FROM log"), ["7", "8"]);
+        }
+    }
+}
+
+#[test]
+fn drop_column_checks_the_temp_trigger_against_main_only() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a, b)",
+            "CREATE TEMP TABLE t(a, b)",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t \
+             BEGIN INSERT INTO log VALUES (new.b); END",
+        ],
+    );
+
+    let err = try_exec(&mut db, "ALTER TABLE main.t DROP COLUMN b").unwrap_err();
+    assert!(err.contains("no such column: new.b"), "{err}");
+    run_all(&mut db, &["ALTER TABLE temp.t DROP COLUMN b", "INSERT INTO main.t VALUES (1, 2)"]);
+    assert_eq!(query(&db, "SELECT v FROM log"), ["2"]);
+}
