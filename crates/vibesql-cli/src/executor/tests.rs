@@ -4493,3 +4493,188 @@ fn test_listings_of_namesake_expression_and_table_indexes() {
     assert!(!ex.db.has_index_on_column("m_t", "y"));
     assert!(ex.db.has_index_on_column("aux.m_t", "y"));
 }
+
+// ----------------------------------------------------------------------------
+// Constraint autoindexes of attached tables, failed CREATE TABLE cleanup and
+// bare CREATE TABLE beside namesakes (#6968).
+// ----------------------------------------------------------------------------
+
+fn index_names(ex: &mut SqlExecutor, schema: &str) -> Vec<String> {
+    let sql = format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'index' ORDER BY name");
+    let rows = ex.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    rows.into_iter().map(|row| row[0].clone().unwrap()).collect()
+}
+
+fn assert_attached_autoindex(ex: &mut SqlExecutor, with_main: bool, context: &str) {
+    let expected = vec!["sqlite_autoindex_y_1".to_string()];
+    assert_eq!(index_names(ex, "aux"), expected, "{context}");
+    let main_expected = if with_main { expected } else { Vec::new() };
+    assert_eq!(index_names(ex, "main"), main_expected, "{context}");
+
+    assert!(ex.execute("INSERT INTO aux.y VALUES ('a')").is_err(), "{context}");
+    if with_main {
+        assert!(ex.execute("INSERT INTO main.y VALUES ('a')").is_err(), "{context}");
+    }
+    let result = ex.execute("SELECT a FROM aux.y WHERE a = 'a'").unwrap();
+    assert_eq!(result.row_count, 1, "{context}");
+}
+
+#[test]
+fn test_attached_constraint_autoindexes_survive_reattach() {
+    for wal in [true, false] {
+        for constraint in ["PRIMARY KEY", "UNIQUE"] {
+            for with_main in [true, false] {
+                let context = format!("wal={wal} {constraint} with_main={with_main}");
+                let dir = tempfile::tempdir().unwrap();
+                let main_path = dir.path().join("main.vbsql").to_str().unwrap().to_string();
+                let attach = format!("ATTACH '{}' AS aux", dir.path().join("aux.vbsql").display());
+                {
+                    let mut ex = SqlExecutor::new_with_wal(Some(main_path.clone()), wal).unwrap();
+                    ex.execute(&attach).unwrap();
+                    let mut schemas = vec!["aux"];
+                    if with_main {
+                        schemas.insert(0, "main");
+                    }
+                    for schema in schemas {
+                        execute_all(
+                            &mut ex,
+                            &[
+                                &format!("CREATE TABLE {schema}.y(a TEXT {constraint})"),
+                                &format!("INSERT INTO {schema}.y VALUES ('a')"),
+                            ],
+                        );
+                    }
+                    execute_all(&mut ex, &["DETACH aux", &attach]);
+                    assert_attached_autoindex(&mut ex, with_main, &context);
+                    ex.save_database(&main_path).unwrap();
+                }
+                let mut ex = SqlExecutor::new_with_wal(Some(main_path.clone()), wal).unwrap();
+                ex.execute(&attach).unwrap();
+                assert_attached_autoindex(&mut ex, with_main, &format!("reopen {context}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_attached_constraint_indexes_keep_their_listing_and_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let attach = format!("ATTACH '{}' AS aux", dir.path().join("aux.vbsql").display());
+    let mut ex = SqlExecutor::new(None).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            &attach,
+            "CREATE TABLE aux.w(k TEXT PRIMARY KEY, v INTEGER UNIQUE) WITHOUT ROWID",
+            "CREATE TABLE aux.m(a TEXT PRIMARY KEY, b UNIQUE, c, UNIQUE(b, c))",
+            "INSERT INTO aux.w VALUES ('k1', 1)",
+            "INSERT INTO aux.m VALUES ('a', 'b', 'c')",
+        ],
+    );
+    let listing = "SELECT type, name, tbl_name FROM aux.sqlite_master ORDER BY name";
+    let before = ex.execute(listing).unwrap().rows;
+    execute_all(&mut ex, &["DETACH aux", &attach]);
+
+    assert_eq!(ex.execute(listing).unwrap().rows, before);
+    assert_eq!(ex.db.indexes_on_table("aux", "w").count(), 2);
+    assert_eq!(ex.db.indexes_on_table("aux", "m").count(), 3);
+    for duplicate in [
+        "INSERT INTO aux.w VALUES ('k1', 2)",
+        "INSERT INTO aux.w VALUES ('k2', 1)",
+        "INSERT INTO aux.m VALUES ('a', 'x', 'y')",
+        "INSERT INTO aux.m VALUES ('x', 'b', 'y')",
+    ] {
+        assert!(ex.execute(duplicate).is_err(), "{duplicate}");
+    }
+}
+
+#[test]
+fn test_failed_constraint_index_leaves_no_partial_table() {
+    let definitions = [
+        "(a TEXT PRIMARY KEY, UNIQUE(missing))",
+        "(a TEXT UNIQUE, PRIMARY KEY(missing))",
+        "(a TEXT, PRIMARY KEY(missing)) WITHOUT ROWID",
+    ];
+    for in_transaction in [false, true] {
+        for definition in definitions {
+            let context = format!("in_transaction={in_transaction} {definition}");
+            let mut ex = SqlExecutor::new(None).unwrap();
+            execute_all(
+                &mut ex,
+                &[
+                    "ATTACH ':memory:' AS aux",
+                    "CREATE TABLE main.y(a TEXT PRIMARY KEY)",
+                    "INSERT INTO main.y VALUES ('a')",
+                ],
+            );
+            if in_transaction {
+                ex.execute("BEGIN").unwrap();
+            }
+
+            let error = ex.execute(&format!("CREATE TABLE aux.y{definition}")).err();
+            let error = error.expect(&context).to_string();
+            assert!(error.contains("no such column: missing"), "{context}: {error}");
+            let objects = ex.execute("SELECT name FROM aux.sqlite_master").unwrap();
+            assert_eq!(objects.row_count, 0, "{context}: {:?}", objects.rows);
+
+            execute_all(
+                &mut ex,
+                &["CREATE TABLE aux.y(a TEXT PRIMARY KEY)", "CREATE TABLE restored(a)"],
+            );
+            assert_eq!(index_names(&mut ex, "aux"), ["sqlite_autoindex_y_1"], "{context}");
+            assert_eq!(index_names(&mut ex, "main"), ["sqlite_autoindex_y_1"], "{context}");
+            ex.execute("SELECT a FROM main.restored").unwrap();
+            assert_eq!(ex.execute("SELECT a FROM main.y").unwrap().row_count, 1, "{context}");
+        }
+    }
+}
+
+#[test]
+fn test_bare_create_table_ignores_namesakes_in_other_schemas() {
+    for other in ["aux", "temp"] {
+        for constraint in ["PRIMARY KEY", "UNIQUE"] {
+            for guard in ["", "IF NOT EXISTS "] {
+                let context = format!("{other} {constraint} {guard}");
+                let mut ex = SqlExecutor::new(None).unwrap();
+                execute_all(
+                    &mut ex,
+                    &[
+                        "ATTACH ':memory:' AS aux",
+                        &format!("CREATE TABLE {other}.y(a {constraint})"),
+                        &format!("INSERT INTO {other}.y VALUES (1)"),
+                        &format!("CREATE TABLE {guard}y(a {constraint})"),
+                        "INSERT INTO main.y VALUES (1)",
+                    ],
+                );
+                for schema in ["main", other] {
+                    let names = index_names(&mut ex, schema);
+                    assert_eq!(names, ["sqlite_autoindex_y_1"], "{context}");
+                    let duplicate = format!("INSERT INTO {schema}.y VALUES (1)");
+                    assert!(ex.execute(&duplicate).is_err(), "{context}: {duplicate}");
+                }
+
+                let error = ex.execute("CREATE TABLE y(a)").err().expect(&context).to_string();
+                assert!(error.contains("already exists"), "{context}: {error}");
+                execute_all(&mut ex, &["CREATE TABLE IF NOT EXISTS y(a, b)"]);
+                assert!(ex.execute("SELECT b FROM main.y").is_err(), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_bare_create_table_as_select_beside_namesakes_fills_main() {
+    let mut ex = SqlExecutor::new(None).unwrap();
+    execute_all(
+        &mut ex,
+        &[
+            "ATTACH ':memory:' AS aux",
+            "CREATE TABLE aux.y(a)",
+            "CREATE TEMP TABLE y(a)",
+            "CREATE TABLE y AS SELECT 7 AS a",
+        ],
+    );
+    assert_eq!(ex.execute("SELECT a FROM main.y").unwrap().row_count, 1);
+    assert_eq!(ex.execute("SELECT a FROM temp.y").unwrap().row_count, 0);
+    assert_eq!(ex.execute("SELECT a FROM aux.y").unwrap().row_count, 0);
+}
