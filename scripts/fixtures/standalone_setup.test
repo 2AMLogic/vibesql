@@ -1,0 +1,17 @@
+do_execsql_test before {SELECT 0} {0}
+  db eval {
+    # Create the table between assertions.
+    CREATE TABLE t(x);
+  }
+execsql {INSERT INTO t VALUES (1)}; db eval {INSERT INTO t VALUES (8)}
+db eval {SELECT x FROM t}; execsql {INSERT INTO t VALUES (9)}
+foreach x {2 3} {
+  execsql {INSERT INTO t VALUES (2)}
+  db eval {INSERT INTO t VALUES (3)}
+}
+execsql {PRAGMA user_version}
+db eval {INSERT INTO t VALUES ($x)}
+do_test skipped {
+  db eval {CREATE TABLE u(y); INSERT INTO u VALUES (4)}
+} {}
+do_execsql_test after {SELECT x FROM t WHERE x = 1} {1}
