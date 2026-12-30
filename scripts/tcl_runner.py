@@ -229,58 +229,6 @@ class VibeSQL:
         except Exception as e:
             return (False, "", str(e))
 
-    def _should_skip_setup_sql(self, sql: str) -> bool:
-        """
-        Check if a setup SQL statement should be skipped.
-
-        Skips SQLite-specific statements that we don't support.
-        """
-        sql_upper = sql.upper().strip()
-
-        # Skip PRAGMA statements (SQLite configuration)
-        if sql_upper.startswith('PRAGMA'):
-            return True
-
-        # Skip ANALYZE statements (SQLite-specific)
-        if sql_upper.startswith('ANALYZE'):
-            return True
-
-        # Skip REINDEX statements (SQLite-specific)
-        if sql_upper.startswith('REINDEX'):
-            return True
-
-        # Skip EXPLAIN statements
-        if sql_upper.startswith('EXPLAIN'):
-            return True
-
-        # Skip SELECT statements (don't modify state)
-        if sql_upper.startswith('SELECT'):
-            return True
-
-        # Skip statements that reference sqlite_master
-        if 'SQLITE_MASTER' in sql_upper or 'SQLITE_SCHEMA' in sql_upper:
-            return True
-
-        # Skip standalone transaction control statements
-        # These are typically used with TCL control structures we can't parse
-        if sql_upper in ('BEGIN', 'BEGIN TRANSACTION', 'COMMIT', 'ROLLBACK',
-                         'BEGIN;', 'COMMIT;', 'ROLLBACK;'):
-            return True
-
-        return False
-
-    def execute_setup(self, sql_statements: list[str]) -> tuple[bool, str]:
-        """Execute setup SQL statements, skipping SQLite-specific ones."""
-        for sql in sql_statements:
-            # Skip SQLite-specific statements
-            if self._should_skip_setup_sql(sql):
-                continue
-
-            success, _, stderr = self.execute(sql)
-            if not success:
-                return (False, f"Setup failed: {stderr}")
-        return (True, "")
-
 
 def parse_tcl_list(tcl_list: str) -> list[str]:
     """
@@ -580,7 +528,6 @@ class TclTestRunner:
         """
         results = []
         setup_failed = False
-        setup_error_message = None
 
         # Parse the file
         parsed = self.parser.parse_file(file_path)
@@ -638,7 +585,6 @@ class TclTestRunner:
                 # Check if this was a setup failure
                 if result.status == "setup_failed":
                     setup_failed = True
-                    setup_error_message = result.error_message
                     # Track the missing table if applicable
                     table_name = self._extract_missing_table(result.error_message)
                     if table_name:
@@ -1454,7 +1400,6 @@ def main():
         total_failed = 0
         total_skipped = 0
         all_failed_tests = []
-        all_results: list[TestResult] = []
         # Run-universe accounting (issue #5821): every attempted file must be
         # visible in the summary, either via real results or a marker row.
         files_attempted = len(file_paths)
@@ -1553,8 +1498,8 @@ def main():
             total_failed += failed
             total_skipped += skipped
             all_failed_tests.extend(failed_tests)
-            all_results.extend(results)
-            results_pending_persist.extend(results)
+            if run_id is not None:
+                results_pending_persist.extend(results)
             files_processed += 1
 
             statuses = {r.status for r in results}
@@ -1629,7 +1574,7 @@ def main():
                     for file_path in file_paths
                 }
                 for future in as_completed(futures):
-                    file_path = futures[future]
+                    file_path = futures.pop(future)
                     process_completed_file(file_path, future.result())
 
         # Print summary
