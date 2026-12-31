@@ -365,10 +365,9 @@ impl Database {
     }
 
     /// The `<owning schema>.<table>` form of a statement's table name, used to
-    /// pick the indexes it reads or maintains. See
-    /// [`owning_table_name`](super::operations::owning_table_name).
+    /// pick the indexes it reads or maintains.
     fn index_table_name<'a>(&self, table_name: &'a str) -> std::borrow::Cow<'a, str> {
-        super::operations::owning_table_name(&self.catalog, table_name)
+        self.catalog.qualified_table_name(table_name)
     }
 
     /// Check if an index exists
@@ -613,25 +612,40 @@ impl Database {
         self.operations.restore_indexes_for_table(indexes, new_table_name)
     }
 
-    /// List all indexes
+    /// List the storage keys of all indexes.
+    ///
+    /// To enumerate indexes, use [`Self::iter_index_metadata`] instead of
+    /// feeding these keys back into [`Self::get_index`].
     pub fn list_indexes(&self) -> Vec<String> {
         self.operations.list_indexes()
+    }
+
+    /// Metadata of every index, one entry per physical index, in creation
+    /// order, with no name resolution, so same-named indexes in different
+    /// schemas are each reported exactly once (issue #6962). For a main database
+    /// checkpoint or export, use [`Self::persistable_indexes`] to exclude
+    /// session-scoped indexes.
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.operations.iter_index_metadata()
+    }
+
+    /// The catalog definition of a storage index, looked up in the index's own
+    /// schema so a same-named index elsewhere can't lend it its kind,
+    /// predicate, or source text.
+    pub fn index_catalog_entry(
+        &self,
+        metadata: &super::indexes::IndexMetadata,
+    ) -> Option<&vibesql_catalog::IndexMetadata> {
+        self.catalog
+            .get_schema_indexes(&metadata.schema)
+            .into_iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(&metadata.index_name))
     }
 
     /// List all indexes for a specific table
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         let table_name = &*self.index_table_name(table_name);
         self.operations.list_indexes_for_table(table_name)
-    }
-
-    /// Check if a column has any user-defined index
-    ///
-    /// This is used to determine if updates to a column require index maintenance.
-    /// Returns true if any user-defined index (B-tree or spatial) includes this column.
-    #[inline]
-    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
-        let table_name = &*self.index_table_name(table_name);
-        self.operations.has_index_on_column(table_name, column_name)
     }
 
     // ============================================================================
@@ -1564,7 +1578,7 @@ impl Database {
         // This must happen before we move ownership of values to WAL
         let phase_start = start.map(|_| Instant::now());
         self.snapshot_operations_for_mutation();
-        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
+        let index_table = self.catalog.qualified_table_name(table_name);
         self.operations.update_indexes_for_delete_with_values(
             &self.catalog,
             &index_table,

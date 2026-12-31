@@ -414,7 +414,7 @@ pub fn record_unique_index_keys(
         // enters the index, so it claims no key. Lenient on eval errors
         // (row treated as not-in-index) — the enforcement pass that ran
         // before this already propagated any hard errors.
-        if let Some(predicate) = index_metadata.where_clause.as_deref() {
+        if let Some(predicate) = db.index_predicate(&index_name) {
             let satisfied = evaluator
                 .eval(predicate, &candidate_row)
                 .map(|v| crate::partial_index_maintenance::is_predicate_truthy(&v))
@@ -486,7 +486,8 @@ pub fn enforce_unique_indexes(
 
             // Partial index: a row that doesn't satisfy the predicate never
             // enters the index, so it cannot violate its uniqueness.
-            if let Some(predicate) = index_metadata.where_clause.as_deref() {
+            let predicate = db.index_predicate(&index_name);
+            if let Some(predicate) = predicate {
                 let candidate_row = vibesql_storage::Row::new(row_values.to_vec());
                 let evaluator = crate::evaluator::ExpressionEvaluator::new(schema)
                     .with_schema_context(crate::evaluator::SchemaExprContext::Index);
@@ -512,6 +513,7 @@ pub fn enforce_unique_indexes(
                     schema,
                     &index_name,
                     index_metadata,
+                    predicate,
                     row_values,
                     table,
                     &snapshot,
@@ -609,6 +611,7 @@ fn enforce_unique_expression_index(
     schema: &vibesql_catalog::TableSchema,
     index_ref: &str,
     index_metadata: &vibesql_storage::database::indexes::IndexMetadata,
+    predicate: Option<&vibesql_ast::Expression>,
     row_values: &[vibesql_types::SqlValue],
     table: Option<&vibesql_storage::Table>,
     snapshot: &vibesql_storage::TxnSnapshot,
@@ -646,7 +649,7 @@ fn enforce_unique_expression_index(
         // Existing rows passed evaluation-time determinism checks when they
         // were inserted, so only ordinary errors can occur here — but
         // propagate the non-deterministic rejection anyway for safety.
-        if let Some(predicate) = index_metadata.where_clause.as_deref() {
+        if let Some(predicate) = predicate {
             let in_index = match evaluator.eval(predicate, existing_row) {
                 Ok(v) => crate::partial_index_maintenance::is_predicate_truthy(&v),
                 Err(e) if e.is_non_deterministic_use() => return Err(e),
@@ -731,7 +734,7 @@ pub fn enforce_index_expression_determinism(
     // Catalog metadata carries both the expressions and the partial-index
     // WHERE predicate (storage metadata lacks the predicate for expression
     // indexes, whose bodies are pre-filtered at build time).
-    let indexes = db.catalog.get_table_indexes(table_name);
+    let indexes: Vec<_> = db.catalog.indexes_for_resolved_table(table_name).collect();
     // Fast path: plain column indexes have no schema-attached expressions to
     // evaluate — skip the row clone and evaluator construction entirely.
     if !indexes

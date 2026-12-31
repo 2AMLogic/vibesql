@@ -63,12 +63,13 @@ impl Database {
         let hotness =
             super::columnar_policy::columnar_hotness(self.table_access_signal(table_name));
 
+        let cache_key = self.catalog.qualified_table_name(table_name);
         // Check cache first (for row-oriented tables)
-        if let Some(cached) = self.columnar_cache.get(table_name) {
+        if let Some(cached) = self.columnar_cache.get(&cache_key) {
             // Refresh the resident entry's eviction priority so it tracks the
             // table's evolving access pattern rather than the hotness captured
             // at first insert.
-            self.columnar_cache.update_hotness(table_name, hotness);
+            self.columnar_cache.update_hotness(&cache_key, hotness);
             return Ok(Some(cached));
         }
 
@@ -82,7 +83,7 @@ impl Database {
         let columnar = table.scan_columnar()?;
 
         // Insert into cache (hotness-aware eviction) and return
-        let cached = self.columnar_cache.insert_with_hotness(table_name, columnar, hotness);
+        let cached = self.columnar_cache.insert_with_hotness(&cache_key, columnar, hotness);
         Ok(Some(cached))
     }
 
@@ -125,7 +126,7 @@ impl Database {
                 return;
             }
         }
-        self.columnar_cache.invalidate(table_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
     }
 
     /// #6199 Phase 3: post-INSERT bookkeeping for a statement whose rows were
@@ -167,7 +168,7 @@ impl Database {
     /// harmless no-op — their authoritative data is restored with the table
     /// snapshot.
     pub fn invalidate_columnar_cache_for_rollback(&self, table_name: &str) {
-        self.columnar_cache.invalidate(table_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
     }
 
     /// Clear all columnar cache entries

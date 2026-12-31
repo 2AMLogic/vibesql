@@ -1689,13 +1689,11 @@ fn replay_table_index_images(
                 .iter()
                 .any(|(s, n)| s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name))
     };
-    for key in db.list_indexes() {
-        if let Some(meta) = db.get_index(&key) {
-            if meta.matches_table(table_name)
-                || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
-            {
-                note(&meta.index_name, &meta.schema, &meta.table_name);
-            }
+    for meta in db.iter_index_metadata() {
+        if meta.matches_table(table_name)
+            || supersedes(&meta.index_name, &meta.schema, &meta.table_name)
+        {
+            note(&meta.index_name, &meta.schema, &meta.table_name);
         }
     }
     for meta in db.catalog.list_all_indexes() {
@@ -1738,52 +1736,19 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
 
     let mut pos = 0;
 
-    // Read table name (null-terminated)
-    let name_end = data[pos..].iter().position(|&b| b == 0).ok_or_else(|| {
-        StorageError::IoError("Invalid schema data: missing table name".to_string())
-    })?;
-    let table_name = String::from_utf8(data[pos..pos + name_end].to_vec())
-        .map_err(|e| StorageError::IoError(format!("Invalid UTF-8 in table name: {}", e)))?;
-    pos += name_end + 1;
-
-    // Read column count
-    if pos + 4 > data.len() {
-        return Err(StorageError::IoError("Invalid schema data: missing column count".to_string()));
-    }
-    let column_count =
-        u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-    pos += 4;
+    let table_name = read_schema_cstr(data, &mut pos, "table name")?;
+    let column_count = read_schema_u32(data, &mut pos, "column count")? as usize;
 
     // Read columns
     let mut columns = Vec::with_capacity(column_count);
     for _ in 0..column_count {
-        // Column name (null-terminated)
-        let name_end = data[pos..].iter().position(|&b| b == 0).ok_or_else(|| {
-            StorageError::IoError("Invalid schema data: missing column name".to_string())
-        })?;
-        let column_name = String::from_utf8(data[pos..pos + name_end].to_vec())
-            .map_err(|e| StorageError::IoError(format!("Invalid UTF-8 in column name: {}", e)))?;
-        pos += name_end + 1;
+        let column_name = read_schema_cstr(data, &mut pos, "column name")?;
 
-        // Data type (null-terminated string representation)
-        let type_end = data[pos..].iter().position(|&b| b == 0).ok_or_else(|| {
-            StorageError::IoError("Invalid schema data: missing data type".to_string())
-        })?;
-        let type_str = String::from_utf8(data[pos..pos + type_end].to_vec())
-            .map_err(|e| StorageError::IoError(format!("Invalid UTF-8 in data type: {}", e)))?;
-        pos += type_end + 1;
-
-        // Parse data type from debug string
+        // Data type is a null-terminated debug string representation
+        let type_str = read_schema_cstr(data, &mut pos, "data type")?;
         let data_type = parse_data_type(&type_str)?;
 
-        // Nullable flag
-        if pos >= data.len() {
-            return Err(StorageError::IoError(
-                "Invalid schema data: missing nullable flag".to_string(),
-            ));
-        }
-        let nullable = data[pos] != 0;
-        pos += 1;
+        let nullable = read_schema_u8(data, &mut pos, "nullable flag")? != 0;
 
         columns.push(ColumnSchema::new(column_name, data_type, nullable));
     }
@@ -1812,19 +1777,19 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
 
         // Version 1 fields. Future trailer versions append fields after
         // these, so a v1 reader parses what it knows and ignores the rest.
-        if read_trailer_u8(data, &mut pos, "primary-key flag")? != 0 {
-            let pk_count = read_trailer_u32(data, &mut pos, "primary-key column count")? as usize;
+        if read_schema_u8(data, &mut pos, "primary-key flag")? != 0 {
+            let pk_count = read_schema_u32(data, &mut pos, "primary-key column count")? as usize;
             let mut pk_cols = Vec::with_capacity(pk_count);
             for _ in 0..pk_count {
-                pk_cols.push(read_trailer_cstr(data, &mut pos, "primary-key column name")?);
+                pk_cols.push(read_schema_cstr(data, &mut pos, "primary-key column name")?);
             }
             primary_key = Some(pk_cols);
         }
 
-        without_rowid = read_trailer_u8(data, &mut pos, "WITHOUT ROWID flag")? != 0;
+        without_rowid = read_schema_u8(data, &mut pos, "WITHOUT ROWID flag")? != 0;
 
-        if read_trailer_u8(data, &mut pos, "sql_source flag")? != 0 {
-            let len = read_trailer_u32(data, &mut pos, "sql_source length")? as usize;
+        if read_schema_u8(data, &mut pos, "sql_source flag")? != 0 {
+            let len = read_schema_u32(data, &mut pos, "sql_source length")? as usize;
             if pos + len > data.len() {
                 return Err(StorageError::IoError(
                     "Invalid schema data: truncated sql_source".to_string(),
@@ -1843,8 +1808,8 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
         if trailer_version >= 2 {
             for col in columns.iter_mut() {
                 col.default_value = read_trailer_expression(data, &mut pos, "column default")?;
-                if read_trailer_u8(data, &mut pos, "collation flag")? != 0 {
-                    let len = read_trailer_u32(data, &mut pos, "collation length")? as usize;
+                if read_schema_u8(data, &mut pos, "collation flag")? != 0 {
+                    let len = read_schema_u32(data, &mut pos, "collation length")? as usize;
                     if pos + len > data.len() {
                         return Err(StorageError::IoError(
                             "Invalid schema data: truncated collation".to_string(),
@@ -1859,7 +1824,7 @@ fn deserialize_table_schema(data: &[u8]) -> Result<vibesql_catalog::TableSchema,
                 col.generated_expr =
                     read_trailer_expression(data, &mut pos, "generated expression")?;
                 col.is_exact_integer_type =
-                    read_trailer_u8(data, &mut pos, "exact-integer flag")? != 0;
+                    read_schema_u8(data, &mut pos, "exact-integer flag")? != 0;
             }
         }
     }
@@ -1883,7 +1848,7 @@ fn read_trailer_expression(
     pos: &mut usize,
     what: &str,
 ) -> Result<Option<vibesql_ast::Expression>, StorageError> {
-    if read_trailer_u8(data, pos, what)? == 0 {
+    if read_schema_u8(data, pos, what)? == 0 {
         return Ok(None);
     }
     let mut cursor = std::io::Cursor::new(&data[*pos..]);
@@ -1894,8 +1859,8 @@ fn read_trailer_expression(
     Ok(Some(expr))
 }
 
-/// Read a single byte from the schema-blob trailer.
-fn read_trailer_u8(data: &[u8], pos: &mut usize, what: &str) -> Result<u8, StorageError> {
+/// Read a single byte from the schema blob.
+fn read_schema_u8(data: &[u8], pos: &mut usize, what: &str) -> Result<u8, StorageError> {
     if *pos >= data.len() {
         return Err(StorageError::IoError(format!("Invalid schema data: missing {}", what)));
     }
@@ -1904,8 +1869,8 @@ fn read_trailer_u8(data: &[u8], pos: &mut usize, what: &str) -> Result<u8, Stora
     Ok(b)
 }
 
-/// Read a little-endian u32 from the schema-blob trailer.
-fn read_trailer_u32(data: &[u8], pos: &mut usize, what: &str) -> Result<u32, StorageError> {
+/// Read a little-endian u32 from the schema blob.
+fn read_schema_u32(data: &[u8], pos: &mut usize, what: &str) -> Result<u32, StorageError> {
     if *pos + 4 > data.len() {
         return Err(StorageError::IoError(format!("Invalid schema data: missing {}", what)));
     }
@@ -1914,8 +1879,8 @@ fn read_trailer_u32(data: &[u8], pos: &mut usize, what: &str) -> Result<u32, Sto
     Ok(v)
 }
 
-/// Read a null-terminated UTF-8 string from the schema-blob trailer.
-fn read_trailer_cstr(data: &[u8], pos: &mut usize, what: &str) -> Result<String, StorageError> {
+/// Read a null-terminated UTF-8 string from the schema blob.
+fn read_schema_cstr(data: &[u8], pos: &mut usize, what: &str) -> Result<String, StorageError> {
     let end = data[*pos..]
         .iter()
         .position(|&b| b == 0)
@@ -3485,6 +3450,21 @@ mod tests {
         assert_eq!(out.primary_key, None);
         assert!(!out.without_rowid);
         assert_eq!(out.sql_source, None);
+    }
+
+    /// Prefix fields report which field was truncated or not valid UTF-8.
+    #[test]
+    fn test_schema_blob_prefix_errors_name_the_field() {
+        let error = |blob: &[u8]| deserialize_table_schema(blob).unwrap_err().to_string();
+
+        let truncated_count = error(b"t\0\x01\0\0");
+        assert!(
+            truncated_count.ends_with("Invalid schema data: missing column count"),
+            "{truncated_count}"
+        );
+
+        let bad_column_name = error(b"t\0\x01\0\0\0\xff\0");
+        assert!(bad_column_name.contains("Invalid UTF-8 in column name: "), "{bad_column_name}");
     }
 
     /// End-to-end crash replay: a parent + child created AFTER the last

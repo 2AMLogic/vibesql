@@ -590,7 +590,7 @@ mod tests {
     /// #5381 acceptance: a multi-row INSERT that omits a
     /// `DEFAULT CURRENT_TIMESTAMP` column freezes one drawn value **per
     /// row** at propose time (matching the executor's per-row
-    /// `apply_default_values`); the logged entry carries those values,
+    /// `apply_default_values_with_batch_context`); the logged entry carries those values,
     /// the applied rows equal them, and a second machine replaying the
     /// identical log converges exactly — the determinism proof that
     /// apply never re-read the clock.

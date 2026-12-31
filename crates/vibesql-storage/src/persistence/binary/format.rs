@@ -129,7 +129,14 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   they were silently dropped on reload. v20 and earlier files remain readable (the read path is
 ///   gated on `version >= 21`; absence keeps the prior behavior). A v21 file opened by a v20 binary
 ///   is rejected cleanly by `read_header` (version > VERSION). Issue #6900.
-pub const VERSION: u8 = 21;
+/// - v22: Disabled triggers are stored with their own granularity tags, which earlier readers
+///   report as corruption. Only a database holding one is stamped v22, so they see a newer format
+///   instead; everything else is still written as [`BASE_VERSION`] and stays readable by a v21
+///   binary.
+pub const VERSION: u8 = 22;
+
+/// Format version written when no newer feature is in use.
+pub const BASE_VERSION: u8 = 21;
 
 /// Type tags for binary serialization
 #[repr(u8)]
@@ -191,6 +198,22 @@ impl TypeTag {
 ///
 /// Total: 16 bytes
 pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
+    write_header_version(writer, BASE_VERSION)
+}
+
+/// Write the header for `db`, with the oldest version that can read it.
+pub fn write_database_header<W: Write>(
+    writer: &mut W,
+    db: &crate::Database,
+) -> Result<(), StorageError> {
+    let has_disabled_trigger = db
+        .catalog
+        .iter_triggers()
+        .any(|t| !t.enabled && !db.is_session_trigger_schema(t.schema.as_deref()));
+    write_header_version(writer, if has_disabled_trigger { VERSION } else { BASE_VERSION })
+}
+
+fn write_header_version<W: Write>(writer: &mut W, version: u8) -> Result<(), StorageError> {
     // Magic number (5 bytes)
     writer
         .write_all(MAGIC)
@@ -198,7 +221,7 @@ pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
 
     // Version (1 byte)
     writer
-        .write_all(&[VERSION])
+        .write_all(&[version])
         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
     // Flags (1 byte) - reserved for future use (compression, encryption, etc.)
@@ -273,11 +296,11 @@ mod tests {
 
         assert_eq!(buf.len(), 16);
         assert_eq!(&buf[0..5], MAGIC);
-        assert_eq!(buf[5], VERSION);
+        assert_eq!(buf[5], BASE_VERSION);
 
         let mut reader = &buf[..];
         let version = read_header(&mut reader).unwrap();
-        assert_eq!(version, VERSION);
+        assert_eq!(version, BASE_VERSION);
     }
 
     /// Issue #5807: a header claiming a format version newer than this binary

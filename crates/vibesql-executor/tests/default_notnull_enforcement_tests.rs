@@ -168,7 +168,7 @@ fn multi_row_all_omitted_get_default() {
 // ---------------------------------------------------------------------------
 // UPDATE path: assigning NULL to a NOT NULL/DEFAULT column must also error.
 // UPDATE has its own NOT NULL check on the new row and does not route through
-// apply_default_values, so it already enforced correctly — this guards against
+// apply_default_values_with_batch_context, so it already enforced correctly — this guards against
 // a future regression that would apply defaults over an explicit UPDATE NULL.
 // ---------------------------------------------------------------------------
 

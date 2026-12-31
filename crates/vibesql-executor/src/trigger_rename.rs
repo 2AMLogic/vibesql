@@ -19,10 +19,24 @@
 //! - an identifier used as a qualifier (e.g. `t4.col` -> `"abc".col`),
 //! - the trigger's own `ON <table>` target (the header table).
 //!
+//! A schema-qualified reference (`main.t4`, `main.t4.col`) is a reference only
+//! when it names the renamed table's schema; a bare one only when the object it
+//! is written in resolves the bare name to that table (see [`RenameTarget`]).
+//!
 //! Matched identifiers are replaced in place with the double-quoted new name,
 //! preserving all surrounding whitespace and punctuation verbatim.
 
 use vibesql_parser::{Keyword, Lexer, Span, Token};
+
+/// Which references inside one dependent object mean the renamed table.
+pub struct RenameTarget<'a> {
+    /// The table's unqualified old name.
+    pub table: &'a str,
+    /// Does a bare `<table>` written in this object mean the renamed table?
+    pub bare: bool,
+    /// Does a `<schema>.<table>` qualifier name the renamed table's schema?
+    pub in_schema: &'a dyn Fn(&str) -> bool,
+}
 
 /// Rewrite occurrences of `old_table` (case-insensitively) that are *table
 /// references* inside the given `CREATE TRIGGER` SQL text, replacing them with
@@ -41,7 +55,8 @@ pub fn rewrite_table_refs_in_trigger_sql(sql: &str, old_table: &str, new_table: 
     // Collect the spans of identifier tokens that should be rewritten. `true`
     // enables the "first ON is the trigger's own header target" heuristic,
     // which only applies to `CREATE TRIGGER ... ON <table> ...` text.
-    let mut edits = collect_table_ref_spans(&tokens, old_table, true).0;
+    let target = RenameTarget { table: old_table, bare: true, in_schema: &|_| true };
+    let mut edits = collect_table_ref_spans(&tokens, &target, true).0;
     drop_edits_in_discarded_operands(sql, &mut edits);
     if edits.is_empty() {
         return sql.to_string();
@@ -57,7 +72,7 @@ pub fn rewrite_table_refs_in_trigger_sql(sql: &str, old_table: &str, new_table: 
 /// name `t`, and `legacy_alter_table=ON` retargets the header only.
 pub fn rewrite_table_refs_in_trigger_definition(
     sql: &str,
-    old_table: &str,
+    table: &RenameTarget,
     new_table: &str,
     rewrite_target: bool,
     rewrite_references: bool,
@@ -67,7 +82,7 @@ pub fn rewrite_table_refs_in_trigger_definition(
         Err(_) => return sql.to_string(),
     };
 
-    let (mut edits, target) = collect_table_ref_spans(&tokens, old_table, true);
+    let (mut edits, target) = collect_table_ref_spans(&tokens, table, true);
     edits.retain(|span| {
         if target.is_some_and(|t| t.start == span.start) {
             rewrite_target
@@ -83,9 +98,9 @@ pub fn rewrite_table_refs_in_trigger_definition(
     apply_edits(sql, &edits, new_table)
 }
 
-/// Rewrite occurrences of `old_table` (case-insensitively) that are *table
-/// references* inside the given `CREATE VIEW` SQL text, replacing them with the
-/// double-quoted `new_table`.
+/// Rewrite the references to the renamed table inside the given `CREATE VIEW`
+/// SQL text (or trigger body), replacing them with the double-quoted
+/// `new_table`.
 ///
 /// Unlike [`rewrite_table_refs_in_trigger_sql`], this does **not** apply the
 /// "first `ON` keyword is a header target" heuristic — a `CREATE VIEW ... AS
@@ -96,13 +111,13 @@ pub fn rewrite_table_refs_in_trigger_definition(
 /// Returns the rewritten SQL. If the text cannot be tokenized (it should always
 /// be tokenizable since it round-tripped through the parser already) the input
 /// is returned unchanged.
-pub fn rewrite_table_refs_in_view_sql(sql: &str, old_table: &str, new_table: &str) -> String {
+pub fn rewrite_table_refs_in_view_sql(sql: &str, table: &RenameTarget, new_table: &str) -> String {
     let tokens = match Lexer::new(sql).tokenize_with_spans() {
         Ok(t) => t,
         Err(_) => return sql.to_string(),
     };
 
-    let mut edits = collect_table_ref_spans(&tokens, old_table, false).0;
+    let mut edits = collect_table_ref_spans(&tokens, table, false).0;
     drop_edits_in_discarded_operands(sql, &mut edits);
     if edits.is_empty() {
         return sql.to_string();
@@ -162,7 +177,7 @@ fn apply_edits(sql: &str, edits: &[Span], new_table: &str) -> String {
 }
 
 /// Walk the token stream and return the spans of identifier tokens that are
-/// references to `old_table` and should be rewritten.
+/// references to the renamed table and should be rewritten.
 ///
 /// `treat_first_on_as_header` enables the `CREATE TRIGGER ... ON <table>`
 /// header heuristic (the first `ON` keyword introduces the trigger's own
@@ -174,10 +189,17 @@ fn apply_edits(sql: &str, edits: &[Span], new_table: &str) -> String {
 /// The second value is the span of the header target, when it matched.
 fn collect_table_ref_spans(
     tokens: &[(Token, Span)],
-    old_table: &str,
+    table: &RenameTarget,
     treat_first_on_as_header: bool,
 ) -> (Vec<Span>, Option<Span>) {
+    let old_table = table.table;
     let mut spans = Vec::new();
+    // Positions (in `spans`) of bare `<table>.<column>` qualifiers, which bind
+    // through the FROM list rather than on their own.
+    let mut bare_qualifiers = Vec::new();
+    // Whether an unaliased table reference of this name was qualified with the
+    // renamed table's schema, or with some other schema.
+    let (mut lists_renamed, mut lists_other) = (false, false);
     let mut header_target = None;
 
     // Per-paren-depth flag: are we currently inside a FROM list (so a comma
@@ -261,8 +283,35 @@ fn collect_table_ref_spans(
                     continue;
                 }
 
-                if is_match && is_table_position(tokens, &significant, pos, &from_list_stack) {
-                    spans.push(*span);
+                if !is_match {
+                    continue;
+                }
+                let is_qualifier = is_dot_at(tokens, &significant, pos + 1);
+                if let Some(schema) = schema_qualifier(tokens, &significant, pos, &from_list_stack)
+                {
+                    let renamed = (table.in_schema)(schema);
+                    if !is_qualifier && !is_aliased(tokens, &significant, pos) {
+                        lists_renamed |= renamed;
+                        lists_other |= !renamed;
+                    }
+                    if renamed {
+                        spans.push(*span);
+                    }
+                } else if is_table_position(tokens, &significant, pos, &from_list_stack) {
+                    // In a table position, a name followed by `.` is a column's
+                    // table (`is_table_position` rules schema names out).
+                    if is_qualifier {
+                        bare_qualifiers.push(spans.len());
+                        spans.push(*span);
+                    } else {
+                        if !is_aliased(tokens, &significant, pos) {
+                            lists_renamed |= table.bare;
+                            lists_other |= !table.bare;
+                        }
+                        if table.bare {
+                            spans.push(*span);
+                        }
+                    }
                 }
             }
             // The `.` between a header target's schema qualifier and its
@@ -276,15 +325,77 @@ fn collect_table_ref_spans(
         }
     }
 
+    // `t.col` means whichever `<schema>.t` the FROM list names; with none (or
+    // one of each) it follows the bare name.
+    let qualifiers_follow = match (lists_renamed, lists_other) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => table.bare,
+    };
+    if !qualifiers_follow {
+        for &i in bare_qualifiers.iter().rev() {
+            spans.remove(i);
+        }
+    }
+
     let cte_scopes = cte_scopes(tokens, &significant, old_table);
     if !cte_scopes.is_empty() {
         spans.retain(|span| {
             !cte_scopes.iter().any(|scope| scope.start <= span.start && span.end <= scope.end)
                 || is_dml_target(tokens, &significant, span)
+                || is_schema_qualified(tokens, &significant, span)
         });
     }
 
     (spans, header_target)
+}
+
+/// Is the token at `significant[pos]` a `.`?
+fn is_dot_at(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -> bool {
+    significant.get(pos).is_some_and(|&i| matches!(tokens[i].0, Token::Symbol('.')))
+}
+
+/// The schema qualifying the table name at `significant[pos]`, when it is
+/// written `FROM <schema>.<table>` or `<schema>.<table>.<column>`. In
+/// `<alias>.<name>` the second identifier is a column, not a table.
+fn schema_qualifier<'t>(
+    tokens: &'t [(Token, Span)],
+    significant: &[usize],
+    pos: usize,
+    from_list_stack: &[bool],
+) -> Option<&'t str> {
+    if pos < 2 || !is_dot_at(tokens, significant, pos - 1) {
+        return None;
+    }
+    let schema = match &tokens[significant[pos - 2]].0 {
+        // `temp` is a keyword.
+        Token::Keyword { keyword: Keyword::Temp, .. } => "temp",
+        other => ident_name(other)?,
+    };
+    (is_dot_at(tokens, significant, pos + 1)
+        || follows_table_keyword(tokens, significant, pos - 2, from_list_stack))
+    .then_some(schema)
+}
+
+/// Is the table listed at `significant[pos]` given an alias, so that its own
+/// name is not what columns are qualified with?
+fn is_aliased(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -> bool {
+    matches!(
+        significant.get(pos + 1).map(|&i| &tokens[i].0),
+        Some(
+            Token::Identifier(_)
+                | Token::DelimitedIdentifier(_)
+                | Token::Keyword { keyword: Keyword::As, .. }
+        )
+    )
+}
+
+/// Is the identifier at `span` preceded by `<schema>.`?
+fn is_schema_qualified(tokens: &[(Token, Span)], significant: &[usize], span: &Span) -> bool {
+    significant
+        .iter()
+        .position(|&i| tokens[i].1.start == span.start)
+        .is_some_and(|pos| pos > 0 && is_dot_at(tokens, significant, pos - 1))
 }
 
 /// Is the identifier at `span` the target of an `INSERT`, `UPDATE` or
@@ -550,6 +661,31 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
     new_old_refer_to_renamed_table: bool,
     force_quote: bool,
 ) -> Result<String, String> {
+    let target = RenameTarget { table: renamed_table, bare: true, in_schema: &|_| false };
+    rewrite_column_refs_for_target(
+        sql,
+        &target,
+        old_column,
+        new_column,
+        table_has_column,
+        new_old_refer_to_renamed_table,
+        force_quote,
+    )
+}
+
+/// [`rewrite_column_refs_in_trigger_sql_with_quote`] for an object in which the
+/// renamed table may be written `<schema>.<table>`, or in which the bare name
+/// means a shadowing namesake instead (see [`RenameTarget`]).
+pub fn rewrite_column_refs_for_target(
+    sql: &str,
+    target: &RenameTarget,
+    old_column: &str,
+    new_column: &str,
+    table_has_column: &dyn Fn(&str, &str) -> bool,
+    new_old_refer_to_renamed_table: bool,
+    force_quote: bool,
+) -> Result<String, String> {
+    let renamed_table = target.table;
     let tokens = match Lexer::new(sql).tokenize_with_spans() {
         Ok(t) => t,
         Err(_) => return Ok(sql.to_string()),
@@ -560,7 +696,7 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
 
     // Compute, for each FROM/UPDATE/INTO scope, the table references in scope so
     // an unqualified column can be resolved to its owning table.
-    let scopes = collect_scope_tables(&tokens, &significant);
+    let scopes = collect_scope_tables(&tokens, &significant, target);
 
     // Names inside a discarded empty-`IN ()` operand are never resolved by
     // SQLite: they are neither renamed nor reported as ambiguous.
@@ -612,12 +748,19 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
                     if name.eq_ignore_ascii_case(old_column)
                         && (is_new_old_ref
                             || is_excluded_ref
-                            || qualifier_is_renamed_table(
-                                qualifier,
-                                renamed_table,
-                                paren_scope_at(&tokens, &significant, pos),
-                                &scopes,
-                            ))
+                            || match schema_of(&tokens, &significant, pos - 2) {
+                                // `<schema>.<table>.<column>`
+                                Some(schema) => {
+                                    qualifier.eq_ignore_ascii_case(renamed_table)
+                                        && (target.in_schema)(schema)
+                                }
+                                None => qualifier_is_renamed_table(
+                                    qualifier,
+                                    target,
+                                    paren_scope_at(&tokens, &significant, pos),
+                                    &scopes,
+                                ),
+                            })
                     {
                         edits.push(tokens[idx].1);
                     }
@@ -756,6 +899,7 @@ fn paren_scope_at(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -
 fn collect_scope_tables(
     tokens: &[(Token, Span)],
     significant: &[usize],
+    target: &RenameTarget,
 ) -> std::collections::HashMap<Option<usize>, Vec<TableRef>> {
     use std::collections::HashMap;
     let mut scopes: HashMap<Option<usize>, Vec<TableRef>> = HashMap::new();
@@ -808,7 +952,16 @@ fn collect_scope_tables(
                 let followed_by_dot = significant
                     .get(pos + 1)
                     .is_some_and(|&n| matches!(tokens[n].0, Token::Symbol('.')));
-                if !preceded_by_dot && !followed_by_dot {
+                // The renamed table is in scope when written bare where the
+                // bare name means it, or qualified by its own schema.
+                let is_target_name = name.eq_ignore_ascii_case(target.table);
+                let listed = if preceded_by_dot {
+                    is_target_name
+                        && schema_of(tokens, significant, pos).is_some_and(target.in_schema)
+                } else {
+                    !is_target_name || target.bare
+                };
+                if listed && !followed_by_dot {
                     let table = name.to_string();
                     // Look ahead for an optional alias: `AS x` or bare `x`.
                     let alias = parse_alias(tokens, significant, pos);
@@ -844,16 +997,40 @@ fn parse_alias(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -> O
     None
 }
 
+/// The schema written before the name at `significant[pos]`, if any.
+fn schema_of<'t>(
+    tokens: &'t [(Token, Span)],
+    significant: &[usize],
+    pos: usize,
+) -> Option<&'t str> {
+    if pos < 2 || !is_dot_at(tokens, significant, pos - 1) {
+        return None;
+    }
+    match &tokens[significant[pos - 2]].0 {
+        // `temp` is a keyword.
+        Token::Keyword { keyword: Keyword::Temp, .. } => Some("temp"),
+        other => ident_name(other),
+    }
+}
+
 /// Does `qualifier` (a `table.col` prefix) refer to the renamed table, either by
 /// its real name or via an alias bound in the reference's scope (or top level)?
 fn qualifier_is_renamed_table(
     qualifier: &str,
-    renamed_table: &str,
+    target: &RenameTarget,
     scope_key: Option<usize>,
     scopes: &std::collections::HashMap<Option<usize>, Vec<TableRef>>,
 ) -> bool {
+    let renamed_table = target.table;
     if qualifier.eq_ignore_ascii_case(renamed_table) {
-        return true;
+        // Either the bare name means the table, or `FROM <schema>.<table>`
+        // brought it into scope.
+        return target.bare
+            || [scope_key, None]
+                .iter()
+                .filter_map(|key| scopes.get(key))
+                .flatten()
+                .any(|r| r.table.eq_ignore_ascii_case(renamed_table));
     }
     for key in [scope_key, None] {
         if let Some(refs) = scopes.get(&key) {
@@ -944,6 +1121,48 @@ mod tests {
 
     fn rewrite(sql: &str, old: &str, new: &str) -> String {
         rewrite_table_refs_in_trigger_sql(sql, old, new)
+    }
+
+    /// Rename `old` in a view that sees it both bare and as `main.<old>`.
+    fn rewrite_view(sql: &str, old: &str, new: &str) -> String {
+        rewrite_view_in_main(sql, old, new, true)
+    }
+
+    /// Rename `main.<old>`; `bare` says whether a bare `<old>` means it too.
+    fn rewrite_view_in_main(sql: &str, old: &str, new: &str, bare: bool) -> String {
+        let in_main = |schema: &str| schema.eq_ignore_ascii_case("main");
+        let table = RenameTarget { table: old, bare, in_schema: &in_main };
+        rewrite_table_refs_in_view_sql(sql, &table, new)
+    }
+
+    #[test]
+    fn schema_qualified_references_follow_only_their_own_schema() {
+        for (sql, bare, expected) in [
+            ("SELECT a FROM main.t", true, r#"SELECT a FROM main."u""#),
+            ("SELECT main.t.a FROM main.t", false, r#"SELECT main."u".a FROM main."u""#),
+            ("SELECT t.a FROM main.t", false, r#"SELECT "u".a FROM main."u""#),
+            ("SELECT * FROM x, main.t", false, r#"SELECT * FROM x, main."u""#),
+            ("SELECT temp.t.a FROM temp.t", false, "SELECT temp.t.a FROM temp.t"),
+            ("SELECT t.a FROM temp.t", true, "SELECT t.a FROM temp.t"),
+            ("SELECT a FROM aux.t", true, "SELECT a FROM aux.t"),
+            ("SELECT a FROM t", false, "SELECT a FROM t"),
+            (
+                "SELECT main.t.a, t.a FROM main.t, temp.t AS x",
+                false,
+                r#"SELECT main."u".a, "u".a FROM main."u", temp.t AS x"#,
+            ),
+            // A column that happens to share the table's name.
+            ("SELECT x.t FROM x", true, "SELECT x.t FROM x"),
+            ("SELECT a, main.t FROM main", true, "SELECT a, main.t FROM main"),
+            // A CTE does not capture a qualified name.
+            (
+                "WITH t AS (SELECT 1) SELECT * FROM main.t",
+                true,
+                r#"WITH t AS (SELECT 1) SELECT * FROM main."u""#,
+            ),
+        ] {
+            assert_eq!(rewrite_view_in_main(sql, "t", "u", bare), expected, "{sql}");
+        }
     }
 
     /// Test helper schema matching altertrig.test fixtures: t1(a,b), t2(c,d),
@@ -1279,7 +1498,7 @@ mod tests {
     fn view_rewrites_previously_quoted_table_on_second_rename() {
         let sql = "CREATE VIEW v AS SELECT \"t2\".x FROM \"t2\", [t2] AS b";
         assert_eq!(
-            rewrite_table_refs_in_view_sql(sql, "t2", "t3"),
+            rewrite_view(sql, "t2", "t3"),
             "CREATE VIEW v AS SELECT \"t3\".x FROM \"t3\", \"t3\" AS b"
         );
     }
@@ -1291,7 +1510,7 @@ mod tests {
     fn view_rewrites_tables_in_parenthesized_from_group() {
         let sql = "CREATE VIEW t2 AS SELECT 1 FROM t1, (t1 AS a0, t1)";
         assert_eq!(
-            rewrite_table_refs_in_view_sql(sql, "t1", "t3"),
+            rewrite_view(sql, "t1", "t3"),
             "CREATE VIEW t2 AS SELECT 1 FROM \"t3\", (\"t3\" AS a0, \"t3\")"
         );
     }
@@ -1302,14 +1521,14 @@ mod tests {
     #[test]
     fn non_join_group_parens_are_not_table_positions() {
         let sql = "CREATE VIEW v AS SELECT f(t1, t1) FROM x JOIN y USING (t1) WHERE a IN (t1, t1)";
-        assert_eq!(rewrite_table_refs_in_view_sql(sql, "t1", "t3"), sql);
+        assert_eq!(rewrite_view(sql, "t1", "t3"), sql);
         let sql =
             "CREATE TRIGGER r AFTER INSERT ON x BEGIN INSERT INTO y(t1, t1) VALUES(1, 2); END";
         assert_eq!(rewrite(sql, "t1", "t3"), sql);
         // A subquery in FROM position still rewrites only its own FROM list.
         let sql = "CREATE VIEW v AS SELECT * FROM (SELECT t1 FROM t1)";
         assert_eq!(
-            rewrite_table_refs_in_view_sql(sql, "t1", "t3"),
+            rewrite_view(sql, "t1", "t3"),
             "CREATE VIEW v AS SELECT * FROM (SELECT t1 FROM \"t3\")"
         );
     }
@@ -1367,10 +1586,10 @@ mod tests {
     #[test]
     fn table_rename_skips_discarded_subquery_operand() {
         let sql = "CREATE VIEW v1 AS SELECT * FROM t1 WHERE (\n    SELECT t1.a FROM t1, t2\n  ) IN () OR t1.a=5";
-        assert_eq!(rewrite_table_refs_in_view_sql(sql, "t2", "t3"), sql);
+        assert_eq!(rewrite_view(sql, "t2", "t3"), sql);
         // The rest of the view is still rewritten.
         assert_eq!(
-            rewrite_table_refs_in_view_sql(sql, "t1", "tx"),
+            rewrite_view(sql, "t1", "tx"),
             "CREATE VIEW v1 AS SELECT * FROM \"tx\" WHERE (\n    SELECT t1.a FROM t1, t2\n  ) IN () OR \"tx\".a=5"
         );
     }

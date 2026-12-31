@@ -58,8 +58,7 @@ pub fn execute_update_from_join(
     trigger_context: Option<&crate::trigger_execution::TriggerContext<'_>>,
 ) -> Result<UpdateFromJoinResult, ExecutorError> {
     let target_table_name = &target_schema.name;
-    let target_alias = stmt.alias.clone();
-    let target_prefix = target_alias.clone().unwrap_or_else(|| target_table_name.clone());
+    let target_prefix = stmt.alias.clone().unwrap_or_else(|| target_table_name.clone());
 
     // Determine how to identify target rows:
     // - For WITHOUT ROWID tables: use PRIMARY KEY columns
@@ -212,8 +211,9 @@ pub fn execute_update_from_join(
     // Build FROM clause: target_table [alias], from_clause1, from_clause2, ...
     let target_from = FromClause::Table {
         index_hint: None,
-        name: target_table_name.clone(),
-        alias: target_alias,
+        name: stmt.table_name.clone(),
+        // SQL expressions bind the bare table name (or the explicit alias).
+        alias: Some(target_prefix.clone()),
         column_aliases: None,
         quoted: stmt.quoted,
     };
@@ -353,7 +353,7 @@ pub fn execute_update_from_join(
 
     // Now scan the target table to find matching rows
     let target_table = database
-        .get_table(target_table_name)
+        .get_table(&stmt.table_name)
         .ok_or_else(|| ExecutorError::TableNotFound(target_table_name.clone()))?;
 
     let mut matched_rows = Vec::new();

@@ -2425,6 +2425,77 @@ fn test_alter_trigger_state_survives_replay_and_checkpoint() {
     }
 }
 
+/// A `WHEN` subquery whose meaning depends on text the SQL formatter drops
+/// (`NULLS LAST`, parentheses) still fires after WAL replay and checkpoint.
+#[cfg(unix)]
+#[test]
+fn test_trigger_when_subquery_fires_identically_after_recovery() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("when.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE TABLE r(x);\nINSERT INTO r VALUES(NULL),(7);\n");
+    let tail = "CREATE TRIGGER nl AFTER INSERT ON t \
+                WHEN (SELECT x FROM r ORDER BY x NULLS LAST LIMIT 1)=7 \
+                BEGIN INSERT INTO lg VALUES(new.a); END;\n\
+                CREATE TRIGGER pa AFTER INSERT ON t WHEN (SELECT 1 | (2 & 0))=1 \
+                BEGIN INSERT INTO lg VALUES(new.a + 100); END;\n\
+                INSERT INTO t VALUES(1);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    // The first reopen replays the WAL, the second reads its checkpoint.
+    for value in [2, 3] {
+        run_statement(bin, &db, home.path(), &format!("INSERT INTO t VALUES({value});\n"));
+    }
+    assert_eq!(
+        query_column(bin, &db, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "2", "3", "101", "102", "103"]
+    );
+}
+
+/// A TEMP table shadows a main view for an unqualified `ON`: the DDL is
+/// refused and nothing reaches the main catalog or the WAL.
+#[cfg(unix)]
+#[test]
+fn test_temp_table_shadowing_main_view_rejects_instead_of_trigger() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("shadow.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let tail = "CREATE TEMP TABLE v(a INTEGER);\n\
+                CREATE TRIGGER tv INSTEAD OF INSERT ON v BEGIN INSERT INTO lg VALUES(42); END;\n\
+                INSERT INTO t VALUES(7);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    assert_eq!(fs::read(wal_paths(&db).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert!(query_column(bin, &db, home.path(), TRIGGER_ROWS).is_empty());
+}
+
+/// Only a database holding a disabled trigger is stamped with the newer binary
+/// format, so older binaries report a forward version rather than corruption.
+#[test]
+fn test_binary_format_version_depends_on_disabled_triggers() {
+    use vibesql_storage::persistence::binary::format::{BASE_VERSION, VERSION};
+
+    let mut db = Database::new();
+    db.create_table(simple_schema("t")).unwrap();
+    let mut trigger = vibesql_catalog::TriggerDefinition::new(
+        "tr".to_string(),
+        vibesql_ast::TriggerTiming::After,
+        vibesql_ast::TriggerEvent::Insert,
+        "t".to_string(),
+        vibesql_ast::TriggerGranularity::Row,
+        None,
+        vibesql_ast::TriggerAction::RawSql("BEGIN SELECT 1; END".to_string()),
+    );
+    db.catalog.create_trigger(trigger.clone()).unwrap();
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], BASE_VERSION);
+    trigger.disable();
+    db.catalog.update_trigger(trigger).unwrap();
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], VERSION);
+}
+
 /// Opening an existing v8 WAL and appending ordinary writes keeps it readable
 /// by the v8 binary. The first trigger batch promotes it to v9 without losing
 /// the old tail, and later appends reach the replacement WAL.

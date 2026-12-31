@@ -93,6 +93,11 @@ Phase 2 optimizations have been successfully implemented and validated. All thre
 
 Created comprehensive benchmarking tools:
 
+> **Note:** the two Python benchmark scripts named in this report
+> (`benchmarks/test_hash_join.py` and
+> `benchmarks/test_expression_optimization.py`) were one-off validation runs for
+> this phase and have since been removed (#7029). They remain in git history.
+
 1. **Hash Join Benchmark** (`benchmarks/test_hash_join.py`)
    - Tests equi-join performance across different data sizes
    - Validates sub-second performance for large datasets

@@ -52,8 +52,8 @@ pub use index::{IndexMetadata, IndexType, IndexedColumn, SortOrder, VectorDistan
 pub use privilege::PrivilegeGrant;
 pub use schema::Schema;
 pub use store::{
-    AttachedDatabase, Catalog, UnqualifiedResolutionRestrictionGuard, ViewDropBehavior,
-    MAX_ATTACHED_DATABASES,
+    AttachedDatabase, Catalog, ResolvedRelation, UnqualifiedResolutionRestrictionGuard,
+    ViewDropBehavior, MAX_ATTACHED_DATABASES,
 };
 pub use table::{StorageFormat, StrictType, TableSchema};
 pub use trigger::TriggerDefinition;

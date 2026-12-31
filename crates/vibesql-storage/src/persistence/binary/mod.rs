@@ -33,7 +33,7 @@ pub mod value;
 pub use catalog::{read_catalog, read_catalog_v, write_catalog};
 pub use data::{read_data, write_data};
 pub use expression::{read_expression, write_expression};
-pub use format::{read_header, write_header};
+pub use format::{read_header, write_database_header, write_header};
 
 impl Database {
     /// Save database in efficient binary format
@@ -54,7 +54,7 @@ impl Database {
         let mut writer = BufWriter::new(file);
 
         // Write header
-        write_header(&mut writer)?;
+        write_database_header(&mut writer, self)?;
 
         // Write catalog section
         write_catalog(&mut writer, self)?;
@@ -81,7 +81,7 @@ impl Database {
         let mut bytes = Vec::new();
         {
             let mut writer = BufWriter::new(&mut bytes);
-            write_header(&mut writer)?;
+            write_database_header(&mut writer, self)?;
             write_catalog(&mut writer, self)?;
             write_data(&mut writer, self)?;
             writer
@@ -177,7 +177,7 @@ impl Database {
             let mut writer = BufWriter::new(&mut uncompressed_data);
 
             // Write header
-            write_header(&mut writer)?;
+            write_database_header(&mut writer, self)?;
 
             // Write catalog section
             write_catalog(&mut writer, self)?;
@@ -242,7 +242,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::{
-        format::{MAGIC, VERSION},
+        format::{BASE_VERSION, MAGIC},
         io::*,
         *,
     };
@@ -254,11 +254,11 @@ mod tests {
 
         assert_eq!(buf.len(), 16);
         assert_eq!(&buf[0..5], MAGIC);
-        assert_eq!(buf[5], VERSION);
+        assert_eq!(buf[5], BASE_VERSION);
 
         let mut reader = &buf[..];
         let version = read_header(&mut reader).unwrap();
-        assert_eq!(version, VERSION);
+        assert_eq!(version, BASE_VERSION);
     }
 
     #[test]

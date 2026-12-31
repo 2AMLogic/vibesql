@@ -15,11 +15,13 @@
 //   - reverse_scan: Reverse iteration for DESC ORDER BY optimization
 // - index_maintenance: CRUD operations (create, drop, rebuild, update)
 // - index_manager: Core IndexManager coordination and queries
+// - distance: vector distance functions shared by the ivfflat and hnsw indexes
 // - ivfflat: IVFFlat index for approximate nearest neighbor search on vectors
 // - hnsw: HNSW index for high-performance approximate nearest neighbor search
 // - fulltext: inverted postings + corpus statistics + BM25, and the shared full-text tokenizer used
 //   by the executor's MATCH ... AGAINST (#6796)
 
+mod distance;
 pub mod fulltext;
 pub mod hnsw;
 mod index_maintenance;

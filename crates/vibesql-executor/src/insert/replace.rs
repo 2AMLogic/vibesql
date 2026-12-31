@@ -13,7 +13,7 @@ use crate::{
 /// 5. Fire AFTER DELETE triggers for each conflicting row
 /// 6. The caller then inserts the new row (must re-reserve or use the rowid)
 ///
-/// The `storage_table_name` is used to release the reserved rowid after BEFORE DELETE
+/// The resolved target table is used to release the reserved rowid after BEFORE DELETE
 /// triggers complete. This matches SQLite semantics where BEFORE DELETE trigger INSERTs
 /// fail on rowid conflict, but AFTER DELETE trigger INSERTs can succeed (and may fail
 /// on other constraints).
@@ -27,152 +27,17 @@ use crate::{
 pub fn handle_replace_conflicts(
     db: &mut vibesql_storage::Database,
     table_name: &str,
-    _storage_table_name: &str,
     schema: &vibesql_catalog::TableSchema,
     row_values: &[vibesql_types::SqlValue],
     explicit_rowid: Option<u64>,
 ) -> Result<(), ExecutorError> {
-    // Build list of row values to match for deletion
-    let mut pk_match: Option<Vec<vibesql_types::SqlValue>> = None;
-    let mut unique_matches: Vec<Option<Vec<vibesql_types::SqlValue>>> = Vec::new();
-
-    // Get indices once before the closure (performance optimization)
-    let pk_indices = schema.get_primary_key_indices();
-    let unique_constraint_indices = schema.get_unique_constraint_indices();
-
-    // Check PRIMARY KEY conflict
-    if let Some(ref pk_idx) = pk_indices {
-        pk_match = Some(pk_idx.iter().map(|&idx| row_values[idx].clone()).collect());
-    }
-
-    // Check UNIQUE constraints conflicts
-    for unique_indices in unique_constraint_indices.iter() {
-        let unique_values: Vec<vibesql_types::SqlValue> =
-            unique_indices.iter().map(|&idx| row_values[idx].clone()).collect();
-
-        // Skip if contains NULL (NULLs don't cause conflicts in UNIQUE constraints)
-        if unique_values.contains(&vibesql_types::SqlValue::Null) {
-            unique_matches.push(None);
-        } else {
-            unique_matches.push(Some(unique_values));
-        }
-    }
-
-    // First, find conflicting rows and their indices (read-only pass)
-    let table = db
-        .get_table(table_name)
-        .ok_or_else(|| ExecutorError::TableNotFound(table_name.to_string()))?;
-
-    let mut rows_to_delete: Vec<(usize, vibesql_storage::Row)> = Vec::new();
-    // (Re-bound below after BEFORE DELETE triggers run; rows whose delete a
-    // RAISE(IGNORE) abandons are dropped from this vector — #5418.)
-
-    // Use scan_live() to skip deleted rows and get correct physical indices
-    for (row_index, row) in table.scan_live() {
-        let mut should_delete = false;
-
-        // Check if this row matches the PRIMARY KEY
-        if let Some(ref pk_values) = pk_match {
-            if let Some(ref pk_idx) = pk_indices {
-                let row_pk_values: Vec<vibesql_types::SqlValue> =
-                    pk_idx.iter().map(|&idx| row.values[idx].clone()).collect();
-                if &row_pk_values == pk_values {
-                    should_delete = true;
-                }
-            }
-        }
-
-        // Check if this row matches any UNIQUE constraint
-        if !should_delete {
-            for (constraint_idx, unique_indices) in unique_constraint_indices.iter().enumerate() {
-                if let Some(unique_values) =
-                    unique_matches.get(constraint_idx).and_then(|v| v.as_ref())
-                {
-                    let row_unique_values: Vec<vibesql_types::SqlValue> =
-                        unique_indices.iter().map(|&idx| row.values[idx].clone()).collect();
-                    if row_unique_values == *unique_values {
-                        should_delete = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Check if this row's own internal rowid collides with the new row's
-        // explicitly-supplied rowid (`REPLACE INTO t(rowid, ...) VALUES(id,
-        // ...)`, fkey2-13.1.2.*). This is independent of any declared
-        // PRIMARY KEY / UNIQUE constraint: a table whose PK is a composite
-        // key (or has none at all) still has a hidden internal rowid, and
-        // SQLite's REPLACE conflict resolution treats a rowid collision the
-        // same as any other UNIQUE-style conflict — the existing row must be
-        // deleted (and the FK/trigger machinery below run against it) rather
-        // than silently leaving two physical rows with the "same" rowid.
-        // When the table's rowid IS aliased by an INTEGER PRIMARY KEY column,
-        // this is redundant with the PK check above (harmless to re-check).
-        if !should_delete {
-            if let Some(target_rowid) = explicit_rowid {
-                let this_row_id = row.row_id.unwrap_or((row_index + 1) as u64);
-                if this_row_id == target_rowid {
-                    should_delete = true;
-                }
-            }
-        }
-
-        // Check if this row matches any user-defined UNIQUE index
-        // (This handles CREATE UNIQUE INDEX statements, including partial indexes)
-        if !should_delete {
-            for index_name in db.list_indexes_for_table(table_name) {
-                if let Some(index_metadata) = db.get_index(&index_name) {
-                    if !index_metadata.unique {
-                        continue;
-                    }
-
-                    // Build key values for the new row
-                    let mut new_key_values = Vec::new();
-                    let mut existing_key_values = Vec::new();
-                    let mut valid_index = true;
-
-                    for index_col in &index_metadata.columns {
-                        let col_name = index_col.expect_column_name();
-                        if let Some(col_idx) = schema.get_column_index(col_name) {
-                            new_key_values.push(row_values[col_idx].clone());
-                            existing_key_values.push(row.values[col_idx].clone());
-                        } else {
-                            valid_index = false;
-                            break;
-                        }
-                    }
-
-                    if !valid_index {
-                        continue;
-                    }
-
-                    // Skip if new row has NULL in key columns
-                    if new_key_values.contains(&vibesql_types::SqlValue::Null) {
-                        continue;
-                    }
-
-                    // Skip if existing row has NULL in key columns
-                    if existing_key_values.contains(&vibesql_types::SqlValue::Null) {
-                        continue;
-                    }
-
-                    // Note: Partial index WHERE clause is not yet supported in VibeSQL.
-                    // For now, all unique indexes are treated as full indexes.
-
-                    // Check if key values match
-                    if new_key_values == existing_key_values {
-                        should_delete = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if should_delete {
-            rows_to_delete.push((row_index, row.clone()));
-        }
-    }
+    let rows_to_delete = super::on_conflict_update::find_replace_conflicts(
+        db,
+        table_name,
+        schema,
+        row_values,
+        explicit_rowid,
+    )?;
 
     // If no conflicts, nothing to delete
     if rows_to_delete.is_empty() {
@@ -251,14 +116,14 @@ pub fn handle_replace_conflicts(
         // interleaved DELETE/UPDATE/REPLACE loop), defer our final compaction to
         // it so we never shift the ancestor's not-yet-processed row indices.
         // Captured BEFORE we register our own guard below.
-        let defer_compaction = crate::compaction_guard::is_iterating(table_name);
+        let defer_compaction = crate::compaction_guard::is_iterating(&schema.name);
 
         // Defer compaction across the whole loop so each row's physical index
         // stays valid until every conflict row is processed (mirrors the DELETE
         // executor's interleaved path, #5486). A nested DELETE fired by a
         // trigger body on this same table also defers compaction while the
         // guard is live.
-        let _iter_guard = crate::compaction_guard::IterationGuard::new(table_name);
+        let _iter_guard = crate::compaction_guard::IterationGuard::new(&schema.name);
 
         #[cfg(feature = "mvcc_enabled")]
         let mvcc_delete_txn_id = db.transaction_id();
@@ -479,8 +344,9 @@ fn enforce_replace_fk_actions(
     // Collect (child_table, fk, fk_idx, action) pairs up front so the
     // action-performing loop below does not hold a borrow of `db.catalog`
     // while mutating tables.
+    let (_scope, parent_table) = crate::foreign_key_check::scope_fk_tables(db, parent_table);
     let mut matching_fks: Vec<(String, vibesql_catalog::ForeignKeyConstraint, usize)> = Vec::new();
-    for child_table_name in db.catalog.list_tables() {
+    for child_table_name in crate::foreign_key_check::fk_tables(db) {
         let child_schema = match db.catalog.get_table(&child_table_name) {
             Some(s) => s,
             None => continue,

@@ -94,28 +94,6 @@ trends-last-export = 最終データエクスポート
 results-success-zero = クエリが正常に実行されました（0行）
 results-null = NULL
 
-# Help Modal
-help-title = キーボードショートカットとヘルプ
-help-close = 閉じる
-help-editor-shortcuts = エディタショートカット
-help-navigation = ナビゲーション
-help-results-actions = 結果アクション
-help-tips = ヒント
-help-shortcut-execute = 現在のクエリを実行
-help-shortcut-comment = 行コメントを切り替え
-help-shortcut-indent = 選択範囲をインデント
-help-shortcut-show-help = このヘルプダイアログを表示
-help-shortcut-close-help = ヘルプダイアログを閉じる
-help-action-copy = クリップボードにコピー
-help-action-copy-desc = タブ区切り値として結果をコピー
-help-action-export = CSVエクスポート
-help-action-export-desc = CSVファイルとして結果をダウンロード
-help-tip-limit = パフォーマンスのため結果は1,000行に制限されています。LIMIT句でクエリを絞り込んでください。
-help-tip-time = 実行時間はクエリ結果と共に表示されます。
-help-tip-syntax = エディタはSQL構文ハイライトと自動補完をサポートしています。
-help-tip-theme = テーマボタンでライト/ダークモードを切り替えできます。
-help-got-it = 了解!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Coreショーケース
 showcase-description = 実装されたSQL:1999 Core機能をインタラクティブに探索

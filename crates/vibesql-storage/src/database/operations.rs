@@ -2,7 +2,7 @@
 // Table and Index Operations
 // ============================================================================
 
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
 use vibesql_ast::IndexColumn;
 
@@ -12,26 +12,6 @@ use crate::{
     progress::ProgressTracker,
     Row, StorageError, Table,
 };
-
-/// Rewrite a table name as a statement spelled it (`t`, `temp.t`, `aux.t`)
-/// into `<owning schema>.<table>`, the form index lookup and maintenance match
-/// against (issue #6978).
-///
-/// The `temp` alias becomes the session's temp schema, and a bare name gets the
-/// schema it resolves to (temp shadows main), so same-named tables in other
-/// schemas keep their indexes to themselves. A name that resolves to no table
-/// is returned unchanged.
-pub(super) fn owning_table_name<'a>(
-    catalog: &vibesql_catalog::Catalog,
-    name: &'a str,
-) -> Cow<'a, str> {
-    let Some(schema) = catalog.resolve_table_schema_name(name) else {
-        return Cow::Borrowed(name);
-    };
-    // A qualified name only resolves as `schema.table`, so split it the same way.
-    let table = name.split_once('.').map_or(name, |(_, table)| table);
-    Cow::Owned(format!("{}.{}", schema.to_lowercase(), table))
-}
 
 /// Metadata for a spatial index
 #[derive(Debug, Clone)]
@@ -106,6 +86,34 @@ pub(crate) fn find_restricted_table_key(
             None => false,
         })
         .cloned()
+}
+
+/// Resolve the physical table whose rows are used to build an index.
+fn resolve_index_table<'a>(
+    catalog: &vibesql_catalog::Catalog,
+    tables: &'a HashMap<String, Table>,
+    table_lookup_name: &str,
+) -> Result<&'a Table, StorageError> {
+    let normalized_name = if catalog.is_case_sensitive_identifiers() {
+        table_lookup_name.to_string()
+    } else {
+        table_lookup_name.to_lowercase()
+    };
+    if let Some(table) = tables.get(&normalized_name) {
+        return Ok(table);
+    }
+
+    if !table_lookup_name.contains('.') {
+        let schemas = [catalog.temp_schema_name(), catalog.get_current_schema()]
+            .into_iter()
+            .chain(catalog.attached_databases().iter().map(|attached| attached.name.as_str()));
+        for schema in schemas {
+            if let Some(table) = tables.get(&format!("{schema}.{normalized_name}")) {
+                return Ok(table);
+            }
+        }
+    }
+    Err(StorageError::TableNotFound(table_lookup_name.to_string()))
 }
 
 /// Manages table and index operations
@@ -374,7 +382,7 @@ impl Operations {
         // The row is appended at the physical end. The live count is smaller
         // whenever tombstones await compaction (#6963).
         let row_index = table.physical_row_count();
-        let index_table = owning_table_name(catalog, table_name);
+        let index_table = catalog.qualified_table_name(table_name);
 
         // Check user-defined unique indexes BEFORE inserting
         if let Some(table_schema) = catalog.get_table(table_name) {
@@ -433,7 +441,7 @@ impl Operations {
 
         // Get table schema once for all rows
         let table_schema = catalog.get_table(table_name);
-        let index_table = owning_table_name(catalog, table_name);
+        let index_table = catalog.qualified_table_name(table_name);
 
         // Check user-defined unique indexes BEFORE inserting any rows
         // This is separate from the table-level constraint checks in Table::insert_batch.
@@ -666,48 +674,7 @@ impl Operations {
         where_clause: Option<Box<vibesql_ast::Expression>>,
         included_row_indices: Option<&std::collections::HashSet<usize>>,
     ) -> Result<(), StorageError> {
-        // Normalize table name for lookup (matches catalog normalization)
-        let normalized_name = if catalog.is_case_sensitive_identifiers() {
-            table_lookup_name.to_string()
-        } else {
-            table_lookup_name.to_lowercase()
-        };
-
-        // Try to find the table with normalized name or qualified name.
-        //
-        // For an unqualified name, follow SQLite name resolution: the session
-        // temp schema shadows `main`. A TEMP table is stored under the
-        // `temp_<id>.<table>` physical key, so an unqualified index target that
-        // names a temp table must be looked up there before falling back to the
-        // current (main) schema. Previously only the current schema was tried,
-        // so CREATE INDEX on a temp table failed with `TableNotFound`. See #5505.
-        let table = if let Some(tbl) = tables.get(&normalized_name) {
-            tbl
-        } else if !table_lookup_name.contains('.') {
-            // Temp schema first (temp tables shadow main).
-            let temp_qualified = format!("{}.{}", catalog.temp_schema_name(), normalized_name);
-            if let Some(tbl) = tables.get(&temp_qualified) {
-                tbl
-            } else {
-                let current_schema = catalog.get_current_schema();
-                let qualified_name = format!("{}.{}", current_schema, normalized_name);
-                if let Some(tbl) = tables.get(&qualified_name) {
-                    tbl
-                } else {
-                    // Attached databases in attachment order (SQLite searches
-                    // temp, then main, then each ATTACHed database — #6310).
-                    catalog
-                        .attached_databases()
-                        .iter()
-                        .find_map(|attached| {
-                            tables.get(&format!("{}.{}", attached.name, normalized_name))
-                        })
-                        .ok_or_else(|| StorageError::TableNotFound(table_lookup_name.to_string()))?
-                }
-            }
-        } else {
-            return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
-        };
+        let table = resolve_index_table(catalog, tables, table_lookup_name)?;
 
         let table_schema = catalog
             .get_table(table_lookup_name)
@@ -1221,6 +1188,12 @@ impl Operations {
         self.index_manager.list_indexes()
     }
 
+    /// Metadata of every index, one entry per physical index. See
+    /// [`IndexManager::iter_index_metadata`].
+    pub fn iter_index_metadata(&self) -> impl Iterator<Item = &super::indexes::IndexMetadata> {
+        self.index_manager.iter_index_metadata()
+    }
+
     /// Every index as `(storage key, metadata, data)`, with no name resolution.
     pub(crate) fn iter_indexes(
         &self,
@@ -1235,39 +1208,6 @@ impl Operations {
     /// table name and returns references that resolve back to the listed indexes.
     pub fn list_indexes_for_table(&self, table_name: &str) -> Vec<String> {
         self.index_manager.list_indexes_for_table(table_name)
-    }
-
-    /// Check if a column has any user-defined index (B-tree or spatial)
-    /// Note: Expression indexes are NOT checked here - they don't have named columns
-    #[inline]
-    pub fn has_index_on_column(&self, table_name: &str, column_name: &str) -> bool {
-        let normalized_table = table_name.to_lowercase();
-        let normalized_column = column_name.to_lowercase();
-
-        // Check B-tree indexes
-        for index_name in self.index_manager.list_indexes_for_table(&normalized_table) {
-            if let Some(metadata) = self.index_manager.get_index(&index_name) {
-                if metadata
-                    .columns
-                    .iter()
-                    .filter_map(IndexColumn::column_name)
-                    .any(|name| name.to_lowercase() == normalized_column)
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Check spatial indexes
-        for (metadata, _) in self.spatial_indexes.values() {
-            if metadata.is_on_table(&normalized_table)
-                && metadata.column_name.to_lowercase() == normalized_column
-            {
-                return true;
-            }
-        }
-
-        false
     }
 
     // ========================================================================
@@ -1375,48 +1315,7 @@ impl Operations {
         lists: usize,
         metric: vibesql_ast::VectorDistanceMetric,
     ) -> Result<(), StorageError> {
-        // Normalize table name for lookup (matches catalog normalization)
-        let normalized_name = if catalog.is_case_sensitive_identifiers() {
-            table_lookup_name.to_string()
-        } else {
-            table_lookup_name.to_lowercase()
-        };
-
-        // Try to find the table with normalized name or qualified name.
-        //
-        // For an unqualified name, follow SQLite name resolution: the session
-        // temp schema shadows `main`. A TEMP table is stored under the
-        // `temp_<id>.<table>` physical key, so an unqualified index target that
-        // names a temp table must be looked up there before falling back to the
-        // current (main) schema. Previously only the current schema was tried,
-        // so CREATE INDEX on a temp table failed with `TableNotFound`. See #5505.
-        let table = if let Some(tbl) = tables.get(&normalized_name) {
-            tbl
-        } else if !table_lookup_name.contains('.') {
-            // Temp schema first (temp tables shadow main).
-            let temp_qualified = format!("{}.{}", catalog.temp_schema_name(), normalized_name);
-            if let Some(tbl) = tables.get(&temp_qualified) {
-                tbl
-            } else {
-                let current_schema = catalog.get_current_schema();
-                let qualified_name = format!("{}.{}", current_schema, normalized_name);
-                if let Some(tbl) = tables.get(&qualified_name) {
-                    tbl
-                } else {
-                    // Attached databases in attachment order (SQLite searches
-                    // temp, then main, then each ATTACHed database — #6310).
-                    catalog
-                        .attached_databases()
-                        .iter()
-                        .find_map(|attached| {
-                            tables.get(&format!("{}.{}", attached.name, normalized_name))
-                        })
-                        .ok_or_else(|| StorageError::TableNotFound(table_lookup_name.to_string()))?
-                }
-            }
-        } else {
-            return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
-        };
+        let table = resolve_index_table(catalog, tables, table_lookup_name)?;
 
         let index_schema = catalog
             .resolve_table_schema_name(table_lookup_name)
@@ -1526,48 +1425,7 @@ impl Operations {
         ef_construction: u32,
         metric: vibesql_ast::VectorDistanceMetric,
     ) -> Result<(), StorageError> {
-        // Normalize table name for lookup (matches catalog normalization)
-        let normalized_name = if catalog.is_case_sensitive_identifiers() {
-            table_lookup_name.to_string()
-        } else {
-            table_lookup_name.to_lowercase()
-        };
-
-        // Try to find the table with normalized name or qualified name.
-        //
-        // For an unqualified name, follow SQLite name resolution: the session
-        // temp schema shadows `main`. A TEMP table is stored under the
-        // `temp_<id>.<table>` physical key, so an unqualified index target that
-        // names a temp table must be looked up there before falling back to the
-        // current (main) schema. Previously only the current schema was tried,
-        // so CREATE INDEX on a temp table failed with `TableNotFound`. See #5505.
-        let table = if let Some(tbl) = tables.get(&normalized_name) {
-            tbl
-        } else if !table_lookup_name.contains('.') {
-            // Temp schema first (temp tables shadow main).
-            let temp_qualified = format!("{}.{}", catalog.temp_schema_name(), normalized_name);
-            if let Some(tbl) = tables.get(&temp_qualified) {
-                tbl
-            } else {
-                let current_schema = catalog.get_current_schema();
-                let qualified_name = format!("{}.{}", current_schema, normalized_name);
-                if let Some(tbl) = tables.get(&qualified_name) {
-                    tbl
-                } else {
-                    // Attached databases in attachment order (SQLite searches
-                    // temp, then main, then each ATTACHed database — #6310).
-                    catalog
-                        .attached_databases()
-                        .iter()
-                        .find_map(|attached| {
-                            tables.get(&format!("{}.{}", attached.name, normalized_name))
-                        })
-                        .ok_or_else(|| StorageError::TableNotFound(table_lookup_name.to_string()))?
-                }
-            }
-        } else {
-            return Err(StorageError::TableNotFound(table_lookup_name.to_string()));
-        };
+        let table = resolve_index_table(catalog, tables, table_lookup_name)?;
 
         let index_schema = catalog
             .resolve_table_schema_name(table_lookup_name)
@@ -2025,6 +1883,37 @@ impl Operations {
 impl Default for Operations {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod index_table_tests {
+    use vibesql_catalog::{Catalog, TableSchema};
+
+    use super::*;
+
+    #[test]
+    fn bare_name_uses_first_attachment() {
+        let mut catalog = Catalog::new();
+        catalog.attach_database("zeta", ":memory:").unwrap();
+        catalog.attach_database("alpha", ":memory:").unwrap();
+        let tables = ["alpha.t", "zeta.t"]
+            .map(|key| (key.to_string(), Table::new(TableSchema::new("t".into(), vec![]))))
+            .into_iter()
+            .collect();
+
+        let table = resolve_index_table(&catalog, &tables, "T").unwrap();
+        assert!(std::ptr::eq(table, &tables["zeta.t"]));
+    }
+
+    #[test]
+    fn missing_qualified_name_reports_original_spelling() {
+        let catalog = Catalog::new();
+        let tables =
+            HashMap::from([("t".into(), Table::new(TableSchema::new("t".into(), vec![])))]);
+
+        let result = resolve_index_table(&catalog, &tables, "Aux.T");
+        assert!(matches!(result, Err(StorageError::TableNotFound(name)) if name == "Aux.T"));
     }
 }
 

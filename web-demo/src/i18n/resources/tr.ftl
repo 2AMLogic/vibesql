@@ -81,28 +81,6 @@ nav-home = Ana Sayfa
 results-success-zero = Sorgu başarıyla çalıştırıldı (0 satır)
 results-null = NULL
 
-# Help Modal
-help-title = Klavye Kısayolları ve Yardım
-help-close = Kapat
-help-editor-shortcuts = Düzenleyici Kısayolları
-help-navigation = Navigasyon
-help-results-actions = Sonuç Eylemleri
-help-tips = İpuçları
-help-shortcut-execute = Mevcut sorguyu çalıştır
-help-shortcut-comment = Satır yorumunu değiştir
-help-shortcut-indent = Seçimi girintile
-help-shortcut-show-help = Bu yardım penceresini göster
-help-shortcut-close-help = Yardım penceresini kapat
-help-action-copy = Panoya kopyala
-help-action-copy-desc = Sonuçları sekmeyle ayrılmış değerler olarak kopyala
-help-action-export = CSV Dışa Aktar
-help-action-export-desc = Sonuçları CSV dosyası olarak indir
-help-tip-limit = Sonuçlar performans için 1.000 satırla sınırlıdır. Sorguları daraltmak için LIMIT kullanın.
-help-tip-time = Yürütme süresi sorgu sonuçlarıyla birlikte gösterilir.
-help-tip-syntax = Düzenleyici SQL sözdizimi vurgulamayı ve otomatik tamamlamayı destekler.
-help-tip-theme = Tema düğmesiyle açık/koyu mod arasında geçiş yapın.
-help-got-it = Anladım!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Core Vitrini
 showcase-description = Uygulanan SQL:1999 Core özelliklerini etkileşimli olarak keşfedin

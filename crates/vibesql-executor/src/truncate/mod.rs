@@ -120,33 +120,38 @@ impl TruncateTableExecutor {
             PrivilegeChecker::check_delete(database, table_name)?;
         }
 
-        // Determine CASCADE behavior - check explicit CASCADE, default to RESTRICT
-        let cascade_mode = &stmt.cascade;
+        // Removing an AUTOINCREMENT counter can fail a foreign key on
+        // `sqlite_sequence`, which must undo every table this statement cleared.
+        crate::alter::run_atomically(database, "TRUNCATE TABLE", |database| {
+            // Determine CASCADE behavior - check explicit CASCADE, default to RESTRICT
+            let cascade_mode = &stmt.cascade;
 
-        match cascade_mode {
-            Some(vibesql_ast::TruncateCascadeOption::Cascade) => {
-                // CASCADE mode: recursively truncate dependent tables for each requested table
-                let mut total_rows = 0;
-                for table_name in &tables_to_truncate {
-                    total_rows += execute_truncate_cascade(database, table_name)?;
+            match cascade_mode {
+                Some(vibesql_ast::TruncateCascadeOption::Cascade) => {
+                    // CASCADE mode: recursively truncate dependent tables for each requested table
+                    let mut total_rows = 0;
+                    for table_name in &tables_to_truncate {
+                        total_rows += execute_truncate_cascade(database, table_name)?;
+                    }
+                    Ok(total_rows)
                 }
-                Ok(total_rows)
+                _ => {
+                    // RESTRICT mode (default): fail if referenced by foreign keys
+                    // Check if TRUNCATE is allowed on all tables (no DELETE triggers, no FK
+                    // references)
+                    for table_name in &tables_to_truncate {
+                        validate_truncate_allowed(database, table_name)?;
+                    }
+
+                    // Phase 2: Execution - All validations passed, now truncate all tables
+                    let mut total_rows = 0;
+                    for table_name in &tables_to_truncate {
+                        total_rows += execute_truncate(database, table_name)?;
+                    }
+
+                    Ok(total_rows)
+                }
             }
-            _ => {
-                // RESTRICT mode (default): fail if referenced by foreign keys
-                // Check if TRUNCATE is allowed on all tables (no DELETE triggers, no FK references)
-                for table_name in &tables_to_truncate {
-                    validate_truncate_allowed(database, table_name)?;
-                }
-
-                // Phase 2: Execution - All validations passed, now truncate all tables
-                let mut total_rows = 0;
-                for table_name in &tables_to_truncate {
-                    total_rows += execute_truncate(database, table_name)?;
-                }
-
-                Ok(total_rows)
-            }
-        }
+        })
     }
 }

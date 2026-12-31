@@ -49,9 +49,8 @@ use crate::errors::ExecutorError;
 
 /// Cheap pre-check: does `table` carry any trigger that could fire a `RAISE`?
 ///
-/// A `RAISE()` can only originate from a trigger body, so a table with no
-/// triggers can never need a statement savepoint. This lets the common
-/// (trigger-free) DML path skip the snapshot entirely.
+/// A `RAISE()` can only originate from a trigger body. Trigger-free DML
+/// can skip the snapshot when its own writes do not require it.
 ///
 /// FK cascade caveat (#5440): a DELETE/UPDATE on `table` can cascade into
 /// child tables and fire *their* row triggers, which may `RAISE(ABORT)`. So
@@ -59,36 +58,14 @@ use crate::errors::ExecutorError;
 /// trigger, this statement could still fire a `RAISE()` even if `table`
 /// itself has none. We arm the savepoint conservatively in that case so a
 /// cascade-fired `RAISE(ABORT)` rolls back the whole statement (matching
-/// sqlite3 3.51). The check is cheap: it only walks the catalog, and only
-/// when FKs are on.
+/// sqlite3 3.51).
 pub(crate) fn table_may_fire_trigger(db: &Database, table: &str) -> bool {
     if db.catalog.get_triggers_for_table(table, None).next().is_some() {
         return true;
     }
 
-    // O(1) short-circuit for the dominant hot path: a database with zero
-    // triggers can never fire a `RAISE()` (or any cascade-reached trigger),
-    // regardless of FK state. Returning here avoids the allocating
-    // `list_tables()` walk below on *every* trigger-free auto-commit write —
-    // including the very common `PRAGMA foreign_keys=ON` + no-triggers case.
-    if !db.catalog.has_any_triggers() {
-        return false;
-    }
-
-    // Cascade can reach another table's trigger only when FK enforcement is
-    // active. Bail out cheaply otherwise.
-    if !db.foreign_keys_enabled() {
-        return false;
-    }
-
-    // Conservative: any trigger anywhere in the DB could be reached by a
-    // cascade chain rooted at `table`. We don't trace the full FK graph here
-    // — arming an unused savepoint is harmless (it is released on success),
-    // whereas missing one would silently skip statement rollback.
-    db.catalog
-        .list_tables()
-        .iter()
-        .any(|t| db.catalog.get_triggers_for_table(t, None).next().is_some())
+    // Include triggers on children in TEMP and attached databases.
+    db.foreign_keys_enabled() && db.catalog.has_any_triggers()
 }
 
 /// Apply the transaction-scope rollback for a `RAISE(action, msg)` that
@@ -163,11 +140,8 @@ pub(crate) fn apply_raise_scope(
 ///    `TxnBegin`/`TxnCommit`/`TxnRollback` WAL markers, so crash recovery buffers and
 ///    applies-or-discards the statement atomically too.
 ///
-/// In both modes the work only happens when `may_fire_trigger` is true (the
-/// only way a `RAISE()` can fire, and the only way a single statement applies
-/// rows incrementally across trigger programs). When no trigger can fire this
-/// is a thin pass-through with zero transaction/snapshot cost — preserving the
-/// hot path for the common trigger-free statement.
+/// A trigger-free statement that can perform its writes atomically on its own
+/// skips the transaction/snapshot cost.
 pub(crate) fn run_top_level_dml<T, F>(
     db: &mut Database,
     may_fire_trigger: bool,
@@ -196,7 +170,7 @@ where
 /// default (`ABORT`).
 pub(crate) fn run_top_level_dml_with_conflict_scope<T, F>(
     db: &mut Database,
-    may_fire_trigger: bool,
+    needs_statement_scope: bool,
     conflict_clause: Option<ConflictClause>,
     f: F,
 ) -> Result<T, ExecutorError>
@@ -208,12 +182,10 @@ where
     // when the table has no triggers at all — a bare constraint violation
     // must still get the ROLLBACK/FAIL scope rather than the trigger-free
     // fast path's "just propagate the error" behavior.
-    let needs_scope_wrapper = may_fire_trigger
+    let needs_scope_wrapper = needs_statement_scope
         || matches!(conflict_clause, Some(ConflictClause::Rollback) | Some(ConflictClause::Fail));
 
-    // Fast path: nothing can RAISE, no trigger program can apply rows
-    // incrementally, and the statement's own conflict clause needs no special
-    // transaction scope — run directly with no transaction/snapshot overhead.
+    // Fast path for statements that can run without a transaction snapshot.
     if !needs_scope_wrapper {
         return f(db);
     }
@@ -222,6 +194,19 @@ where
         run_inside_transaction(db, conflict_clause, f)
     } else {
         run_auto_commit(db, conflict_clause, f)
+    }
+}
+
+/// Foreign key violations and internal sequence-write failures always use
+/// statement rollback. Other failures follow the caller's conflict clause.
+fn error_conflict_clause(
+    error: &ExecutorError,
+    conflict_clause: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    if error.is_foreign_key_violation() || matches!(error, ExecutorError::SequenceWriteFailed(_)) {
+        None
+    } else {
+        conflict_clause
     }
 }
 
@@ -265,14 +250,7 @@ where
             Err(apply_raise_scope(db, action, message))
         }
         Err(other) => {
-            // A FOREIGN KEY violation is exempt from the statement's own
-            // conflict clause — SQLite always treats it as ABORT regardless of
-            // `OR IGNORE`/`OR FAIL`/`OR ROLLBACK`/`OR REPLACE` on the statement
-            // (fkey2-20.2.x/20.3.x). Route it through the default arm below
-            // even when `conflict_clause` says otherwise.
-            let scoped_clause =
-                if other.is_foreign_key_violation() { None } else { conflict_clause };
-            match scoped_clause {
+            match error_conflict_clause(&other, conflict_clause) {
                 Some(ConflictClause::Rollback) => {
                     // `OR ROLLBACK`: abort the entire enclosing transaction,
                     // exactly like `RAISE(ROLLBACK)` (R-59980-59522).
@@ -320,10 +298,6 @@ where
 /// Statement-scope handling in auto-commit mode (#5464): wrap the statement in
 /// an implicit transaction so its partial changes can be rolled back as a unit,
 /// matching SQLite's implicit per-statement transaction.
-///
-/// If the implicit `begin_transaction` fails (it should not in auto-commit, but
-/// be defensive) we fall back to running `f` directly — no worse than the
-/// pre-#5464 behavior.
 fn run_auto_commit<T, F>(
     db: &mut Database,
     conflict_clause: Option<ConflictClause>,
@@ -332,76 +306,27 @@ fn run_auto_commit<T, F>(
 where
     F: FnOnce(&mut Database) -> Result<T, ExecutorError>,
 {
-    if db.begin_transaction().is_err() {
-        return f(db);
+    db.begin_transaction()?;
+
+    let result = f(db);
+    let should_commit = match &result {
+        Ok(_) => true,
+        Err(ExecutorError::Raise { action, .. }) => *action == RaiseAction::Fail,
+        Err(error) => error_conflict_clause(error, conflict_clause) == Some(ConflictClause::Fail),
+    };
+    if !should_commit {
+        rollback_implicit_best_effort(db);
+        return result;
     }
 
-    // See the identical comment in `run_inside_transaction`: capture the
-    // deferred-FK queue length before the statement runs so the
-    // statement-end check below only considers violations this statement
-    // itself queued (#6170).
-    let fk_queue_start = db.deferred_fk_violations().len();
-
-    match f(db).and_then(|v| {
-        crate::transaction::check_statement_scoped_fk_violations(db, fk_queue_start)?;
-        Ok(v)
-    }) {
-        Ok(v) => {
-            // Statement succeeded: commit the implicit transaction so the
-            // changes (and their WAL ops) become durable as one auto-commit
-            // unit. A failed commit surfaces as the statement's error.
-            commit_implicit(db)?;
-            Ok(v)
-        }
-        Err(ExecutorError::Raise { action, message }) => {
-            // Map the RAISE variant onto the implicit transaction, mirroring
-            // the savepoint scopes (the implicit txn *is* the statement scope
-            // here, so statement-rollback == transaction-rollback):
-            //   ABORT / ROLLBACK -> undo the whole statement
-            //   FAIL             -> keep the rows applied before the abort
-            match action {
-                RaiseAction::Fail => {
-                    commit_implicit_best_effort(db);
-                }
-                _ => {
-                    rollback_implicit_best_effort(db);
-                }
-            }
-            Err(ExecutorError::Raise { action, message })
-        }
-        Err(other) => {
-            // Any other error (constraint violation, FK failure, …) rolls back
-            // the whole statement — SQLite's statement atomicity. This undoes
-            // partial multi-row / cascade changes that the executor's own
-            // targeted rollback may have left behind. In auto-commit the
-            // implicit transaction *is* the statement, so `OR ROLLBACK` needs
-            // no different handling here than the default (both discard the
-            // whole statement); `OR FAIL` commits the partial changes instead,
-            // mirroring `RAISE(FAIL)` above — except a FOREIGN KEY violation,
-            // which is exempt from the statement's own conflict clause and
-            // always gets the default (rollback) scope (fkey2-20.2.x/20.3.x).
-            let scoped_clause =
-                if other.is_foreign_key_violation() { None } else { conflict_clause };
-            match scoped_clause {
-                Some(ConflictClause::Fail) => commit_implicit_best_effort(db),
-                _ => rollback_implicit_best_effort(db),
-            }
-            Err(other)
-        }
+    // This statement ends the transaction. Recheck the entire queue, including
+    // deferred violations and any writes retained by OR FAIL or RAISE(FAIL).
+    if let Err(error) = crate::transaction::CommitExecutor::check_deferred_fk_only(db) {
+        rollback_implicit_best_effort(db);
+        return Err(error);
     }
-}
-
-/// Commit the implicit auto-commit transaction, propagating a commit failure as
-/// an executor error (so e.g. a deferred-FK COMMIT abort surfaces correctly).
-fn commit_implicit(db: &mut Database) -> Result<(), ExecutorError> {
-    db.commit_transaction().map_err(ExecutorError::from)
-}
-
-/// Commit the implicit transaction on a path that already carries the error to
-/// return (RAISE(FAIL)); a commit failure here cannot change the reported
-/// error, so it is best-effort.
-fn commit_implicit_best_effort(db: &mut Database) {
-    let _ = db.commit_transaction();
+    db.commit_transaction()?;
+    result
 }
 
 /// Roll back the implicit transaction, best-effort: the statement already has

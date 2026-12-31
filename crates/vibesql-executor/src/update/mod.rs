@@ -25,6 +25,7 @@
 
 pub(crate) mod constraints;
 mod executor;
+pub(crate) use executor::{apply_conflict_update, update_sequence_column};
 mod fast_path;
 pub(crate) mod foreign_keys;
 mod from_clause;
@@ -150,7 +151,8 @@ impl UpdateExecutor {
             may_fire,
             stmt.conflict_clause,
             |database| {
-                executor::execute_internal(stmt, database, None, None, None).map(|(count, _)| count)
+                executor::execute_internal(stmt, database, None, None, None, None)
+                    .map(|(count, _)| count)
             },
         )
     }
@@ -175,7 +177,7 @@ impl UpdateExecutor {
             database,
             may_fire,
             stmt.conflict_clause,
-            |database| executor::execute_internal(stmt, database, None, None, None),
+            |database| executor::execute_internal(stmt, database, None, None, None, None),
         )
     }
 
@@ -195,8 +197,15 @@ impl UpdateExecutor {
             may_fire,
             stmt.conflict_clause,
             |database| {
-                executor::execute_internal(stmt, database, None, Some(procedural_context), None)
-                    .map(|(count, _)| count)
+                executor::execute_internal(
+                    stmt,
+                    database,
+                    None,
+                    Some(procedural_context),
+                    None,
+                    None,
+                )
+                .map(|(count, _)| count)
             },
         )
     }
@@ -208,7 +217,7 @@ impl UpdateExecutor {
         database: &mut Database,
         trigger_context: &crate::trigger_execution::TriggerContext,
     ) -> Result<usize, ExecutorError> {
-        executor::execute_internal(stmt, database, None, None, Some(trigger_context))
+        executor::execute_internal(stmt, database, None, None, Some(trigger_context), None)
             .map(|(count, _)| count)
     }
 
@@ -231,6 +240,6 @@ impl UpdateExecutor {
         database: &mut Database,
         schema: Option<&vibesql_catalog::TableSchema>,
     ) -> Result<usize, ExecutorError> {
-        executor::execute_internal(stmt, database, schema, None, None).map(|(count, _)| count)
+        executor::execute_internal(stmt, database, schema, None, None, None).map(|(count, _)| count)
     }
 }

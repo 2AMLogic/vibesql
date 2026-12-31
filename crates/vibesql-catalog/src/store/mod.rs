@@ -43,6 +43,7 @@ mod tables;
 // Re-export types from submodules
 pub use advanced::ViewDropBehavior;
 pub use attachments::{AttachedDatabase, MAX_ATTACHED_DATABASES};
+pub use tables::ResolvedRelation;
 
 /// Global counter for generating unique session IDs.
 /// This ensures each Catalog instance gets a unique session ID,

@@ -11,10 +11,7 @@ use specialized::create_evaluator;
 
 #[cfg(feature = "parallel")]
 use super::parallel::ParallelConfig;
-use crate::{
-    errors::ExecutorError,
-    evaluator::{CombinedExpressionEvaluator, ExpressionEvaluator},
-};
+use crate::{errors::ExecutorError, evaluator::CombinedExpressionEvaluator};
 
 /// Convert string to boolean using SQLite semantics
 /// SQLite converts strings to numeric first, then to boolean:
@@ -77,38 +74,6 @@ fn string_to_truthy(s: &str) -> bool {
 #[cfg(feature = "parallel")]
 #[inline(always)]
 fn is_truthy_combined(value: &vibesql_types::SqlValue) -> Result<bool, ExecutorError> {
-    use vibesql_types::SqlValue;
-
-    match value {
-        // Fast path: Boolean values (most common case for WHERE predicates)
-        SqlValue::Boolean(b) => Ok(*b),
-        SqlValue::Null => Ok(false),
-
-        // Integer types (SQLLogicTest compatibility)
-        SqlValue::Integer(n) => Ok(*n != 0),
-        SqlValue::Smallint(n) => Ok(*n != 0),
-        SqlValue::Bigint(n) => Ok(*n != 0),
-
-        // Float types
-        SqlValue::Float(f) => Ok(*f != 0.0),
-        SqlValue::Real(f) => Ok(*f != 0.0),
-        SqlValue::Double(f) => Ok(*f != 0.0),
-        SqlValue::Numeric(f) => Ok(*f != 0.0),
-
-        // String types (SQLite coerces strings to numeric for boolean context)
-        SqlValue::Varchar(s) | SqlValue::Character(s) => Ok(string_to_truthy(&s)),
-
-        // Blob and any remaining scalar types: delegate to the shared helper so
-        // BLOBs coerce via their leading-numeric prefix, matching SQLite (#5830).
-        other => Ok(crate::evaluator::operators::is_truthy(other)),
-    }
-}
-
-/// Fast truthy evaluation optimized for hot path (Basic evaluator version)
-///
-/// Inlined aggressively and optimized for the common case (Boolean values).
-#[inline(always)]
-fn is_truthy_basic(value: &vibesql_types::SqlValue) -> Result<bool, ExecutorError> {
     use vibesql_types::SqlValue;
 
     match value {
@@ -233,65 +198,6 @@ pub(super) fn apply_where_filter_combined<'a>(
         // cleared between different SQL statements to avoid stale values
         evaluator.clear_cse_cache();
     }
-
-    // Move data to final result and return pooled buffer
-    // This allows buffer reuse while avoiding clone overhead
-    let result = std::mem::take(&mut filtered_rows);
-    executor.query_buffer_pool().return_row_buffer(filtered_rows);
-    Ok(result)
-}
-
-/// Apply WHERE clause filter to rows (Basic evaluator version)
-///
-/// Same as apply_where_filter but specifically for ExpressionEvaluator.
-/// Used in aggregation queries.
-///
-/// Accepts SelectExecutor for timeout enforcement. Timeout is checked every 1000 rows.
-#[allow(dead_code)]
-pub(super) fn apply_where_filter_basic<'a>(
-    rows: Vec<vibesql_storage::Row>,
-    where_expr: Option<&vibesql_ast::Expression>,
-    evaluator: &ExpressionEvaluator,
-    executor: &crate::SelectExecutor<'a>,
-) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
-    if where_expr.is_none() {
-        // No WHERE clause, return all rows
-        return Ok(rows);
-    }
-
-    let where_expr = where_expr.unwrap();
-    // Use pooled buffer to reduce allocation overhead
-    let mut filtered_rows = executor.query_buffer_pool().get_row_buffer(rows.len());
-    let mut rows_processed = 0;
-    const CHECK_INTERVAL: usize = 1000;
-
-    // Consume input vector to avoid cloning rows
-    for row in rows.into_iter() {
-        // Check timeout every 1000 rows
-        rows_processed += 1;
-        if rows_processed % CHECK_INTERVAL == 0 {
-            executor.check_timeout()?;
-        }
-
-        // CSE cache is NOT cleared between rows because only deterministic expressions
-        // (those without column references) are cached. Column values cannot be cached
-        // since is_deterministic() returns false for expressions containing column refs.
-        // This allows constant sub-expressions like (1 + 2) to be cached across all rows,
-        // significantly improving performance for expression-heavy queries.
-
-        let value = evaluator.eval(where_expr, &row)?;
-        let include_row = is_truthy_basic(&value)?;
-
-        if include_row {
-            filtered_rows.push(row); // Move row, no clone needed
-        }
-        // Row is dropped if filtered out
-    }
-
-    // Clear CSE cache at end of query to prevent cross-query pollution
-    // Cache can persist within a single query for performance, but must be
-    // cleared between different SQL statements to avoid stale values
-    evaluator.clear_cse_cache();
 
     // Move data to final result and return pooled buffer
     // This allows buffer reuse while avoiding clone overhead

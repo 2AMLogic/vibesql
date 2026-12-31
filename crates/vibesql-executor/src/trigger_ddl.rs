@@ -5,7 +5,7 @@
 use vibesql_ast::{
     AlterTriggerAction, AlterTriggerStmt, CreateTriggerStmt, DropTriggerStmt, TriggerTiming,
 };
-use vibesql_catalog::TriggerDefinition;
+use vibesql_catalog::{ResolvedRelation, TriggerDefinition, DEFAULT_SCHEMA, TEMP_SCHEMA};
 use vibesql_storage::Database;
 
 use crate::errors::ExecutorError;
@@ -55,30 +55,31 @@ impl TriggerExecutor {
                 )));
             }
         }
-        // Non-TEMP triggers bind in their own schema. With no qualifier,
-        // follow the actual target, including TEMP views and ATTACHed tables.
-        // Resolve once so duplicate checks, validation and persistence agree.
-        let owner = stmt.schema.as_deref().filter(|s| !s.eq_ignore_ascii_case("temp"));
-        let target = match owner {
-            Some(schema) if !stmt.table_name.contains('.') => {
-                format!("{schema}.{}", stmt.table_name)
+        let owner = stmt.schema.as_deref();
+        let (qualifier, bare) = stmt
+            .table_name
+            .split_once('.')
+            .map_or((None, stmt.table_name.as_str()), |(schema, name)| (Some(schema), name));
+        let on_main = qualifier.is_some_and(|s| s.eq_ignore_ascii_case(DEFAULT_SCHEMA));
+        let on_temp = qualifier.is_some_and(|s| s.eq_ignore_ascii_case(TEMP_SCHEMA));
+        let scope = owner.filter(|s| !s.eq_ignore_ascii_case(TEMP_SCHEMA));
+        if let (Some(owner), Some(schema)) = (scope, qualifier) {
+            if on_main && !owner.eq_ignore_ascii_case(schema) {
+                return Err(ExecutorError::SqliteCompatError(format!(
+                    "trigger {} cannot reference objects in database {}",
+                    stmt.trigger_name, schema
+                )));
             }
-            _ => stmt.table_name.clone(),
-        };
-        let view = db.catalog.get_view(&target);
-        let table_schema = db.catalog.resolve_table_schema_name(&target);
-        let target_schema = match view {
-            Some(view) => view.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA),
-            None => table_schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA),
-        };
-        let target_schema = if target_schema == db.catalog.temp_schema_name() {
-            vibesql_catalog::TEMP_SCHEMA
-        } else {
-            target_schema
-        };
-        let effective_schema = stmt.schema.clone().or_else(|| {
-            (!target_schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
-                .then(|| target_schema.to_string())
+        }
+
+        // Look up the target as written, before normalizing ON main.t or
+        // ON temp.t for the catalog's bare tbl_name and DML lookups.
+        let target = db.catalog.resolve_relation(&stmt.table_name, scope);
+        // With no qualifier on the trigger, it belongs to the schema of the
+        // target it resolves to, including TEMP views and ATTACHed tables.
+        let effective_schema = owner.or_else(|| {
+            let schema = target?.schema();
+            (on_main || !schema.eq_ignore_ascii_case(DEFAULT_SCHEMA)).then_some(schema)
         });
 
         // `CREATE TRIGGER IF NOT EXISTS <name>` is a no-op success when a
@@ -86,7 +87,7 @@ impl TriggerExecutor {
         // semantics, trigger1-1.2.0). SQLite resolves the existing-trigger check
         // before validating the target object, so an already-present trigger
         // short-circuits here.
-        if db.catalog.trigger_exists_in_schema(&stmt.trigger_name, effective_schema.as_deref()) {
+        if db.catalog.trigger_exists_in_schema(&stmt.trigger_name, effective_schema) {
             if stmt.if_not_exists {
                 return Ok(format!("Trigger '{}' already exists", stmt.trigger_name));
             }
@@ -120,89 +121,57 @@ impl TriggerExecutor {
         // "cannot create trigger on system table" (sqlite3 3.51.0, trigger1-1.9).
         // These messages are produced verbatim via `Other` so the TCL conformance
         // shim passes them through unchanged.
-        if is_system_table_name(&stmt.table_name) {
+        if is_system_table_name(bare) {
             return Err(ExecutorError::Other("cannot create trigger on system table".to_string()));
         }
 
-        // sqlite3 reports a missing CREATE TRIGGER target table in the implicit
-        // `main` schema with the `main.` qualifier
-        // (`no such table: main.no_such_table`, trigger1-1.1.1), but leaves a
-        // TEMP trigger's missing target bare (`no such table: no_such_table`,
-        // trigger1-1.1.2). The trigger's schema is `Some("temp")` for
-        // `CREATE TEMP TRIGGER`; in every other case the target resolves against
-        // the main schema and is qualified.
-        let target_is_temp_schema =
-            effective_schema.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("temp"));
-        let qualify_missing_table = |err: ExecutorError| -> ExecutorError {
-            if target_is_temp_schema {
+        let Some(target) = target else {
+            let err = ExecutorError::TableNotFound(stmt.table_name.clone());
+            return Err(if owner.is_some_and(|s| s.eq_ignore_ascii_case(TEMP_SCHEMA)) {
                 err
             } else {
                 err.with_main_schema_qualifier()
-            }
+            });
         };
-
-        // INSTEAD OF triggers can only be created on views;
-        // BEFORE and AFTER triggers can only be created on (non-view) tables.
-        let target_is_view = view.is_some();
-        if stmt.timing == TriggerTiming::InsteadOf {
-            // INSTEAD OF on a real table is rejected with SQLite's exact wording
-            // "cannot create INSTEAD OF trigger on table: <name>" (trigger1-1.12).
-            if !target_is_view {
-                if table_schema.is_some() {
-                    return Err(ExecutorError::Other(format!(
-                        "cannot create INSTEAD OF trigger on table: {}",
-                        stmt.table_name
-                    )));
-                }
-                // Neither a view nor a table: report the missing target.
-                return Err(qualify_missing_table(ExecutorError::TableNotFound(
-                    stmt.table_name.clone(),
-                )));
-            }
+        let temp_trigger = effective_schema.is_some_and(|s| s.eq_ignore_ascii_case(TEMP_SCHEMA));
+        let view_target = matches!(target, ResolvedRelation::View(_));
+        // A TEMP view trigger keeps the resolved schema separately from its
+        // bare tbl_name. A qualifier naming the trigger's own schema is
+        // redundant (firing and renames match bare names within it); only a
+        // trigger targeting a different schema retains the qualified name.
+        let own_qualifier = qualifier
+            .zip(effective_schema)
+            .is_some_and(|(q, schema)| q.eq_ignore_ascii_case(schema));
+        let table_name = if on_main || own_qualifier || (temp_trigger && (view_target || on_temp)) {
+            bare
         } else {
-            // BEFORE / AFTER on a view is rejected with SQLite's exact wording
-            // "cannot create BEFORE|AFTER trigger on view: <name>" (trigger1-1.13/1.14).
-            if target_is_view {
-                let timing_label = match stmt.timing {
-                    TriggerTiming::Before => "BEFORE",
-                    TriggerTiming::After => "AFTER",
-                    // InsteadOf handled in the branch above.
-                    TriggerTiming::InsteadOf => unreachable!(),
-                };
+            &stmt.table_name
+        };
+        match (target, &stmt.timing) {
+            (ResolvedRelation::Table { .. }, TriggerTiming::InsteadOf) => {
                 return Err(ExecutorError::Other(format!(
-                    "cannot create {} trigger on view: {}",
-                    timing_label, stmt.table_name
+                    "cannot create INSTEAD OF trigger on table: {table_name}"
                 )));
             }
-            // Verify the target table exists.
-            if table_schema.is_none() {
-                return Err(qualify_missing_table(ExecutorError::TableNotFound(
-                    stmt.table_name.clone(),
+            (ResolvedRelation::View(_), TriggerTiming::Before | TriggerTiming::After) => {
+                let timing = if stmt.timing == TriggerTiming::Before { "BEFORE" } else { "AFTER" };
+                return Err(ExecutorError::Other(format!(
+                    "cannot create {timing} trigger on view: {table_name}"
                 )));
             }
+            _ => {}
         }
 
-        if owner.is_some_and(|schema| !schema.eq_ignore_ascii_case(target_schema)) {
+        if scope.is_some_and(|schema| !schema.eq_ignore_ascii_case(target.schema())) {
             return Err(ExecutorError::Other(format!(
                 "trigger {} cannot reference objects in database {}",
-                stmt.trigger_name, target_schema
+                stmt.trigger_name,
+                target.schema()
             )));
         }
 
-        // Catalog firing and rename checks match bare names within the
-        // trigger's schema. Only a TEMP trigger targeting a different schema
-        // needs to keep the qualifier (e.g. ON aux.t).
-        let table_name = match stmt.table_name.split_once('.') {
-            Some((schema, name))
-                if schema.eq_ignore_ascii_case(target_schema)
-                    && effective_schema
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(schema)) =>
-            {
-                name
-            }
-            _ => &stmt.table_name,
-        };
+        let target_schema =
+            (temp_trigger && (view_target || on_main)).then(|| target.schema().to_owned());
         let trigger = TriggerDefinition::new(
             stmt.trigger_name.clone(),
             stmt.timing.clone(),
@@ -212,8 +181,9 @@ impl TriggerExecutor {
             stmt.when_condition.clone(),
             stmt.triggered_action.clone(),
         )
-        .with_sql_definition(original_sql.map(str::to_string))
-        .with_schema(effective_schema);
+        .with_schema(effective_schema.map(str::to_string))
+        .with_target_schema(target_schema)
+        .with_sql_definition(original_sql.map(str::to_string));
 
         // Store in catalog, and log it for crash recovery (#6914).
         db.check_wal_trigger(&trigger).map_err(|e| ExecutorError::StorageError(e.to_string()))?;

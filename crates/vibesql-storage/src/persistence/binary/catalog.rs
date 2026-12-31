@@ -164,7 +164,7 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     //
     // Indexes of TEMP and ATTACHed tables are session-scoped (#6310, #6967):
     // their tables are not in the checkpoint, so writing them would brick the
-    // database on reload. `persistable_indexes` filters on the owning schema
+    // database on reload. `persistable_btree_indexes` filters on the owning schema
     // resolved at CREATE INDEX time, NOT on a qualifier embedded in
     // `metadata.table_name`, which is bare even for those tables. The count
     // and the write loop iterate the same filtered list so they stay in
@@ -175,23 +175,11 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // here and reloaded as plain B-tree indexes (issue #6786). They are now
     // excluded from this section and written to the v20 spatial/vector index
     // section below instead.
-    let indexes: Vec<_> = db
-        .persistable_indexes()
-        .filter(|(_, metadata)| !is_vector_index(db, &metadata.schema, &metadata.index_name))
-        .collect();
+    let indexes: Vec<_> = db.persistable_btree_indexes().collect();
     write_u32(writer, indexes.len() as u32)?;
 
-    for (_, metadata) in indexes {
-        // Emit the index name with its original case, mirroring the
-        // SQL-dump persistence path's `quote_identifier(&metadata.index_name)`
-        // (issue #5579). `index_name` here is `IndexManager`'s *storage
-        // key*, which `make_index_key` normalizes to lowercase for a
-        // main-schema index (issue #5540) — writing it directly silently
-        // lowercased every index name (including a table's implicit
-        // `sqlite_autoindex_*` names retargeted by `ALTER TABLE ... RENAME
-        // TO ...`, issue #6607) across a binary save/reload cycle.
-        // `metadata.index_name` is the exact-case name `create_index`
-        // stored in the VALUE (not the key), so it survives the round trip.
+    for metadata in indexes {
+        // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
         write_string(writer, &metadata.table_name)?;
         write_bool(writer, metadata.unique)?;
@@ -261,11 +249,7 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
         // can never lend this one its predicate or text. Serialised as
         // SQL text and re-parsed on load.
         use vibesql_ast::pretty_print::ToSql;
-        let catalog_meta = db
-            .catalog
-            .get_schema_indexes(&metadata.schema)
-            .into_iter()
-            .find(|m| m.name.eq_ignore_ascii_case(&metadata.index_name));
+        let catalog_meta = db.index_catalog_entry(metadata);
         let where_sql =
             catalog_meta.and_then(|m| m.where_clause.as_deref()).map(|expr| expr.to_sql());
         match where_sql {
@@ -1023,25 +1007,6 @@ pub fn read_catalog<R: Read>(reader: &mut R) -> Result<Database, StorageError> {
     read_catalog_v(reader, 1)
 }
 
-/// Whether the catalog records `schema.index_name` as an IVFFlat / HNSW index.
-///
-/// Those index bodies live in the B-tree `IndexManager`, so the B-tree index
-/// section must skip them explicitly (they are persisted, with their kind and
-/// parameters, by [`write_spatial_and_vector_indexes`]).
-fn is_vector_index(db: &Database, schema: &str, index_name: &str) -> bool {
-    db.catalog
-        .get_schema_indexes(schema)
-        .into_iter()
-        .find(|m| m.name.eq_ignore_ascii_case(index_name))
-        .is_some_and(|m| {
-            matches!(
-                m.index_type,
-                vibesql_catalog::IndexType::IVFFlat { .. }
-                    | vibesql_catalog::IndexType::Hnsw { .. }
-            )
-        })
-}
-
 /// Index-kind tags of the v20 spatial/vector index section (issue #6786).
 const INDEX_KIND_SPATIAL: u8 = 0;
 const INDEX_KIND_IVFFLAT: u8 = 1;
@@ -1574,6 +1539,12 @@ fn read_trigger_record<R: Read>(
         None
     };
 
+    // A `WHEN` subquery is encoded as regenerated SQL text, which can drop
+    // parentheses or `NULLS LAST` and so change what the trigger does. The
+    // verbatim statement is exact: take the predicate from it when possible.
+    let when_condition = when_condition
+        .map(|decoded| sql_definition.as_deref().and_then(parse_when_condition).unwrap_or(decoded));
+
     let mut trigger = vibesql_catalog::TriggerDefinition::new(
         name,
         timing,
@@ -1587,6 +1558,14 @@ fn read_trigger_record<R: Read>(
     .with_sql_definition(sql_definition);
     trigger.enabled = enabled;
     Ok(trigger)
+}
+
+/// The `WHEN` predicate of a `CREATE TRIGGER` statement.
+fn parse_when_condition(sql: &str) -> Option<Box<vibesql_ast::Expression>> {
+    match vibesql_parser::Parser::parse_sql(sql) {
+        Ok(vibesql_ast::Statement::CreateTrigger(create)) => create.when_condition,
+        _ => None,
+    }
 }
 
 /// First binary format version whose trigger record carries every field the

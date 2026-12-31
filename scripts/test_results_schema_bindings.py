@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""
-Test suite for generate_punchlist.py with VibeSQL integration.
-
-Tests the core functionality of storing SQLLogicTest results in VibeSQL
-and exporting SQL dumps.
-"""
+"""Test the SQLLogicTest results schema and binary snapshots with the Python bindings."""
 
 import unittest
 import tempfile
@@ -16,8 +11,8 @@ from pathlib import Path
 from conftest import MissingBindingsError, bindings_required, load_vibesql
 
 
-class TestVibesqlPunchlist(unittest.TestCase):
-    """Test VibeSQL integration for punchlist generation."""
+class TestResultsSchemaBindings(unittest.TestCase):
+    """Exercise schema creation, result queries, and snapshot persistence."""
 
     def setUp(self):
         """Set up test fixtures."""
@@ -121,13 +116,7 @@ class TestVibesqlPunchlist(unittest.TestCase):
         db.close()
 
     def test_save_database(self):
-        """Test persisting a database to disk with Database.save().
-
-        The bindings' former SQL-dump export (`save_sql_dump`) no longer
-        exists; `save(path)` writes a binary snapshot (preserves sequences
-        and column defaults). This test covers the export half of the
-        punchlist persistence round-trip.
-        """
+        """Verify that Database.save() writes a non-empty binary snapshot."""
         db = self.vibesql.connect()
         cursor = db.cursor()
 

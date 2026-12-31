@@ -222,9 +222,8 @@ class Db:
     def try_query(self, sql: str) -> list[dict] | None:
         """Run a query; return rows, or None if the query errored.
 
-        Used both for real queries and for capability probes (e.g. does the
-        ``machine_tag`` column exist). None means "could not run / no JSON" —
-        callers decide whether that is fatal.
+        None means "could not run / no JSON" — callers decide whether that is
+        fatal.
         """
         proc = subprocess.run(
             [self.vibesql_bin, self.db_path, "--format", "json", "-c", sql],
@@ -251,9 +250,6 @@ class Db:
             )
         return rows
 
-    def column_exists(self, table: str, column: str) -> bool:
-        return self.try_query(f"SELECT {column} FROM {table} LIMIT 1") is not None
-
 
 # --------------------------------------------------------------------------- #
 # Report assembly
@@ -267,9 +263,6 @@ class RunContext:
     started_at: str | None
     certified: bool
     summary_failed: int | None  # from tcl_test_runs, if available
-    summary_total: int | None
-    summary_passed: int | None
-    summary_skipped: int | None
 
 
 def _as_int(value) -> int:
@@ -302,44 +295,22 @@ def gather(db: Db, run_id: int | None, top_files: int, top_errors: int) -> dict:
         else None
     )
 
-    # machine_tag may not exist on older-schema DBs (e.g. the June backup).
-    has_machine_tag = db.column_exists("tcl_test_runs", "machine_tag")
-    machine_tag = None
-    if has_machine_tag:
-        tag_rows = db.try_query(
-            f"SELECT machine_tag FROM tcl_test_runs WHERE run_id = {run_id} LIMIT 1"
-        )
-        if tag_rows and tag_rows[0].get("machine_tag") not in (None, ""):
-            machine_tag = str(tag_rows[0]["machine_tag"])
-
     # Summary-table row for this run (may be absent if detail-only run_id).
+    # SELECT * and read by name: older-schema DBs (e.g. the June backup) have
+    # no machine_tag column, so naming it in the query would fail the read.
     summary_rows = db.try_query(
-        "SELECT total_tests, passed, failed, skipped "
-        f"FROM tcl_test_runs WHERE run_id = {run_id} LIMIT 1"
+        f"SELECT * FROM tcl_test_runs WHERE run_id = {run_id} LIMIT 1"
     )
     summary = summary_rows[0] if summary_rows else {}
-
-    certified = bool(
-        machine_tag and CERTIFIED_TAG_PATTERN.search(machine_tag)
-    )
+    machine_tag = summary.get("machine_tag") or None
 
     ctx = RunContext(
         run_id=run_id,
         machine_tag=machine_tag,
-        started_at=(summary.get("started_at") if summary else None),
-        certified=certified,
+        started_at=summary.get("started_at") or None,
+        certified=bool(machine_tag and CERTIFIED_TAG_PATTERN.search(machine_tag)),
         summary_failed=_as_int(summary.get("failed")) if summary else None,
-        summary_total=_as_int(summary.get("total_tests")) if summary else None,
-        summary_passed=_as_int(summary.get("passed")) if summary else None,
-        summary_skipped=_as_int(summary.get("skipped")) if summary else None,
     )
-
-    # started_at lives on the summary row; fetch separately (not selected above).
-    started_rows = db.try_query(
-        f"SELECT started_at FROM tcl_test_runs WHERE run_id = {run_id} LIMIT 1"
-    )
-    if started_rows and started_rows[0].get("started_at"):
-        ctx.started_at = str(started_rows[0]["started_at"])
 
     # Detail-table status tally (failed + markers), so we can reconcile against
     # the summary total and count markers explicitly.

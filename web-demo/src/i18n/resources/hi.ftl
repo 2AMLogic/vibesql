@@ -81,28 +81,6 @@ nav-home = होम
 results-success-zero = क्वेरी सफलतापूर्वक चलाई गई (0 पंक्तियाँ)
 results-null = NULL
 
-# Help Modal
-help-title = कीबोर्ड शॉर्टकट और सहायता
-help-close = बंद करें
-help-editor-shortcuts = संपादक शॉर्टकट
-help-navigation = नेविगेशन
-help-results-actions = परिणाम क्रियाएं
-help-tips = टिप्स
-help-shortcut-execute = वर्तमान क्वेरी निष्पादित करें
-help-shortcut-comment = लाइन टिप्पणी टॉगल करें
-help-shortcut-indent = चयन इंडेंट करें
-help-shortcut-show-help = यह सहायता डायलॉग दिखाएं
-help-shortcut-close-help = सहायता डायलॉग बंद करें
-help-action-copy = क्लिपबोर्ड पर कॉपी करें
-help-action-copy-desc = टैब-अलग मानों के रूप में परिणाम कॉपी करें
-help-action-export = CSV निर्यात करें
-help-action-export-desc = CSV फ़ाइल के रूप में परिणाम डाउनलोड करें
-help-tip-limit = प्रदर्शन के लिए परिणाम 1,000 पंक्तियों तक सीमित हैं। क्वेरी को परिष्कृत करने के लिए LIMIT का उपयोग करें।
-help-tip-time = निष्पादन समय क्वेरी परिणामों के साथ दिखाया जाता है।
-help-tip-syntax = संपादक SQL सिंटैक्स हाइलाइटिंग और ऑटो-पूर्णता का समर्थन करता है।
-help-tip-theme = थीम बटन का उपयोग करके लाइट/डार्क मोड के बीच टॉगल करें।
-help-got-it = समझ गया!
-
 # Showcase Navigation
 showcase-title = SQL:1999 Core शोकेस
 showcase-description = कार्यान्वित SQL:1999 Core सुविधाओं को इंटरैक्टिव रूप से एक्सप्लोर करें

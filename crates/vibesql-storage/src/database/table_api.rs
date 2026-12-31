@@ -545,7 +545,7 @@ impl Database {
         }
 
         // Invalidate columnar cache before dropping
-        self.columnar_cache.invalidate(name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(name));
         self.snapshot_operations_for_mutation();
     }
 
@@ -610,7 +610,10 @@ impl Database {
         // rebuild on the next scan); if it is not resident (or the append can't
         // be applied), `append_rows` leaves the cache consistent. Native
         // columnar tables are never in this cache, so this is a no-op for them.
-        self.columnar_cache.append_rows(table_name, std::slice::from_ref(&row));
+        self.columnar_cache.append_rows(
+            &self.catalog.qualified_table_name(table_name),
+            std::slice::from_ref(&row),
+        );
 
         Ok(())
     }
@@ -694,7 +697,7 @@ impl Database {
         // consuming loop below moves `rows`. No-op when the table is not resident
         // (or native columnar); leaves the cache consistent on an unapplicable
         // append.
-        self.columnar_cache.append_rows(table_name, &rows);
+        self.columnar_cache.append_rows(&self.catalog.qualified_table_name(table_name), &rows);
 
         // Emit WAL entries and broadcast events
         for (row, &row_index) in rows.into_iter().zip(row_indices.iter()) {
@@ -893,7 +896,7 @@ impl Database {
 
         // Update user-defined indexes (pass changed_columns to skip unaffected indexes)
         self.snapshot_operations_for_mutation();
-        let index_table = super::operations::owning_table_name(&self.catalog, table_name);
+        let index_table = self.catalog.qualified_table_name(table_name);
         self.operations.update_indexes_for_update(
             &self.catalog,
             &index_table,
@@ -924,7 +927,7 @@ impl Database {
         });
 
         // Invalidate columnar cache
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
 
         Ok(true)
     }
@@ -982,7 +985,7 @@ impl Database {
 
         // WAL `Update` already emitted by `update_row_selective` (#6892).
 
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
 
         Ok(true)
     }
@@ -990,37 +993,42 @@ impl Database {
     /// Delete the first LIVE row matching `predicate`, without requiring a
     /// primary key (direct API, no SQL parsing).
     ///
-    /// Same restriction and intended use as [`Database::update_row_matching`]:
-    /// internal system tables with no PK/indexes/triggers to maintain
-    /// (currently only `sqlite_sequence`). Returns `Ok(false)` when no row
+    /// Intended for internal system tables (currently only `sqlite_sequence`):
+    /// no triggers fire and no foreign key actions run. B-tree and spatial
+    /// indexes are maintained, since a saved `sqlite_sequence` definition can
+    /// declare constraints; expression and partial indexes need expression
+    /// evaluation and are the caller's job. Returns `Ok(false)` when no row
     /// matches.
     pub fn delete_row_matching<F>(
         &mut self,
         table_name: &str,
-        predicate: F,
+        mut predicate: F,
     ) -> Result<bool, StorageError>
     where
-        F: FnMut(&Row) -> bool + Clone,
+        F: FnMut(&Row) -> bool,
     {
-        let (row_index, old_values, resolved_name) = {
+        let (row_index, row, resolved_name) = {
             let table = self
                 .get_table(table_name)
                 .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
-            let mut p = predicate.clone();
-            let Some((row_index, row)) = table.scan_live().find(|(_, row)| p(row)) else {
+            let Some((row_index, row)) = table.scan_live().find(|(_, row)| predicate(row)) else {
                 return Ok(false);
             };
-            (row_index, row.values.to_vec(), table.schema.name.clone())
+            (row_index, row.clone(), table.schema.name.clone())
         };
 
         if !self.is_temp_table(&resolved_name) {
-            self.emit_wal_delete(&resolved_name, row_index as u64, old_values);
+            self.emit_wal_delete(&resolved_name, row_index as u64, row.values.to_vec());
         }
+        self.batch_update_indexes_for_delete(table_name, &[(row_index, &row)]);
 
         let table_mut = self.get_table_mut(table_name).unwrap();
-        table_mut.delete_where(predicate);
+        // Compaction renumbers rows, so position-based indexes must be rebuilt.
+        if table_mut.delete_by_indices(&[row_index]).compacted {
+            self.rebuild_indexes(table_name);
+        }
 
-        self.columnar_cache.invalidate(&resolved_name);
+        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
 
         Ok(true)
     }

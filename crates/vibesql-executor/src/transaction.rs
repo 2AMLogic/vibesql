@@ -87,7 +87,11 @@ impl CommitExecutor {
     /// Split out so [`ReleaseSavepointExecutor`] can run this check BEFORE
     /// popping the savepoint that would trigger the auto-commit — a failing
     /// check must leave the named savepoint (and the transaction) untouched.
-    fn check_deferred_fk_only(db: &Database) -> Result<(), ExecutorError> {
+    pub(crate) fn check_deferred_fk_only(db: &Database) -> Result<(), ExecutorError> {
+        let pending = db.deferred_fk_violations();
+        if pending.is_empty() {
+            return Ok(());
+        }
         // Peek (read-only) at deferred FK violations before mutating any
         // transaction state.
         //
@@ -103,8 +107,7 @@ impl CommitExecutor {
         // making the committing transaction's own writes (stamped with
         // `xmin = current_txn_id`) pass `visible_to`.
         let commit_snapshot = db.capture_commit_time_snapshot();
-        let pending: Vec<_> = db.deferred_fk_violations().to_vec();
-        if let Some(err_msg) = check_deferred_fk_violations(db, &pending, &commit_snapshot) {
+        if let Some(err_msg) = check_deferred_fk_violations(db, pending, &commit_snapshot) {
             // Deferred violation still holds at COMMIT: fail without
             // touching the transaction or its queue (see doc comment above).
             return Err(ExecutorError::ConstraintViolation(err_msg));
@@ -156,6 +159,7 @@ pub(crate) fn check_deferred_fk_violations(
     };
 
     for violation in pending {
+        let (_scope, _) = crate::foreign_key_check::scope_fk_tables(db, &violation.child_table);
         let child_schema = match db.catalog.get_table(&violation.child_table) {
             Some(s) => s,
             None => {
@@ -417,6 +421,7 @@ pub fn live_deferred_fk_violation_count(db: &Database) -> usize {
 
     let mut live = 0usize;
     for violation in pending {
+        let (_scope, _) = crate::foreign_key_check::scope_fk_tables(db, &violation.child_table);
         let child_schema = match db.catalog.get_table(&violation.child_table) {
             Some(s) => s,
             None => continue, // child table dropped — violation no longer applies

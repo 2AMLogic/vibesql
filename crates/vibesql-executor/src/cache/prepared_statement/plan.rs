@@ -327,7 +327,9 @@ fn analyze_delete(stmt: &DeleteStmt) -> CachedPlan {
 fn try_analyze_pk_lookup(stmt: &SelectStmt) -> Option<PkPointLookupPlan> {
     // Must have exactly one table in FROM (no joins, no subqueries)
     let table_name = match &stmt.from {
-        Some(FromClause::Table { name, alias: None, .. }) => name.clone(),
+        // A cached PK projection keeps only column names. Schema-qualified
+        // sources need SELECT binding before that information can be discarded.
+        Some(FromClause::Table { name, alias: None, .. }) if !name.contains('.') => name.clone(),
         _ => return None,
     };
 

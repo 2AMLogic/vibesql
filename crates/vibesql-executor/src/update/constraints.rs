@@ -169,7 +169,7 @@ impl<'a> ConstraintValidator<'a> {
                             .columns
                             .iter()
                             .map(|col| {
-                                format!("{}.{}", table_name, col.column_name().unwrap_or("?"))
+                                format!("{}.{}", self.schema.name, col.column_name().unwrap_or("?"))
                             })
                             .collect::<Vec<_>>()
                             .join(", ");

@@ -41,7 +41,9 @@ impl SqlExecutor {
         print_constraints(&table.schema)?;
 
         // 6. Print indexes
-        print_indexes(&self.db, &normalized_name)?;
+        if let Some(owner) = self.db.catalog.resolve_table_schema_name(&normalized_name) {
+            print_indexes(&self.db, &owner, &normalized_name)?;
+        }
 
         Ok(())
     }
@@ -79,49 +81,38 @@ impl SqlExecutor {
     }
 
     pub fn list_indexes(&self) -> anyhow::Result<()> {
-        let index_names = self.db.list_indexes();
+        let mut indexes = self.db.indexes_with_catalog_entries().peekable();
 
-        if index_names.is_empty() && self.db.list_spatial_indexes().is_empty() {
+        if indexes.peek().is_none() && self.db.iter_spatial_index_metadata().next().is_none() {
             println!("No indexes found");
         } else {
             println!("List of indexes");
             println!("{:<20} {:<20} {:<15} {:<10}", "Name", "Table", "Columns", "Type");
             println!("{}", "-".repeat(70));
 
-            for index_name in index_names {
-                if let Some(index_meta) = self.db.get_index(&index_name) {
-                    let columns_str = index_meta
-                        .columns
-                        .iter()
-                        .map(|col| col.expect_column_name().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    // Report the catalog's index kind (IVFFLAT / HNSW), not
-                    // a hard-coded BTREE (issue #6889).
-                    let index_type = if index_meta.unique {
-                        "UNIQUE"
-                    } else {
-                        self.db
-                            .catalog
-                            .get_index(&index_meta.table_name, &index_meta.index_name)
-                            .map_or("BTREE", |meta| meta.index_type.kind_name())
-                    };
+            for (index_meta, entry) in indexes {
+                let columns_str =
+                    index_meta.columns.iter().map(key_part_label).collect::<Vec<_>>().join(", ");
+                // Report the catalog's index kind (IVFFLAT / HNSW), not
+                // a hard-coded BTREE (issue #6889).
+                let index_type = if index_meta.unique {
+                    "UNIQUE"
+                } else {
+                    entry.map_or("BTREE", |meta| meta.index_type.kind_name())
+                };
 
-                    println!(
-                        "{:<20} {:<20} {:<15} {:<10}",
-                        index_meta.index_name, index_meta.table_name, columns_str, index_type
-                    );
-                }
+                println!(
+                    "{:<20} {:<20} {:<15} {:<10}",
+                    index_meta.index_name, index_meta.table_name, columns_str, index_type
+                );
             }
         }
         // Spatial indexes live outside the B-tree index manager.
-        for index_name in self.db.list_spatial_indexes() {
-            if let Some(meta) = self.db.get_spatial_index_metadata(&index_name) {
-                println!(
-                    "{:<20} {:<20} {:<15} {:<10}",
-                    meta.index_name, meta.table_name, meta.column_name, "SPATIAL"
-                );
-            }
+        for meta in self.db.iter_spatial_index_metadata() {
+            println!(
+                "{:<20} {:<20} {:<15} {:<10}",
+                meta.index_name, meta.table_name, meta.column_name, "SPATIAL"
+            );
         }
         Ok(())
     }
@@ -265,32 +256,27 @@ fn print_constraints(schema: &vibesql_catalog::TableSchema) -> anyhow::Result<()
     Ok(())
 }
 
+/// How a listing shows one key part of an index: the column name, or the SQL
+/// text of an expression.
+pub(super) fn key_part_label(part: &vibesql_ast::IndexColumn) -> String {
+    use vibesql_ast::pretty_print::ToSql;
+
+    match part {
+        vibesql_ast::IndexColumn::Column { column_name, .. } => column_name.clone(),
+        vibesql_ast::IndexColumn::Expression { expr, .. } => expr.to_sql(),
+    }
+}
+
 /// Print indexes for a table
-fn print_indexes(db: &Database, table_name: &str) -> anyhow::Result<()> {
-    let index_names = db.list_indexes();
-    let indexes: Vec<_> = index_names
-        .into_iter()
-        .filter_map(|idx_name| {
-            db.get_index(&idx_name).and_then(|idx| {
-                if idx.table_name == table_name {
-                    Some(idx)
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
+fn print_indexes(db: &Database, schema: &str, table_name: &str) -> anyhow::Result<()> {
+    let indexes: Vec<_> =
+        db.indexes_on_table(schema, table_name).map(|(metadata, _)| metadata).collect();
 
     if !indexes.is_empty() {
         println!("\nIndexes:");
         for index in indexes {
             let idx_type = if index.unique { "UNIQUE, btree" } else { "btree" };
-            let columns = index
-                .columns
-                .iter()
-                .map(|c| c.expect_column_name().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let columns = index.columns.iter().map(key_part_label).collect::<Vec<_>>().join(", ");
 
             println!("    \"{}\" {}, ({})", index.index_name, idx_type, columns);
         }

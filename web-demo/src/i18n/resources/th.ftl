@@ -81,28 +81,6 @@ nav-home = หน้าแรก
 results-success-zero = รันคิวรีสำเร็จ (0 แถว)
 results-null = NULL
 
-# Help Modal
-help-title = ปุ่มลัดและความช่วยเหลือ
-help-close = ปิด
-help-editor-shortcuts = ปุ่มลัดตัวแก้ไข
-help-navigation = การนำทาง
-help-results-actions = การดำเนินการผลลัพธ์
-help-tips = เคล็ดลับ
-help-shortcut-execute = รันคิวรีปัจจุบัน
-help-shortcut-comment = สลับคอมเมนต์บรรทัด
-help-shortcut-indent = เยื้องส่วนที่เลือก
-help-shortcut-show-help = แสดงหน้าต่างช่วยเหลือนี้
-help-shortcut-close-help = ปิดหน้าต่างช่วยเหลือ
-help-action-copy = คัดลอกไปยังคลิปบอร์ด
-help-action-copy-desc = คัดลอกผลลัพธ์เป็นค่าที่คั่นด้วยแท็บ
-help-action-export = ส่งออก CSV
-help-action-export-desc = ดาวน์โหลดผลลัพธ์เป็นไฟล์ CSV
-help-tip-limit = ผลลัพธ์จำกัดที่ 1,000 แถวเพื่อประสิทธิภาพ ใช้ LIMIT เพื่อปรับแต่งคิวรี
-help-tip-time = เวลาดำเนินการแสดงพร้อมกับผลลัพธ์คิวรี
-help-tip-syntax = ตัวแก้ไขรองรับการเน้นไวยากรณ์ SQL และการเติมอัตโนมัติ
-help-tip-theme = สลับระหว่างโหมดสว่าง/มืดด้วยปุ่มธีม
-help-got-it = เข้าใจแล้ว!
-
 # Showcase Navigation
 showcase-title = โชว์เคส SQL:1999 Core
 showcase-description = สำรวจฟีเจอร์ SQL:1999 Core ที่ใช้งานได้แบบโต้ตอบ
