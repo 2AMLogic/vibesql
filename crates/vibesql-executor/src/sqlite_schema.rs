@@ -899,7 +899,13 @@ fn generate_create_trigger_sql(trigger: &vibesql_catalog::TriggerDefinition) -> 
 
     format!(
         "CREATE TRIGGER {} {} {} ON {} FOR EACH {}{}{}",
-        trigger.name, timing, event, trigger.table_name, granularity, when_clause, body
+        trigger.name,
+        timing,
+        event,
+        trigger.target_name(),
+        granularity,
+        when_clause,
+        body
     )
 }
 
@@ -1691,6 +1697,7 @@ mod tests {
             name: "audit_insert".to_string(),
             schema: None,
             table_name: "users".to_string(),
+            target_schema: None,
             timing: TriggerTiming::After,
             event: TriggerEvent::Insert,
             granularity: TriggerGranularity::Row,
@@ -1718,6 +1725,7 @@ mod tests {
             name: "track_status_change".to_string(),
             schema: None,
             table_name: "orders".to_string(),
+            target_schema: None,
             timing: TriggerTiming::Before,
             event: TriggerEvent::Update(Some(vec!["status".to_string(), "updated_at".to_string()])),
             granularity: TriggerGranularity::Row,
@@ -1741,6 +1749,7 @@ mod tests {
             name: "instead_delete".to_string(),
             schema: None,
             table_name: "my_view".to_string(),
+            target_schema: None,
             timing: TriggerTiming::InsteadOf,
             event: TriggerEvent::Delete,
             granularity: TriggerGranularity::Row,

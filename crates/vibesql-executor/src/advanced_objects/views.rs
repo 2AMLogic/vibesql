@@ -268,9 +268,9 @@ pub fn execute_drop_view(stmt: &DropViewStmt, db: &mut Database) -> Result<(), E
         ViewDropBehavior::Silent // SQLite-compatible: allow dropping even with dependents
     };
 
-    // Resolve the view's temp/main schema tag *before* the catalog removes it so
+    // Resolve the view's schema tag *before* the catalog removes it so
     // the INSTEAD OF trigger cascade can apply the temp-shadows-main filter.
-    let view_is_temp = db.catalog.get_view(&stmt.view_name).is_some_and(|v| v.is_temp());
+    let view_schema = db.catalog.get_view(&stmt.view_name).and_then(|v| v.schema.clone());
 
     db.catalog.drop_view_with_behavior(&stmt.view_name, drop_behavior)?;
 
@@ -279,7 +279,7 @@ pub fn execute_drop_view(stmt: &DropViewStmt, db: &mut Database) -> Result<(), E
     // `DROP VIEW v` removes every trigger whose `ON v` target is the dropped view
     // (leaving triggers on a *different* view alone). See
     // `Catalog::drop_view_triggers` (view analogue of the table path in #5597).
-    db.catalog.drop_view_triggers(&stmt.view_name, view_is_temp);
+    db.catalog.drop_view_triggers(&stmt.view_name, view_schema.as_deref());
     Ok(())
 }
 

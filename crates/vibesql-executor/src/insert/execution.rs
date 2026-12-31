@@ -2323,11 +2323,13 @@ fn execute_insert_on_view(
     use vibesql_ast::TriggerTiming;
 
     // Find INSTEAD OF INSERT triggers for this view
-    let triggers = crate::TriggerFirer::find_triggers(
+    let triggers = crate::TriggerFirer::find_triggers_in_schema(
         db,
         &view_def.name,
         TriggerTiming::InsteadOf,
         vibesql_ast::TriggerEvent::Insert,
+        // The resolved view's schema: a temp namesake must not redirect it.
+        Some(view_def.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA)),
     );
 
     if triggers.is_empty() {
