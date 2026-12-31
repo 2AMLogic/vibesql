@@ -239,3 +239,28 @@ fn compound_order_by_resolves_qualified_schema_table_columns() {
     exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
     exec(&mut db, "SELECT * FROM v").unwrap();
 }
+
+#[test]
+fn compound_order_by_binds_qualified_wildcard_beside_aliased_using_join() {
+    let mut db = setup(&[
+        "CREATE TABLE a(x, y)",
+        "CREATE TABLE b(x, z)",
+        "CREATE TABLE c(x, w)",
+        "INSERT INTO a VALUES(1, 2)",
+        "INSERT INTO b VALUES(1, 3)",
+        "INSERT INTO c VALUES(1, 7)",
+        "CREATE TABLE t(c)",
+    ]);
+    let sql = "SELECT a.* FROM a CROSS JOIN (b JOIN c USING (x)) AS j \
+               UNION ALL SELECT 4 AS sort_key, 5 ORDER BY sort_key DESC";
+    let values = |rows: Vec<Row>| {
+        rows.iter()
+            .map(|row| row.values.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(exec(&mut db, sql).unwrap()), [["4", "5"], ["1", "2"]]);
+
+    exec(&mut db, &format!("CREATE VIEW v AS {sql}")).unwrap();
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    assert_eq!(values(exec(&mut db, "SELECT * FROM v").unwrap()), [["4", "5"], ["1", "2"]]);
+}

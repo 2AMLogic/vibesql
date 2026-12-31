@@ -126,9 +126,6 @@ impl<'a> Arm<'a> {
             };
             let mut aliases = aliases.iter().flatten();
             for (source, relation) in sources?.iter().enumerate() {
-                if !relation.wildcard_order_known {
-                    return None;
-                }
                 if let Some(name) = qualifier {
                     if !matches_qualifier(relation, name) {
                         // A join alias refers to the joined output, whose
@@ -138,6 +135,10 @@ impl<'a> Arm<'a> {
                         }
                         continue;
                     }
+                }
+                // Only a source that contributes columns needs a known order.
+                if !relation.wildcard_order_known {
+                    return None;
                 }
                 for (column, definition) in relation.columns.iter().enumerate() {
                     if definition.hidden_for_qualified_star
