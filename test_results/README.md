@@ -62,7 +62,7 @@ cp test_results/benchmark_results-TIMESTAMP.db \
 - `scripts/process_results.py` - Process raw benchmark output
 - `scripts/query_benchmark_results.py` - Query and display results
 - `scripts/process_test_results.py` - Process SQLLogicTest results
-- `scripts/generate_punchlist.py` - Generate test failure reports
+- `./scripts/sqllogictest punchlist` - Generate a Markdown checklist from SQLLogicTest results JSON
 
 ## Schema
 

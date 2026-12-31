@@ -193,7 +193,7 @@ CREATE TABLE test_results (
 --   3. Foreign key constraints will be enforced
 --
 -- Populating data:
---   See scripts/generate_punchlist.py for Python integration
+--   See scripts/test_results_schema_bindings.py for Python usage examples
 --   See tests/test_results_schema.rs for Rust usage examples
 --
 -- Exporting data:

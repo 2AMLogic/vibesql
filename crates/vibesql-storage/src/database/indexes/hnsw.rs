@@ -24,6 +24,8 @@ use std::{
 
 use vibesql_ast::VectorDistanceMetric;
 
+use super::distance::compute_distance;
+
 /// HNSW index structure for approximate nearest neighbor search
 #[derive(Debug, Clone)]
 pub struct HnswIndex {
@@ -522,7 +524,7 @@ impl HnswIndex {
             Some(v) => v,
             None => return Vec::new(),
         };
-        let ep_dist = self.compute_distance(query, ep_vec);
+        let ep_dist = compute_distance(self.metric, query, ep_vec);
 
         visited.insert(entry_point);
         candidates.push(Candidate { node_id: entry_point, distance: ep_dist });
@@ -553,7 +555,7 @@ impl HnswIndex {
                     Some(v) => v,
                     None => continue,
                 };
-                let neighbor_dist = self.compute_distance(query, neighbor_vec);
+                let neighbor_dist = compute_distance(self.metric, query, neighbor_vec);
 
                 let worst_dist = results.peek().map(|c| c.distance).unwrap_or(f64::INFINITY);
 
@@ -595,7 +597,9 @@ impl HnswIndex {
         // Compute distances and sort
         let mut with_dist: Vec<(usize, f64)> = neighbors
             .iter()
-            .filter_map(|&n| self.vectors.get(&n).map(|v| (n, self.compute_distance(node_vec, v))))
+            .filter_map(|&n| {
+                self.vectors.get(&n).map(|v| (n, compute_distance(self.metric, node_vec, v)))
+            })
             .collect();
 
         with_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
@@ -611,43 +615,6 @@ impl HnswIndex {
         let rand_val: f64 = rand::random();
         let level = (-rand_val.ln() * self.ml).floor() as usize;
         level.min(16) // Cap at reasonable max level
-    }
-
-    /// Compute distance between two vectors based on the configured metric
-    fn compute_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        match self.metric {
-            VectorDistanceMetric::L2 => self.l2_distance(a, b),
-            VectorDistanceMetric::Cosine => self.cosine_distance(a, b),
-            VectorDistanceMetric::InnerProduct => self.inner_product_distance(a, b),
-        }
-    }
-
-    /// Compute L2 (Euclidean) distance
-    #[inline]
-    fn l2_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
-    }
-
-    /// Compute cosine distance (1 - cosine similarity)
-    #[inline]
-    fn cosine_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-        let norm_a: f64 = a.iter().map(|x| x.powi(2)).sum::<f64>().sqrt();
-        let norm_b: f64 = b.iter().map(|x| x.powi(2)).sum::<f64>().sqrt();
-
-        if norm_a == 0.0 || norm_b == 0.0 {
-            1.0 // Max distance for zero vectors
-        } else {
-            1.0 - (dot / (norm_a * norm_b))
-        }
-    }
-
-    /// Compute inner product distance (negative inner product for distance ordering)
-    #[inline]
-    fn inner_product_distance(&self, a: &[f64], b: &[f64]) -> f64 {
-        // For inner product, larger values are more similar
-        // So we negate to make it a distance (smaller = more similar)
-        -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>()
     }
 
     /// Get total number of vectors in the index
@@ -726,6 +693,33 @@ mod tests {
         let results = index.search(&[1.0, 0.1], 2).unwrap();
         assert!(!results.is_empty());
         assert_eq!(results[0].0, 0);
+    }
+
+    #[test]
+    fn test_hnsw_search_scores_per_metric() {
+        use VectorDistanceMetric::{Cosine, InnerProduct, L2};
+
+        // (metric, stored, query, expected score)
+        let cases = [
+            (L2, [3.0, 4.0], [1.0, 0.0], 20.0_f64.sqrt()),
+            (Cosine, [3.0, 4.0], [1.0, 0.0], 0.4),
+            (InnerProduct, [3.0, 4.0], [1.0, 0.0], -3.0),
+            (Cosine, [3.0, 4.0], [0.0, 0.0], 1.0),
+            (Cosine, [0.0, 0.0], [1.0, 0.0], 1.0),
+        ];
+
+        for (metric, stored, query, expected) in cases {
+            let mut index = HnswIndex::new(2, 4, 16, metric);
+            index.insert(0, stored.to_vec()).unwrap();
+
+            let results = index.search(&query, 1).unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(
+                (results[0].1 - expected).abs() < 1e-12,
+                "{metric:?} {stored:?} {query:?}: got {}, expected {expected}",
+                results[0].1
+            );
+        }
     }
 
     #[test]
