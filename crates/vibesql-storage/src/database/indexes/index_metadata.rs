@@ -130,7 +130,10 @@ pub(super) fn acquire_btree_lock(
 #[derive(Debug, Clone)]
 pub struct IndexMetadata {
     pub index_name: String,
+    /// Table spelling supplied by the caller (may include a schema prefix).
     pub table_name: String,
+    /// Name from the resolved table schema, including any literal dots.
+    pub bare_table_name: String,
     /// Owning schema of this index (e.g. `main` or a session temp schema like
     /// `temp_42`). Stored so a temp-table index and a main-table index can
     /// share a bare name without colliding in the [`IndexManager`] maps. See
@@ -164,9 +167,7 @@ impl IndexMetadata {
     /// finds qualified metadata. A qualified request selects only its owner.
     pub(super) fn matches_table_lookup(&self, table_name: &str) -> bool {
         self.matches_table(table_name)
-            || (!table_name.contains('.')
-                && split_schema_qualifier(&self.table_name)
-                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table_name)))
+            || (!table_name.contains('.') && self.bare_table_name.eq_ignore_ascii_case(table_name))
     }
 
     /// Whether this index is defined on exactly the table `schema.table`, for
@@ -175,17 +176,18 @@ impl IndexMetadata {
     /// `schema` must already be resolved to the internal schema name stored in
     /// [`IndexMetadata::schema`], including the session's `temp_<n>` schema.
     pub(super) fn is_on_table(&self, schema: &str, table: &str) -> bool {
-        self.schema.eq_ignore_ascii_case(schema)
-            && (self.table_name.eq_ignore_ascii_case(table)
-                || split_schema_qualifier(&self.table_name)
-                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(table)))
+        self.schema.eq_ignore_ascii_case(schema) && self.bare_table_name.eq_ignore_ascii_case(table)
     }
 
     /// Whether this index is defined on the table named by `table_name`.
     ///
-    /// See [`table_identity_matches`] for the matching rule.
+    /// Qualified probes use the resolved owner. Bare DML probes retain the
+    /// historical exact match against the caller-supplied spelling.
     pub(crate) fn matches_table(&self, table_name: &str) -> bool {
-        table_identity_matches(&self.table_name, &self.schema, table_name)
+        match split_schema_qualifier(table_name) {
+            Some((schema, table)) => self.is_on_table(schema, table),
+            None => self.table_name.eq_ignore_ascii_case(table_name),
+        }
     }
 }
 

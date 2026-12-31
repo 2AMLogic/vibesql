@@ -2097,7 +2097,7 @@ fn test_attach_newer_format_version_is_hard_error() {
     // `test_read_header_forward_version_is_typed_error`.
     {
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[5] = bytes[5].wrapping_add(1);
+        bytes[5] = vibesql_storage::persistence::binary::format::VERSION + 1;
         std::fs::write(&path, bytes).unwrap();
     }
 

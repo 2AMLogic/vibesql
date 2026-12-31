@@ -189,7 +189,7 @@ pub(super) fn write_catalog_v<W: Write>(
         // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
         // v22+: encoded like the table records above.
-        let table = db.index_bare_table_name(&metadata.schema, &metadata.table_name);
+        let table = metadata.bare_table_name.as_str();
         if version >= 22
             && (metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.'))
         {
@@ -977,11 +977,13 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // loaded. Creating it as a full index and attaching the predicate
         // afterwards left the body empty, because the post-load storage rebuild
         // skips partial indexes (issue #6915).
-        // Before v22 the name is the bare name of a main table, dots included,
-        // unless main has no such table.
+        // v21 writers stored the creator's spelling. Follow the old reader's
+        // qualified lookup when it resolves; accept a literal dotted name in
+        // main as a fallback for files the old reader could not open.
         let main = vibesql_catalog::DEFAULT_SCHEMA;
-        let whole_name_in_main =
-            version < 22 && db.get_table(&format!("{main}.{table_name}")).is_some();
+        let whole_name_in_main = version < 22
+            && db.catalog.get_table(&table_name).is_none()
+            && db.get_table(&format!("{main}.{table_name}")).is_some();
         let (owner, bare) = match table_name.split_once('.') {
             Some((owner, bare)) if !whole_name_in_main => (owner.to_string(), bare.to_string()),
             _ => (main.to_string(), table_name),

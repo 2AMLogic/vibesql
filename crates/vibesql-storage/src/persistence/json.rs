@@ -304,9 +304,7 @@ impl Database {
                 kind: JsonIndexKind::BTree,
                 name: metadata.index_name.clone(),
                 schema: Some(metadata.schema.clone()),
-                table: self
-                    .index_bare_table_name(&metadata.schema, &metadata.table_name)
-                    .to_string(),
+                table: metadata.bare_table_name.clone(),
                 columns: metadata
                     .columns
                     .iter()

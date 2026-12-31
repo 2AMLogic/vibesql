@@ -425,26 +425,10 @@ impl Database {
             .map(|meta| {
                 (
                     format!("{}.{}", meta.schema, meta.index_name),
-                    format!(
-                        "{}.{}",
-                        meta.schema,
-                        self.index_bare_table_name(&meta.schema, &meta.table_name)
-                    ),
+                    format!("{}.{}", meta.schema, meta.bare_table_name),
                 )
             })
             .collect()
-    }
-
-    /// Remove a legacy schema prefix from a stored index table name.
-    /// If the owning schema has a table with the whole name, keep its dots.
-    pub(crate) fn index_bare_table_name<'a>(&self, owner: &str, name: &'a str) -> &'a str {
-        if self.get_table(&format!("{owner}.{name}")).is_some() {
-            return name;
-        }
-        match name.split_once('.') {
-            Some((schema, bare)) if schema.eq_ignore_ascii_case(owner) => bare,
-            _ => name,
-        }
     }
 
     /// Repopulate a reloaded expression index body from executor-computed
@@ -691,7 +675,7 @@ impl Database {
             return Some(predicate);
         }
         self.catalog
-            .get_index(&format!("{}.{}", index.schema, index.table_name), &index.index_name)?
+            .get_index(&format!("{}.{}", index.schema, index.bare_table_name), &index.index_name)?
             .where_clause
             .as_deref()
     }

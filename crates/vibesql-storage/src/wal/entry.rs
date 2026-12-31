@@ -385,11 +385,28 @@ impl WalEntry {
 }
 
 impl WalOp {
-    pub(crate) fn requires_fulltext_format(&self) -> bool {
+    /// The v8 reader replays schema-qualified CREATEs into main. A retained
+    /// tail also needs the newer reader when it references another schema.
+    pub(crate) fn requires_v9(&self) -> bool {
+        let needs_owner = |schema: &str, table: &str| {
+            !schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) || table.contains('.')
+        };
+        let qualified = |name: &str| name.split_once('.').is_some_and(|(s, t)| needs_owner(s, t));
+        let index = |def: &WalIndexDefinition| {
+            def.kind == WalIndexKind::Fulltext || needs_owner(&def.schema, &def.table_name)
+        };
         match self {
-            Self::CreateIndex { definition: Some(def), .. } => def.kind == WalIndexKind::Fulltext,
-            Self::ReplaceTable { indexes, .. } => {
-                indexes.iter().any(|index| index.definition.kind == WalIndexKind::Fulltext)
+            Self::CreateTable { table_name, .. }
+            | Self::DropTable { table_name, .. }
+            | Self::Insert { table_name, .. }
+            | Self::Update { table_name, .. }
+            | Self::Delete { table_name, .. } => qualified(table_name),
+            Self::ReplaceTable { table_name, indexes, .. } => {
+                qualified(table_name) || indexes.iter().any(|image| index(&image.definition))
+            }
+            Self::CreateIndex { definition: Some(def), .. } => index(def),
+            Self::DropIndex { owner: Some(owner), .. } => {
+                needs_owner(&owner.schema, &owner.table_name)
             }
             _ => false,
         }
@@ -1473,24 +1490,29 @@ mod tests {
     }
 
     #[test]
-    fn standalone_log_uses_the_lowest_compatible_header() {
+    fn standalone_writer_rejects_an_incompatible_entry_before_touching_the_sink() {
         use crate::wal::{WalReader, WalWriter};
         let mut writer = WalWriter::create(std::io::Cursor::new(Vec::new())).unwrap();
         let ordinary = kind_entry(WalIndexKind::Spatial);
         writer.append(&ordinary).unwrap();
-        let mut cursor = writer.into_inner();
-        cursor.set_position(0);
-        let mut reader = WalReader::open(cursor.clone()).unwrap();
-        assert_eq!(reader.header().version, 8);
-        assert_eq!(reader.read_all().unwrap(), [ordinary.clone()]);
 
-        let mut writer = WalWriter::open(cursor, 8).unwrap();
+        let mut writer = WalWriter::open(writer.into_inner(), 8).unwrap();
         let mut fulltext = kind_entry(WalIndexKind::Fulltext);
         fulltext.lsn = 8;
+        let before = writer.get_ref().get_ref().clone();
+        assert!(writer.append(&fulltext).is_err());
+        assert_eq!(writer.get_ref().get_ref(), &before);
+        assert_eq!(writer.next_lsn(), 8);
+        let mut reader = WalReader::open(writer.into_inner()).unwrap();
+        assert_eq!(reader.header().version, 8);
+        assert_eq!(reader.read_all().unwrap(), [ordinary]);
+
+        let writer = WalWriter::create_with_version(std::io::Cursor::new(Vec::new()), 9).unwrap();
+        let mut writer = WalWriter::open_readable(writer.into_inner(), 8).unwrap();
         writer.append(&fulltext).unwrap();
         let mut reader = WalReader::open(writer.into_inner()).unwrap();
         assert_eq!(reader.header().version, 9);
-        assert_eq!(reader.read_all().unwrap(), [ordinary, fulltext]);
+        assert_eq!(reader.read_all().unwrap(), [fulltext]);
     }
 
     #[test]

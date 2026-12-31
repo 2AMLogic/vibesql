@@ -333,7 +333,7 @@ impl Database {
     fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
         let mut images = Vec::new();
         for meta in self.persistable_btree_indexes() {
-            let bare_table = self.index_bare_table_name(&meta.schema, &meta.table_name);
+            let bare_table = meta.bare_table_name.as_str();
             let qualified = format!("{}.{bare_table}", meta.schema);
             if !qualified.eq_ignore_ascii_case(table_name) {
                 continue;
@@ -362,7 +362,7 @@ impl Database {
         };
         let ast_metric = crate::wal::recovery::ast_metric;
         for meta in self.catalog.get_schema_indexes(&table_schema) {
-            let meta_table = self.index_bare_table_name(&meta.schema, &meta.table_name);
+            let meta_table = meta.table_name.as_str();
             if !meta_table.eq_ignore_ascii_case(bare_table) {
                 continue;
             }
@@ -538,7 +538,7 @@ impl Database {
         {
             return false;
         }
-        let bare = self.index_bare_table_name(&index.schema, &index.table_name);
+        let bare = index.bare_table_name.as_str();
         let table = self.catalog.get_table(&format!("{}.{}", index.schema, bare));
         table
             .filter(|table| table.without_rowid)
@@ -558,9 +558,9 @@ impl Database {
         schema: &'a str,
         table: &'a str,
     ) -> impl Iterator<Item = (&'a IndexMetadata, Option<&'a vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_catalog_entries().filter(move |(metadata, entry)| {
-            let owner = entry.map_or(&metadata.schema, |entry| &entry.schema);
-            owner.eq_ignore_ascii_case(schema) && same_bare_name(&metadata.table_name, table)
+        self.indexes_with_catalog_entries().filter(move |(metadata, _)| {
+            metadata.schema.eq_ignore_ascii_case(schema)
+                && metadata.bare_table_name.eq_ignore_ascii_case(table)
         })
     }
 
@@ -571,19 +571,21 @@ impl Database {
         let Some(schema) = self.catalog.resolve_table_schema_name(table_name) else {
             return false;
         };
-        let owns = |owner: &str, table: &str| {
-            owner.eq_ignore_ascii_case(&schema) && same_bare_name(table, table_name)
-        };
-        self.indexes_with_vector_metadata().any(|(_, metadata, vector)| {
-            let owner = vector.map_or(&metadata.schema, |entry| &entry.schema);
-            owns(owner, &metadata.table_name)
+        let bare = table_name.split_once('.').map_or(table_name, |(_, table)| table);
+        self.iter_index_metadata().any(|metadata| {
+            metadata.schema.eq_ignore_ascii_case(&schema)
+                && metadata.bare_table_name.eq_ignore_ascii_case(bare)
                 && metadata.columns.iter().any(|part| {
                     part.column_name().is_some_and(|name| name.eq_ignore_ascii_case(column_name))
                 })
-        }) || self.iter_spatial_index_metadata().any(|metadata| {
-            owns(&metadata.schema, &metadata.table_name)
-                && metadata.column_name.eq_ignore_ascii_case(column_name)
-        })
+        }) || {
+            let qualified = self.catalog.qualified_table_name(table_name);
+            self.iter_spatial_index_metadata().any(|metadata| {
+                metadata.schema.eq_ignore_ascii_case(&schema)
+                    && metadata.is_on_table(&qualified)
+                    && metadata.column_name.eq_ignore_ascii_case(column_name)
+            })
+        }
     }
 
     /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
@@ -609,10 +611,8 @@ impl Database {
     pub(crate) fn persistable_indexes_with_vector_metadata(
         &self,
     ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_vector_metadata().filter(|(_, metadata, vector)| {
-            let schema = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
-            !self.is_session_scoped_schema(schema)
-        })
+        self.indexes_with_vector_metadata()
+            .filter(|(_, metadata, _)| !self.is_session_scoped_schema(&metadata.schema))
     }
 
     /// The persistent user indexes under names that stay distinct in a flat
@@ -656,16 +656,11 @@ impl Database {
         names.into_iter().zip(indexes).collect()
     }
 
-    /// Every index with its catalog definition. A vector body's storage tag is
-    /// always `main`, so its definition (and owning schema) is found by vector
-    /// ownership; a schema-scoped lookup could hit a same-named index of
-    /// another kind first.
+    /// Every physical index with its definition from its own schema and table.
     pub fn indexes_with_catalog_entries(
         &self,
     ) -> impl Iterator<Item = (&IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_vector_metadata().map(|(_, metadata, vector)| {
-            (metadata, vector.or_else(|| self.index_catalog_entry(metadata)))
-        })
+        self.iter_index_metadata().map(|metadata| (metadata, self.index_catalog_entry(metadata)))
     }
 
     /// The spatial counterpart of [`Self::persistable_indexes`].
@@ -676,8 +671,7 @@ impl Database {
             .filter(|metadata| !self.is_session_scoped_schema(&metadata.schema))
     }
 
-    /// Vector bodies have globally unique storage keys tagged `main`. Their
-    /// owning schema and DDL parameters come from the catalog (#6908).
+    /// Pair vector bodies with the catalog parameters needed to recreate them.
     pub(crate) fn indexes_with_vector_metadata(
         &self,
     ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
@@ -686,10 +680,8 @@ impl Database {
         self.operations.iter_indexes().map(|(key, metadata, data)| {
             let vector = if matches!(data, Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. }))
             {
-                self.catalog.list_all_indexes().into_iter().find(|entry| {
+                self.index_catalog_entry(metadata).filter(|entry| {
                     matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
-                        && entry.name.eq_ignore_ascii_case(&metadata.index_name)
-                        && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
                 })
             } else {
                 None
@@ -869,10 +861,4 @@ fn checked_wal_entry_len(entry_len: usize, max_entry_size: usize) -> Result<(), 
     crate::wal::writer::checked_entry_len(entry_len, max_entry_size).map(|_| ()).map_err(|e| {
         StorageError::Other(format!("cannot log the change for crash recovery: {}", e))
     })
-}
-
-/// Case-insensitive table-name comparison that ignores schema qualifiers.
-fn same_bare_name(left: &str, right: &str) -> bool {
-    let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
-    bare(left) == bare(right)
 }

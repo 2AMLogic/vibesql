@@ -441,8 +441,12 @@ mod native {
 
             // Pre-v8 entries lack trailers required for append (#6741).
             // v8 already has the full layout. Keep it until the first
-            // full-text definition actually needs the new kind tag.
-            if has_header {
+            // operation requiring schema-aware or full-text replay.
+            if tail_repair.needs_header_promotion {
+                // Some v8 writers emitted non-main table operations under a v8
+                // header. The tail scan already identified their valid frames.
+                truncate::promote_wal_to_v9(&path)?;
+            } else if has_header {
                 truncate::upgrade_wal_to_current_version(&path)?;
             }
 
@@ -483,7 +487,8 @@ mod native {
 
         /// Create a new persistence engine with a custom writer.
         ///
-        /// Writes a fresh WAL header and starts LSN numbering at 1. The sink's
+        /// Writes a fresh v9 header (also safe for append-only sinks) and starts
+        /// LSN numbering at 1. The sink's
         /// [`WalSink`] implementation defines what [`PersistenceEngine::sync`]
         /// guarantees; in-memory sinks report
         /// [`PersistenceEngine::provides_durable_sync`] as `false`. A custom
@@ -514,7 +519,13 @@ mod native {
             // For a brand-new WAL we write a header (`create`); for an existing
             // header-bearing WAL we append without a second header (`open`).
             let wal_writer = if write_header {
-                WalWriter::create(writer)?
+                // Without a path we cannot publish a replacement header. Select
+                // the full format before the first byte reaches that sink.
+                if target.is_none() {
+                    WalWriter::create_with_version(writer, WAL_VERSION)?
+                } else {
+                    WalWriter::create(writer)?
+                }
             } else {
                 WalWriter::open(writer, resume_lsn)?
             };
@@ -968,7 +979,7 @@ mod native {
             // header. Publish a synced replacement before the first v9
             // batch, including every earlier (already flushed) batch.
             if self.wal_writer.version < WAL_VERSION
-                && self.batch.iter().any(|entry| entry.op.requires_fulltext_format())
+                && self.batch.iter().any(|entry| entry.op.requires_v9())
             {
                 if let Some(target) = &self.target {
                     let path = target.path.clone();
@@ -976,7 +987,7 @@ mod native {
                     if let Err(e) = self.wal_writer.flush() {
                         return Err(self.poison(e));
                     }
-                    match truncate::promote_fulltext_wal(&path) {
+                    match truncate::promote_wal_to_v9(&path) {
                         Ok(true) => self.reopen(&path)?,
                         Ok(false) => {}
                         Err(e) => return Err(self.poison(e)),

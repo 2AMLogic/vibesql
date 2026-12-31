@@ -215,6 +215,103 @@ fn fulltext_promotes_on_first_definition_and_checkpoint_releases_old_log() {
 }
 
 #[test]
+fn append_only_custom_sink_recovers_every_acknowledged_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(path.join("db.wal"))
+        .unwrap();
+    let mut db = Database::new();
+    db.enable_persistence(
+        PersistenceEngine::with_writer(file, PersistenceConfig::default()).unwrap(),
+    );
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    db.sync_persistence().unwrap();
+    db.create_fulltext_index("search", "docs", &["body"]).unwrap();
+    ok(&mut db, "INSERT INTO docs VALUES ('green')");
+    db.sync_persistence().unwrap();
+    let last_lsn = db.persistence_next_lsn().unwrap() - 1;
+    drop(db);
+
+    let (loaded, stats) = RecoveryManager::new(path.join("checkpoints"))
+        .with_wal(path.join("db.wal"))
+        .recover()
+        .unwrap();
+    assert_eq!(stats.last_lsn, last_lsn);
+    assert_eq!(loaded.get_table("docs").unwrap().row_count(), 2);
+    assert_index(&loaded, "main", "search", "docs", &["body"]);
+    assert_eq!(loaded.lookup_fulltext_index("search").unwrap().index().doc_freq("green"), 1);
+}
+
+#[test]
+fn schema_dependent_wal_and_compacted_tail_require_v9() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('main')");
+    db.sync_persistence().unwrap();
+    assert_eq!(wal_version(path), 8);
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE archive.docs(body TEXT)");
+    db.sync_persistence().unwrap();
+    assert_eq!(wal_version(path), 9);
+    let lsn = db.persistence_next_lsn().unwrap() - 1;
+    CheckpointWriter::new(path.join("checkpoints"))
+        .unwrap()
+        .create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 2)
+        .unwrap();
+    ok(&mut db, "INSERT INTO archive.docs VALUES ('archive')");
+    db.sync_persistence().unwrap();
+
+    let verify = |db: Database| {
+        for owner in ["main", "archive"] {
+            let table = db.get_table(&format!("{owner}.docs")).unwrap();
+            assert_eq!(table.row_count(), 1);
+            assert_eq!(
+                table.scan_live().next().unwrap().1.values[0],
+                SqlValue::Varchar(owner.into())
+            );
+        }
+    };
+    verify(
+        RecoveryManager::new(path.join("no-checkpoints"))
+            .with_wal(path.join("db.wal"))
+            .recover()
+            .unwrap()
+            .0,
+    );
+    db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+    assert_eq!(wal_version(path), 9, "only the non-main insert remains");
+    verify(reopen(&db, path));
+}
+
+#[test]
+fn reopening_legacy_v8_frames_promotes_only_the_header_when_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE archive.docs(body TEXT)");
+    ok(&mut db, "INSERT INTO archive.docs VALUES ('pear')");
+    db.sync_persistence().unwrap();
+    drop(db);
+
+    // The previous writer used the identical frame layout for these operations.
+    let wal = path.join("db.wal");
+    let bytes = std::fs::read(&wal).unwrap();
+    let mut legacy = bytes.clone();
+    legacy[4..8].copy_from_slice(&8_u32.to_le_bytes());
+    std::fs::write(&wal, legacy).unwrap();
+    let engine = PersistenceEngine::new(&wal, PersistenceConfig::default()).unwrap();
+    engine.sync().unwrap();
+    assert_eq!(std::fs::read(&wal).unwrap(), bytes);
+}
+
+#[test]
 fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -223,7 +320,7 @@ fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
     ok(&mut db, "CREATE TABLE docs(body TEXT)");
     ok(&mut db, "CREATE TABLE archive.docs(body TEXT)");
     assert_eq!(db.to_uncompressed_bytes().unwrap()[5], 22, "qualified owners need v22");
-    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    ok(&mut db, "INSERT INTO docs(rowid, body) VALUES (41, 'green\npear\r\n-- quoted\n尾')");
     db.create_fulltext_index("search", "archive.docs", &["body"]).unwrap();
     db.sync_persistence().unwrap();
     let lsn = db.persistence_next_lsn().unwrap() - 1;
@@ -234,7 +331,8 @@ fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
         .create_checkpoint(lsn, &bytes, 1)
         .unwrap();
     db.truncate_persistence_wal(lsn, Some(0)).unwrap();
-    ok(&mut db, "INSERT INTO archive.docs VALUES ('green')");
+    ok(&mut db, "INSERT INTO docs(rowid, body) VALUES (97, 'later')");
+    ok(&mut db, "INSERT INTO archive.docs(rowid, body) VALUES (73, 'green')");
     ok(&mut db, "ALTER TABLE archive.docs RENAME COLUMN body TO title");
     let recovered = reopen(&db, path);
     assert_eq!(wal_version(path), 9, "ALTER table images carry the definition");
@@ -242,17 +340,57 @@ fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
 
     let dump = path.join("rollback.sql");
     recovered.save_rollback_sql_dump(&dump).unwrap();
-    assert!(!std::fs::read_to_string(&dump).unwrap().contains("CREATE FULLTEXT INDEX"));
+    let sql = std::fs::read_to_string(&dump).unwrap();
+    assert!(!sql.contains("CREATE FULLTEXT INDEX"));
+    for line in sql.lines().filter(|line| line.starts_with("INSERT INTO ")) {
+        assert!(line.ends_with(");"), "the legacy reader strips literal line breaks: {line}");
+    }
     let rolled_back = load_sql_dump(dump).unwrap();
-    for (name, expected) in [("main.docs", "pear"), ("archive.docs", "green")] {
-        let table = rolled_back.get_table(name).unwrap();
-        assert_eq!(table.row_count(), 1);
-        assert_eq!(
-            table.scan_live().next().unwrap().1.values[0],
-            SqlValue::Varchar(expected.into())
-        );
+    let rows = |db: &Database, name: &str| {
+        let table = db.get_table(name).unwrap();
+        table
+            .scan_live()
+            .map(|(pos, row)| (table.effective_rowid_at(pos).unwrap(), row.values[0].clone()))
+            .collect::<Vec<_>>()
+    };
+    let expected_main = vec![
+        (41, SqlValue::Varchar("green\npear\r\n-- quoted\n尾".into())),
+        (97, SqlValue::Varchar("later".into())),
+    ];
+    for db in [&recovered, &rolled_back] {
+        assert_eq!(rows(db, "main.docs"), expected_main);
+        assert_eq!(rows(db, "archive.docs"), [(73, SqlValue::Varchar("green".into()))]);
     }
     assert_index(&recovered, "archive", "search", "docs", &["title"]);
+}
+
+#[test]
+fn rollback_export_respects_declared_and_shadowed_rowid_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = dir.path().join("rollback.sql");
+    let mut db = Database::new();
+    ok(&mut db, "CREATE TABLE shadow(rowid TEXT, _rowid_ TEXT)");
+    ok(&mut db, "INSERT INTO shadow(oid, rowid, _rowid_) VALUES (-7, 'a', 'b')");
+    ok(&mut db, "CREATE TABLE keyed(id INTEGER PRIMARY KEY, body TEXT)");
+    ok(&mut db, "INSERT INTO keyed VALUES (81, 'c')");
+    ok(&mut db, "CREATE TABLE natural(body TEXT PRIMARY KEY) WITHOUT ROWID");
+    ok(&mut db, "INSERT INTO natural VALUES ('d')");
+    db.save_rollback_sql_dump(&dump).unwrap();
+    let loaded = load_sql_dump(&dump).unwrap();
+    for name in ["shadow", "keyed", "natural"] {
+        let actual = loaded.get_table(name).unwrap();
+        let expected = db.get_table(name).unwrap();
+        assert_eq!(actual.get_row(0).unwrap().values, expected.get_row(0).unwrap().values);
+        assert_eq!(actual.effective_rowid_at(0), expected.effective_rowid_at(0));
+    }
+
+    // With every alias shadowed, a sparse hidden rowid cannot be set in SQL.
+    let before = std::fs::read(&dump).unwrap();
+    ok(&mut db, "CREATE TABLE hidden(rowid INT, oid INT, _rowid_ INT)");
+    ok(&mut db, "INSERT INTO hidden VALUES (1, 2, 3), (4, 5, 6)");
+    ok(&mut db, "DELETE FROM hidden WHERE oid = 2");
+    assert!(db.save_rollback_sql_dump(&dump).unwrap_err().to_string().contains("shadowed"));
+    assert_eq!(std::fs::read(&dump).unwrap(), before);
 }
 
 #[test]
@@ -451,6 +589,37 @@ fn direct_delete_replays_in_its_own_schema() {
 }
 
 #[test]
+fn direct_delete_removes_one_row_and_maintains_only_the_resolved_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = logged_db(dir.path());
+    ok(&mut db, "CREATE SCHEMA archive");
+    for schema in ["main", "archive"] {
+        ok(&mut db, &format!("CREATE TABLE {schema}.docs(id INTEGER)"));
+        ok(&mut db, &format!("CREATE INDEX {schema}.by_id ON docs(id)"));
+        ok(&mut db, &format!("INSERT INTO {schema}.docs VALUES (21), (42)"));
+    }
+    assert!(db.delete_row_matching("archive.docs", |_| true).unwrap());
+    let recovered = reopen(&db, dir.path());
+    for db in [&db, &recovered] {
+        for (owner, count) in [("main", 2), ("archive", 1)] {
+            let table = db.get_table(&format!("{owner}.docs")).unwrap();
+            let Some(IndexData::InMemory { data }) = db.get_index_data(&format!("{owner}.by_id"))
+            else {
+                panic!("{owner}");
+            };
+            assert_eq!(table.row_count(), count);
+            assert_eq!(data.len(), count);
+            let indices: Vec<_> = data.values().flatten().copied().collect();
+            assert_eq!(indices, table.scan_live().map(|(i, _)| i).collect::<Vec<_>>());
+        }
+        assert_eq!(
+            db.get_table("archive.docs").unwrap().scan_live().next().unwrap().1.values[0],
+            SqlValue::Integer(42)
+        );
+    }
+}
+
+#[test]
 fn snapshots_keep_index_owners_and_dotted_table_names() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::new();
@@ -493,6 +662,51 @@ fn snapshots_keep_index_owners_and_dotted_table_names() {
             matches!(keys.as_slice(), [SqlValue::Integer(20)] | [SqlValue::Double(20.0)]),
             "{keys:?}"
         );
+    }
+}
+
+#[test]
+fn direct_and_dotted_index_owners_survive_snapshot_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::new();
+    ok(&mut db, "CREATE TABLE docs(id INTEGER, body TEXT)");
+    ok(&mut db, r#"CREATE TABLE main."main.docs"(id INTEGER, body TEXT)"#);
+    ok(&mut db, "INSERT INTO docs VALUES (10, 'ordinary')");
+    ok(&mut db, r#"INSERT INTO main."main.docs" VALUES (20, 'dotted')"#);
+    let column =
+        vibesql_ast::IndexColumn::new_column("id".into(), vibesql_ast::OrderDirection::Asc);
+    db.create_index("ordinary".into(), "main.docs".into(), false, vec![column.clone()]).unwrap();
+    db.create_index_for_table(
+        "literal".into(),
+        "main.docs".into(),
+        "main.main.docs",
+        false,
+        vec![column],
+    )
+    .unwrap();
+    let verify = |db: &Database| {
+        for (index, key) in [("ordinary", 10), ("literal", 20)] {
+            let Some(IndexData::InMemory { data }) = db.get_index_data(index) else {
+                panic!("{index}");
+            };
+            assert_eq!(data.len(), 1, "{index}");
+            let value = &data.keys().next().unwrap()[0];
+            assert!(
+                matches!(value, SqlValue::Integer(n) if *n == key)
+                    || matches!(value, SqlValue::Double(n) if *n == key as f64),
+                "{index}: {value:?}"
+            );
+        }
+    };
+    verify(&db);
+    for fulltext in [false, true] {
+        if fulltext {
+            db.create_fulltext_index("search", "main.docs", &["body"]).unwrap();
+        }
+        assert_eq!(db.to_uncompressed_bytes().unwrap()[5], 22);
+        for loaded in snapshots(&db, dir.path()) {
+            verify(&loaded);
+        }
     }
 }
 

@@ -132,7 +132,7 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 /// - v22 includes tables from all persistent schemas. Non-main table names in catalog records are
 ///   schema-qualified. A final section stores full-text definitions (index, schema, table, field
 ///   count and field names). The first lookup builds postings from recovered rows. Writers keep v21
-///   for snapshots without persistent full-text definitions or tables outside main.
+///   for main-only snapshots whose tables have undotted names and no persistent full-text indexes.
 pub const VERSION: u8 = 22;
 
 /// Type tags for binary serialization

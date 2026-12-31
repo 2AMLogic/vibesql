@@ -1122,6 +1122,7 @@ mod tests {
             IndexMetadata {
                 index_name: index_name.to_string(),
                 table_name: "events".to_string(),
+                bare_table_name: "events".to_string(),
                 schema: "main".to_string(),
                 unique: false,
                 columns: vec![vibesql_ast::IndexColumn::new_column(
@@ -1180,6 +1181,7 @@ mod tests {
                 IndexMetadata {
                     index_name: index_name.to_string(),
                     table_name: "events".to_string(),
+                    bare_table_name: "events".to_string(),
                     schema: "main".to_string(),
                     unique: false,
                     columns: vec![vibesql_ast::IndexColumn::new_column(
@@ -1251,6 +1253,7 @@ mod tests {
             IndexMetadata {
                 index_name: index_name.to_string(),
                 table_name: "t".to_string(),
+                bare_table_name: "t".to_string(),
                 schema: "main".to_string(),
                 unique: false,
                 columns: vec![vibesql_ast::IndexColumn::new_column(
@@ -1377,6 +1380,7 @@ mod tests {
         let mk_meta = |name: &str| IndexMetadata {
             index_name: name.to_string(),
             table_name: "t".to_string(),
+            bare_table_name: "t".to_string(),
             schema: "main".to_string(),
             unique: false,
             columns: vec![vibesql_ast::IndexColumn::new_column(
@@ -2140,6 +2144,7 @@ mod tests {
         IndexMetadata {
             index_name: index_name.to_string(),
             table_name: table_name.to_string(),
+            bare_table_name: table_name.to_string(),
             schema: schema.to_string(),
             unique: false,
             columns: vec![vibesql_ast::IndexColumn::new_column(

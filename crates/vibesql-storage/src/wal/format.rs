@@ -32,8 +32,7 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 /// Offset of the little-endian version word immediately after the signature.
 pub(super) const VERSION_OFFSET: usize = WAL_MAGIC.len();
 
-/// Default write version. v9 only extends the index-kind tags, so v8
-/// remains valid until an operation carries a full-text definition.
+/// Lowest append-compatible format for operations a v8 reader can replay.
 pub(crate) const BASE_WAL_VERSION: u32 = 8;
 
 /// Current WAL format version.
@@ -84,7 +83,8 @@ pub(crate) const BASE_WAL_VERSION: u32 = 8;
 ///   image logged for an FK child whose `REFERENCES` clause a parent rename rewrote). v1-v7
 ///   `Update`/`Delete` entries decode without the rowids and replay by physical position, as
 ///   before.
-/// - v9 adds the full-text kind to index definitions and ALTER table images.
+/// - v9 adds the full-text index kind and requires schema-aware replay for operations on persistent
+///   tables outside main. A v8 reader replays a CREATE TABLE into its default schema.
 pub const WAL_VERSION: u32 = 9;
 
 /// Size of the WAL header in bytes

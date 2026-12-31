@@ -37,13 +37,13 @@ pub use format::{read_header, write_header};
 
 impl Database {
     fn write_snapshot<W: Write>(&self, writer: &mut W) -> Result<(), StorageError> {
-        // A v21 reader treats every table as a main table. Qualifying another
-        // schema under that header would silently change ownership on rollback.
+        // v21 resolves index owners as table references. It cannot distinguish
+        // a literal dot in a table name from a schema qualifier.
         let version = if self.persistable_fulltext_indexes().next().is_some()
-            || self.catalog.list_schemas().iter().any(|name| {
-                name != vibesql_catalog::DEFAULT_SCHEMA
-                    && !self.is_session_scoped_schema(name)
-                    && self.catalog.get_schema(name).is_some_and(|schema| schema.table_count() > 0)
+            || self.persistable_table_names().any(|name| {
+                name.split_once('.').is_some_and(|(schema, table)| {
+                    schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.')
+                })
             }) {
             format::VERSION
         } else {

@@ -213,6 +213,8 @@ pub fn find_recovery_point<R: Read + Seek>(reader: R) -> Result<RecoveryInfo, St
     let mut last_valid_position = WAL_HEADER_SIZE as u64;
     let mut last_lsn = None;
     let mut entry_count = 0;
+    let legacy_header = wal_reader.header().version == super::format::BASE_WAL_VERSION;
+    let mut needs_header_promotion = false;
 
     loop {
         match wal_reader.read_entry()? {
@@ -220,13 +222,15 @@ pub fn find_recovery_point<R: Read + Seek>(reader: R) -> Result<RecoveryInfo, St
                 last_valid_position = wal_reader.position();
                 last_lsn = Some(entry.lsn);
                 entry_count += 1;
+                needs_header_promotion =
+                    needs_header_promotion || (legacy_header && entry.op.requires_v9());
             }
             ReadResult::Eof => break,
             ReadResult::Corruption { position: _ } => break,
         }
     }
 
-    Ok(RecoveryInfo { last_valid_position, last_lsn, entry_count })
+    Ok(RecoveryInfo { last_valid_position, last_lsn, entry_count, needs_header_promotion })
 }
 
 /// Information about WAL recovery
@@ -238,6 +242,8 @@ pub struct RecoveryInfo {
     pub last_lsn: Option<Lsn>,
     /// Number of valid entries found
     pub entry_count: u64,
+    /// An older writer labeled schema-dependent frames as v8.
+    pub needs_header_promotion: bool,
 }
 
 #[cfg(test)]

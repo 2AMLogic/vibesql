@@ -252,7 +252,12 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
     let result = (|| {
         let temp_file = File::create(temp_path)
             .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
-        let mut wal_writer = WalWriter::create(BufWriter::new(temp_file))?;
+        let version = if entries.iter().any(|entry| entry.op.requires_v9()) {
+            WAL_VERSION
+        } else {
+            BASE_WAL_VERSION
+        };
+        let mut wal_writer = WalWriter::create_with_version(BufWriter::new(temp_file), version)?;
         for entry in entries {
             wal_writer.append(entry)?;
         }
@@ -272,10 +277,10 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
     result
 }
 
-/// Promote the live v8 log before the first full-text batch. Only the
+/// Promote the live v8 log before the first batch requiring v9. Only the
 /// version tag changes: stream the existing frames verbatim so memory is
 /// bounded and no acknowledged entry can be discarded as a torn tail.
-pub(super) fn promote_fulltext_wal(path: &Path) -> Result<bool, StorageError> {
+pub(super) fn promote_wal_to_v9(path: &Path) -> Result<bool, StorageError> {
     let io_error =
         |e: io::Error| StorageError::IoError(format!("Promoting {}: {e}", path.display()));
     let mut source = File::open(path).map_err(io_error)?;
@@ -306,7 +311,7 @@ pub(super) fn promote_fulltext_wal(path: &Path) -> Result<bool, StorageError> {
 }
 
 /// Upgrade pre-v8 layouts for append. A v8 file already carries all
-/// required trailers. The first full-text definition promotes it to v9.
+/// required trailers. Schema-dependent or full-text operations promote it to v9.
 ///
 /// Entries are decoded under the file's own (older) header version and
 /// re-serialized in the current layout, so nothing already logged is lost.
@@ -394,6 +399,8 @@ pub struct WalTailRepair {
     /// Number of bytes removed from the end of the file (0 when the WAL was
     /// already clean).
     pub discarded_bytes: u64,
+    /// A v8 header labels valid frames that require schema-aware replay.
+    pub needs_header_promotion: bool,
     /// Where the discarded bytes were preserved for forensics, if any were
     /// discarded.
     pub forensic_path: Option<PathBuf>,
@@ -447,26 +454,27 @@ pub fn repair_wal_tail(wal_path: &Path) -> Result<WalTailRepair, StorageError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(StorageError::IoError(format!("Failed to stat WAL: {}", e))),
     };
-    let clean = |valid_len, last_lsn| WalTailRepair {
+    let clean = |valid_len, last_lsn, needs_header_promotion| WalTailRepair {
+        needs_header_promotion,
         last_lsn,
         valid_len,
         discarded_bytes: 0,
         forensic_path: None,
     };
     if len == 0 {
-        return Ok(clean(0, None));
+        return Ok(clean(0, None, false));
     }
 
-    let (valid_len, last_lsn) = if len < WAL_HEADER_SIZE as u64 {
-        (0, None)
+    let (valid_len, last_lsn, needs_header_promotion) = if len < WAL_HEADER_SIZE as u64 {
+        (0, None, false)
     } else {
         let file = File::open(wal_path)
             .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
         let info = find_recovery_point(BufReader::new(file))?;
-        (info.last_valid_position, info.last_lsn)
+        (info.last_valid_position, info.last_lsn, info.needs_header_promotion)
     };
     if valid_len >= len {
-        return Ok(clean(len, last_lsn));
+        return Ok(clean(len, last_lsn, needs_header_promotion));
     }
 
     let forensic_path = preserve_wal_tail(wal_path, valid_len, last_lsn.unwrap_or(0))?;
@@ -497,6 +505,7 @@ pub fn repair_wal_tail(wal_path: &Path) -> Result<WalTailRepair, StorageError> {
     );
 
     Ok(WalTailRepair {
+        needs_header_promotion,
         last_lsn,
         valid_len,
         discarded_bytes: len - valid_len,
@@ -838,16 +847,16 @@ mod tests {
         let path = create_test_wal(dir.path(), 3);
         let before = fs::read(&path).unwrap();
         arm_fail_point(FailPoint::Rename, &path);
-        assert!(promote_fulltext_wal(&path).is_err());
+        assert!(promote_wal_to_v9(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
 
-        assert!(promote_fulltext_wal(&path).unwrap());
+        assert!(promote_wal_to_v9(&path).unwrap());
         let after = fs::read(&path).unwrap();
         assert_eq!(&after[WAL_HEADER_SIZE..], &before[WAL_HEADER_SIZE..]);
         let mut reader = WalReader::open(File::open(&path).unwrap()).unwrap();
         assert_eq!(reader.header().version, 9);
         assert_eq!(reader.read_all().unwrap().len(), 3);
-        assert!(!promote_fulltext_wal(&path).unwrap());
+        assert!(!promote_wal_to_v9(&path).unwrap());
     }
 
     #[test]

@@ -25,6 +25,12 @@ use vibesql_parser::{Keyword, Lexer, Token};
 
 use crate::{Database, SpatialIndexMetadata, StorageError};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DumpFormat {
+    Current,
+    Rollback,
+}
+
 impl Database {
     /// Save database state as SQL dump (human-readable, portable)
     ///
@@ -52,7 +58,7 @@ impl Database {
     /// db.save_sql_dump("database.sql").unwrap();
     /// ```
     pub fn save_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
-        self.save_dump(path.as_ref(), true)
+        self.save_dump(path.as_ref(), DumpFormat::Current)
     }
 
     /// Export a recovered database for the v21 binary's SQL dump loader.
@@ -60,12 +66,14 @@ impl Database {
     /// Recover the checkpoint and WAL with this binary first. Load the dump
     /// into a fresh database on the previous binary. It cannot create full-text
     /// indexes, so this export omits their definitions but keeps the indexed
-    /// columns and rows. Keep the original files for the definitions.
+    /// columns, text values and effective rowids. If all three rowid aliases
+    /// are shadowed and SQL cannot reproduce the rowids, the export fails
+    /// before replacing the destination. Keep the original files for the definitions.
     pub fn save_rollback_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
-        self.save_dump(path.as_ref(), false)
+        self.save_dump(path.as_ref(), DumpFormat::Rollback)
     }
 
-    fn save_dump(&self, path_ref: &Path, include_fulltext: bool) -> Result<(), StorageError> {
+    fn save_dump(&self, path_ref: &Path, format: DumpFormat) -> Result<(), StorageError> {
         // Create temp file in the same directory to ensure atomic rename works
         // (rename across filesystems would fail)
         let temp_path = {
@@ -80,7 +88,7 @@ impl Database {
         };
 
         // Write to temp file - clean up on error
-        let result = self.write_sql_dump_to_file(&temp_path, include_fulltext);
+        let result = self.write_sql_dump_to_file(&temp_path, format);
         if let Err(e) = &result {
             // Clean up temp file on error
             let _ = fs::remove_file(&temp_path);
@@ -98,11 +106,7 @@ impl Database {
     }
 
     /// Internal helper to write the SQL dump to a file
-    fn write_sql_dump_to_file(
-        &self,
-        path: &Path,
-        include_fulltext: bool,
-    ) -> Result<(), StorageError> {
+    fn write_sql_dump_to_file(&self, path: &Path, format: DumpFormat) -> Result<(), StorageError> {
         let file = File::create(path).map_err(|e| {
             StorageError::NotImplemented(format!("Failed to create temp file: {}", e))
         })?;
@@ -203,7 +207,7 @@ impl Database {
                 } else {
                     write_create_table_ddl(&mut writer, &quoted_output_name, schema)?;
                 }
-                write_table_data(&mut writer, table, schema, &quoted_output_name)?;
+                write_table_data(&mut writer, table, schema, &quoted_output_name, format)?;
 
                 writeln!(writer)
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -225,7 +229,7 @@ impl Database {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
-            let table_name = self.index_bare_table_name(&metadata.schema, &metadata.table_name);
+            let table_name = metadata.bare_table_name.as_str();
             let catalog_meta = vector.or_else(|| self.index_catalog_entry(metadata));
             // Preserve the main-schema index's captured SQL (#6734).
             let source = catalog_meta
@@ -332,7 +336,7 @@ impl Database {
         for meta in self.persistable_spatial_indexes() {
             write_spatial_index(&mut writer, meta, &meta.schema)?;
         }
-        if include_fulltext {
+        if format == DumpFormat::Current {
             for meta in self.persistable_fulltext_indexes() {
                 write_fulltext_index(&mut writer, meta, &meta.schema)?;
             }
@@ -831,7 +835,13 @@ impl Database {
             );
 
             write_create_table_ddl(&mut writer, &quoted_output_name, table_schema)?;
-            write_table_data(&mut writer, table, table_schema, &quoted_output_name)?;
+            write_table_data(
+                &mut writer,
+                table,
+                table_schema,
+                &quoted_output_name,
+                DumpFormat::Current,
+            )?;
             writeln!(writer)
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
@@ -862,7 +872,7 @@ impl Database {
                 continue;
             }
 
-            let table_name = self.index_bare_table_name(&metadata.schema, &metadata.table_name);
+            let table_name = metadata.bare_table_name.as_str();
             if let (Some(vector), [vibesql_ast::IndexColumn::Column { column_name, .. }]) =
                 (vector, metadata.columns.as_slice())
             {
@@ -1103,6 +1113,7 @@ fn write_table_data<W: Write>(
     table: &crate::Table,
     schema: &vibesql_catalog::TableSchema,
     quoted_output_name: &str,
+    format: DumpFormat,
 ) -> Result<(), StorageError> {
     if table.row_count() == 0 {
         return Ok(());
@@ -1119,29 +1130,60 @@ fn write_table_data<W: Write>(
         .map(|(i, _)| i)
         .collect();
 
-    // Build column list for INSERT only when generated columns are present.
-    let has_generated_columns = non_generated_indices.len() < schema.columns.len();
-    let column_list: String = if has_generated_columns {
-        let col_names: Vec<&str> =
-            non_generated_indices.iter().map(|&i| schema.columns[i].name.as_str()).collect();
-        format!(" ({})", col_names.join(", "))
+    // INTEGER PRIMARY KEY already stores the rowid in a declared column.
+    let needs_rowid = format == DumpFormat::Rollback
+        && !schema.without_rowid
+        && schema.rowid_alias_column.is_none();
+    let rowid_column = if needs_rowid {
+        ["rowid", "_rowid_", "oid"].into_iter().find(|name| schema.get_column_index(name).is_none())
+    } else {
+        None
+    };
+    let column_list = if rowid_column.is_some()
+        || non_generated_indices.len() < schema.columns.len()
+    {
+        let names: Vec<_> = rowid_column
+            .into_iter()
+            .map(str::to_owned)
+            .chain(non_generated_indices.iter().map(|&i| quote_identifier(&schema.columns[i].name)))
+            .collect();
+        format!(" ({})", names.join(", "))
     } else {
         String::new()
     };
 
-    for (_idx, row) in table.scan_live() {
+    for (ordinal, (position, row)) in table.scan_live().enumerate() {
         write!(writer, "INSERT INTO {}{} VALUES (", quoted_output_name, column_list)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
-        let mut first = true;
-        for &col_idx in &non_generated_indices {
-            if !first {
-                write!(writer, ", ")
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        if needs_rowid {
+            let rowid = crate::table::effective_rowid(schema, row, position);
+            if rowid_column.is_some() {
+                write!(writer, "{}", rowid as i64)
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+            } else if rowid != ordinal as u64 + 1 {
+                return Err(StorageError::Other(format!(
+                    "Cannot export rowid {} of {quoted_output_name}: all rowid aliases are shadowed",
+                    rowid as i64
+                )));
             }
-            first = false;
-            write!(writer, "{}", sql_value_to_literal(&row.values[col_idx]))
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+        for (n, &col_idx) in non_generated_indices.iter().enumerate() {
+            if n > 0 || rowid_column.is_some() {
+                write!(writer, ", ").map_err(|e| StorageError::IoError(e.to_string()))?;
+            }
+            let value = &row.values[col_idx];
+            let literal = match (format, value) {
+                // The previous loader strips line breaks even inside quoted literals.
+                (
+                    DumpFormat::Rollback,
+                    vibesql_types::SqlValue::Varchar(s) | vibesql_types::SqlValue::Character(s),
+                ) => {
+                    format!("CAST({} AS TEXT)", sql_blob_literal(s.bytes()))
+                }
+                _ => sql_value_to_literal(value),
+            };
+            write!(writer, "{literal}").map_err(|e| StorageError::IoError(e.to_string()))?;
         }
         writeln!(writer, ");")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;

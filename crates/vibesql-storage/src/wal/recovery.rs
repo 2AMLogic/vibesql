@@ -1687,7 +1687,7 @@ fn replay_table_index_images(
             })
     };
     for meta in db.iter_index_metadata() {
-        let table = db.index_bare_table_name(&meta.schema, &meta.table_name);
+        let table = meta.bare_table_name.as_str();
         if supersedes(&meta.index_name, &meta.schema, table) {
             note(&meta.index_name, &meta.schema, table);
         }
@@ -1696,7 +1696,7 @@ fn replay_table_index_images(
         note(&meta.index_name, &meta.schema, &meta.table_name);
     }
     for meta in db.catalog.list_all_indexes() {
-        let table = db.index_bare_table_name(&meta.schema, &meta.table_name);
+        let table = meta.table_name.as_str();
         if supersedes(&meta.name, &meta.schema, table) {
             note(&meta.name, &meta.schema, table);
         }
