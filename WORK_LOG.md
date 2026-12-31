@@ -6,8 +6,45 @@ The Loom Guide records merged pull requests and closed issues by date, newest fi
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #7042**: Preserve AUTOINCREMENT counters when reopening SQL snapshots
+- **Issue #7038** (closed): WAL-disabled SQL snapshots fail to reopen a fresh AUTOINCREMENT table
+
 ### 2026-12-30
 
+- **PR #7045**: Share physical table lookup across B-tree, IVFFlat and HNSW index builds
+- **PR #7037**: chore: remove the unused SQLLogicTest punchlist generator
+- **PR #7041**: refactor(storage): share vector distance functions between HNSW and IVFFlat
+- **PR #7039**: test(executor): accept any bucket subset in the volatile DISTINCT ORDER BY test
+- **PR #7031**: fix(scripts): read JSON from the CLI in the TCL website export
+- **PR #7028**: fix(tcl): record native worker setup failures in both job modes
+- **PR #7025**: Remove three unreachable Rust modules and retain storage debug tests
+- **PR #7030**: Remove unused executor users fixture
+- **PR #7033**: perf(tcl): read the compatibility headline counts in one query
+- **PR #7032**: refactor(tcltest): share the results detail schema between creation and migration
+- **PR #7027**: chore(web-demo): remove unreachable modules and help-* strings (#6998)
+- **PR #7026**: Share standalone Tcl setup checks for execsql and db eval
+- **PR #7023**: refactor(tcl): reuse _counts_from_details when reconciling shim trailer totals
+- **PR #7024**: ci(tcl): publish regression checker output in the job summary
+- **PR #7022**: Remove unused bulk setup handling from the static TCL runner
+- **PR #7021**: Release processed native TCL test results
+- **Issue #6951** (closed): Share physical table lookup across B-tree, IVFFlat and HNSW index creation
+- **Issue #7018** (closed): Remove the uncalled scripts/generate_punchlist.py, which cannot read the default results database
+- **Issue #6956** (closed): Share distance calculations between HNSW and IVFFlat while preserving L2 training
+- **Issue #7035** (closed): Flaky test: distinct_volatile_alias_order_by_is_evaluated_once requires every random bucket to be drawn
+- **Issue #6948** (closed): Remove terminal-table scraping from the TCL website export
+- **Issue #7005** (closed): Use one error handler for native TCL workers
+- **Issue #7016** (closed): Delete three Rust source files that no crate compiles (storage src/tests/mod.rs, executor order_by.rs and grant_tests/mod.rs, ~580 lines)
+- **Issue #7013** (closed): Remove unused setup_users_table_with_active fixture from executor src/tests/common.rs
+- **Issue #6944** (closed): Read the TCL compatibility headline counts in one query
+- **Issue #7004** (closed): Share the TCL results schema between database creation and migration
+- **Issue #6998** (closed): Remove unreachable web-demo modules (HelpModal, LoadingProgress, InteractiveExample and others, ~1,200 lines)
+- **Issue #6947** (closed): Use one eligibility check for standalone execsql and db eval blocks in tcl_parser.py
+- **Issue #7019** (closed): Reuse _counts_from_details when reconciling shim trailer totals
+- **Issue #6958** (closed): Use the regression checker output in the SQLite TCL job summary
+- **Issue #6946** (closed): Remove the unused bulk setup path from the static TCL runner
+- **Issue #6949** (closed): Release processed native TCL results after each batch
 - **PR #7014**: fix: attached autoindexes, partial CREATE TABLE and namesake collisions (#6968)
 - **PR #7012**: fix(executor): resolve columns from schema-qualified tables
 - **PR #7011**: fix: keep the main. qualifier in trigger targets, renames and sqlite_master
