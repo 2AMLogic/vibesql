@@ -435,3 +435,38 @@ fn drop_column_checks_the_temp_trigger_against_main_only() {
     run_all(&mut db, &["ALTER TABLE temp.t DROP COLUMN b", "INSERT INTO main.t VALUES (1, 2)"]);
     assert_eq!(query(&db, "SELECT v FROM log"), ["2"]);
 }
+
+#[test]
+fn drop_column_resolves_bare_table_in_temp_trigger_body() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE main.t(a, b)",
+            "CREATE TEMP TABLE t(c, b)",
+            "CREATE TABLE log(v)",
+            "INSERT INTO temp.t VALUES (0, 42)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t \
+             BEGIN INSERT INTO log SELECT b FROM t; END",
+            "ALTER TABLE main.t DROP COLUMN b",
+            "INSERT INTO main.t VALUES (1)",
+        ],
+    );
+    assert_eq!(query(&db, "SELECT v FROM log"), ["42"]);
+}
+
+#[test]
+fn drop_column_rejects_bare_reference_to_altered_table_without_shadow() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE main.t(a, b)",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t \
+             BEGIN INSERT INTO log SELECT b FROM t; END",
+        ],
+    );
+    let err = try_exec(&mut db, "ALTER TABLE main.t DROP COLUMN b").unwrap_err();
+    assert!(err.contains("error in trigger tm after drop column: no such column: b"), "{err}");
+}

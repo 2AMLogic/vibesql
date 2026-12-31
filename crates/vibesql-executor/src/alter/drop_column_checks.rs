@@ -536,16 +536,24 @@ impl<'a> DropSimulation<'a> {
         }
         if let Some(schema) = self.db.catalog.get_table(name) {
             let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-            // A qualified reference into another schema is a different table.
-            let other_schema = name.contains('.')
-                && self.db.catalog.resolve_table_schema_name(name) != self.altered_schema;
+            // Even a bare FROM name can resolve to a namesake in another schema.
+            let is_altered_table = |altered: &str| {
+                schema.name.eq_ignore_ascii_case(altered)
+                    && self
+                        .db
+                        .catalog
+                        .resolve_table_schema_name(name)
+                        .as_deref()
+                        .zip(self.altered_schema.as_deref())
+                        .is_some_and(|(resolved, owner)| resolved.eq_ignore_ascii_case(owner))
+            };
             if let Some((altered, dropped_col)) = &self.dropped {
-                if !other_schema && schema.name.eq_ignore_ascii_case(altered) {
+                if is_altered_table(altered) {
                     cols.retain(|c| !c.eq_ignore_ascii_case(dropped_col));
                 }
             }
             if let Some((altered, old_col, new_col)) = &self.renamed {
-                if !other_schema && schema.name.eq_ignore_ascii_case(altered) {
+                if is_altered_table(altered) {
                     for c in cols.iter_mut() {
                         if c.eq_ignore_ascii_case(old_col) {
                             *c = (*new_col).to_string();
