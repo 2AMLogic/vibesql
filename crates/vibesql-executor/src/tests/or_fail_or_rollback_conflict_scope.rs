@@ -24,6 +24,10 @@ fn exec(db: &mut Database, sql: &str) -> Result<String, String> {
         Statement::CreateTable(s) => {
             crate::CreateTableExecutor::execute(&s, db).map_err(|e| e.to_string())
         }
+        Statement::CreateTrigger(s) => {
+            crate::TriggerExecutor::create_trigger_with_sql(db, &s, Some(sql))
+                .map_err(|e| e.to_string())
+        }
         Statement::Insert(s) => crate::InsertExecutor::execute(db, &s)
             .map(|count| format!("{} row(s) inserted", count))
             .map_err(|e| e.to_string()),
@@ -214,6 +218,83 @@ fn insert_or_fail_rolls_back_prefix_with_deferred_foreign_key_violation() {
     assert!(err.contains("FOREIGN KEY"), "{err}");
     assert!(!db.in_transaction());
     assert!(query_all(&db, "SELECT id FROM c").is_empty());
+}
+
+#[test]
+fn implicit_insert_conflict_scope_checks_foreign_keys() {
+    let unique = "UNIQUE constraint failed";
+    let foreign_key = "FOREIGN KEY constraint";
+    let deferred = "DEFERRABLE INITIALLY DEFERRED";
+    let original: &[i64] = &[10];
+    for (algorithm, invalid_prefix_error, retained) in [
+        ("FAIL", foreign_key, &[10, 20][..]),
+        ("ABORT", unique, original),
+        ("ROLLBACK", unique, original),
+    ] {
+        for (timing, values, expected_error, expected_ids) in [
+            // A duplicate in the second row stops the insert before the third
+            // row can queue a deferred violation.
+            (deferred, "(20,1), (10,1), (30,99)", unique, retained),
+            // If the first row was invalid, only FAIL reaches implicit commit
+            // with that row still present.
+            (deferred, "(20,99), (10,1), (30,1)", invalid_prefix_error, original),
+            // A foreign key violation in the second row discards the whole
+            // statement regardless of the clause or when the FK is checked.
+            (deferred, "(20,1), (30,99), (40,1)", foreign_key, original),
+            ("", "(20,1), (30,99), (40,1)", foreign_key, original),
+        ] {
+            let child = format!(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) {timing})"
+            );
+            let setup = [
+                "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+                child.as_str(),
+                "CREATE TABLE audit(id INTEGER)",
+                // A trigger forces even OR ABORT through the implicit scope
+                // wrapper, and its side effects must follow the same scope.
+                "CREATE TRIGGER log_insert AFTER INSERT ON c
+                 BEGIN INSERT INTO audit VALUES (NEW.id); END",
+                "INSERT INTO p VALUES (1)",
+                "INSERT INTO c VALUES (10,1)",
+            ];
+            let insert = format!("INSERT OR {algorithm} INTO c VALUES {values}");
+
+            let mut db = Database::new();
+            db.set_foreign_keys_enabled(true);
+            for stmt in setup {
+                exec(&mut db, stmt).unwrap();
+            }
+            let err = exec(&mut db, &insert).unwrap_err();
+            assert!(err.contains(expected_error), "{insert} ({timing}): {err}");
+            assert!(!db.in_transaction(), "{insert} ({timing})");
+            let expected: Vec<_> = expected_ids.iter().copied().map(SqlValue::Integer).collect();
+            for query in ["SELECT id FROM c ORDER BY id", "SELECT id FROM audit ORDER BY id"] {
+                assert_eq!(query_all(&db, query), expected, "{insert} ({timing}): {query}");
+            }
+            exec(&mut db, "INSERT INTO c VALUES (50,1)").unwrap();
+
+            #[cfg(feature = "sqlite")]
+            {
+                let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+                sqlite.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+                for stmt in setup {
+                    sqlite.execute_batch(stmt).unwrap();
+                }
+                let err = sqlite.execute_batch(&insert).unwrap_err().to_string();
+                assert!(err.contains(expected_error), "SQLite {insert} ({timing}): {err}");
+                assert!(sqlite.is_autocommit(), "SQLite {insert} ({timing})");
+                for query in ["SELECT id FROM c ORDER BY id", "SELECT id FROM audit ORDER BY id"] {
+                    let mut statement = sqlite.prepare(query).unwrap();
+                    let ids: Vec<i64> = statement
+                        .query_map([], |row| row.get(0))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    assert_eq!(ids, expected_ids, "SQLite {insert} ({timing}): {query}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

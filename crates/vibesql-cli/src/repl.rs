@@ -155,6 +155,11 @@ impl Repl {
         // loudly and the process must exit non-zero.
         if self.has_modifications {
             if let Some(ref path) = self.database_path {
+                // Closing the session discards any uncommitted changes. Roll
+                // them back before retrying saves of earlier committed writes.
+                if self.executor.in_transaction() {
+                    self.executor.execute("ROLLBACK")?;
+                }
                 if let Err(e) = self.executor.save_database(path) {
                     crate::util::report_save_failure(path, self.executor.wal_active(), &e);
                     self.print_goodbye();

@@ -8,7 +8,12 @@
 // that sets `wal = false`. The WAL crash-recovery path has its own coverage in
 // `wal_recovery_test.rs`.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use tempfile::TempDir;
 
@@ -56,6 +61,105 @@ fn snapshot_error(home: &TempDir, db: &Path, sql: &str, expected: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{sql} unexpectedly succeeded");
     assert!(stderr.contains(expected), "{sql}: {stderr}");
+}
+
+fn run_snapshot_input(command: &mut Command, input: &str) -> String {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.is_empty(), "{input}: {stdout}\n{stderr}");
+    stdout
+}
+
+fn assert_snapshot_save_decisions(run: impl Fn(&TempDir, &Path, &str) -> String) {
+    for primary_key in ["INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT"] {
+        let home = snapshot_home();
+        let db = home.path().join("save_decisions.vbsql");
+        let run = |input: &str| run(&home, &db, input);
+        let reopen = |query| snapshot_sql(&home, &db, query);
+        let rows = || reopen("SELECT id, value FROM t ORDER BY id");
+
+        // Close after each write so a later statement cannot accidentally save it.
+        run(&format!("CREATE TABLE t(id {primary_key}, value TEXT);\n"));
+        assert!(rows().is_empty());
+        run("WITH src AS (SELECT 1 AS [a--b]) INSERT INTO t SELECT *, 'inserted' FROM src;\n");
+        assert_eq!(rows(), [["1", "inserted"]]);
+        run("UPDATE t SET value = 'updated' WHERE id = 1;\n");
+        assert_eq!(rows(), [["1", "updated"]]);
+        run("REPLACE INTO t VALUES (1, 'replaced');\n");
+        assert_eq!(rows(), [["1", "replaced"]]);
+        run("INSERT INTO t VALUES (1, 'upserted') ON CONFLICT(id) DO UPDATE SET value = excluded.value;\n");
+        assert_eq!(rows(), [["1", "upserted"]]);
+        run("DELETE FROM t WHERE id = 1;\n");
+        assert!(rows().is_empty());
+
+        run("ALTER TABLE t ADD COLUMN flag INTEGER DEFAULT 7;\n");
+        assert!(reopen("SELECT flag FROM t").is_empty());
+        run("BEGIN;\nINSERT INTO t(id, value) VALUES (2, 'pending');\n\
+             UPDATE t SET value = 'committed' WHERE id = 2;\n/* transaction end */ COMMIT;\n");
+        assert_eq!(reopen("SELECT id, value, flag FROM t"), [["2", "committed", "7"]]);
+        run("BEGIN;\nDELETE FROM t WHERE id = 2;\nROLLBACK;\n");
+        assert_eq!(rows(), [["2", "committed"]]);
+        let pending = run("BEGIN;\nDELETE FROM t WHERE id = 2;\nSELECT COUNT(*) FROM t;\n");
+        assert!(pending.contains("0\x1e"), "{primary_key}: {pending}");
+        assert_eq!(rows(), [["2", "committed"]], "{primary_key}: closed before COMMIT");
+
+        // A rewrite removes this comment even when the table data is identical.
+        let marked = format!("-- Read-only sentinel\n{}", fs::read_to_string(&db).unwrap());
+        fs::write(&db, &marked).unwrap();
+        let selected = run("WITH words AS (SELECT ' INSERT ' AS word) SELECT 21 * 2 FROM words;\n");
+        assert!(selected.contains("42\x1e"), "{primary_key}: {selected}");
+        assert_eq!(fs::read_to_string(&db).unwrap(), marked, "{primary_key}: SELECT rewrote dump");
+
+        run("TRUNCATE TABLE t;\n");
+        assert!(rows().is_empty());
+        run("DROP TABLE t;\n");
+        snapshot_error(&home, &db, "SELECT * FROM t", "Table 't' not found");
+    }
+}
+
+#[test]
+fn script_saves_only_writes_and_transaction_boundaries() {
+    assert_snapshot_save_decisions(|home, db, input| {
+        let mut command = Command::new(vibesql_binary());
+        command.arg("--database").arg(db).args(["--stdin", "--format", "raw"]);
+        run_snapshot_input(command.env("HOME", home.path()), input)
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn repl_saves_only_writes_and_transaction_boundaries() {
+    assert_snapshot_save_decisions(|home, db, input| {
+        // Use util-linux's script to give the CLI a terminal so it enters the REPL.
+        let mut command = Command::new("script");
+        command
+            .args([
+                "--quiet",
+                "--return",
+                "--echo",
+                "never",
+                "--command",
+                "exec \"$VIBESQL_TEST_BIN\" --database \"$VIBESQL_TEST_DB\" --format raw",
+                "/dev/null",
+            ])
+            .env("HOME", home.path())
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "dumb")
+            .env("VIBESQL_TEST_BIN", vibesql_binary())
+            .env("VIBESQL_TEST_DB", db);
+        let transcript = run_snapshot_input(&mut command, &format!("{input}\\quit\n"));
+        assert!(transcript.contains("vibesql> "), "{transcript}");
+        assert!(!transcript.contains("Error:"), "{input}: {transcript}");
+        transcript
+    });
 }
 
 #[test]
