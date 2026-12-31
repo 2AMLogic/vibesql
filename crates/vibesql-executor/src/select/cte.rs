@@ -5,7 +5,18 @@ use std::{
     sync::Arc,
 };
 
-use crate::errors::ExecutorError;
+use crate::{
+    errors::ExecutorError,
+    information_schema::{get_information_schema_table_schema, parse_qualified_name},
+    pragma_compile_options::{
+        get_pragma_compile_options_table_schema, is_pragma_compile_options_table,
+    },
+    sqlite_schema::{
+        get_sqlite_schema_table_schema, is_sqlite_temp_schema_table,
+        resolve_sqlite_schema_query_scope,
+    },
+    sqlite_stat::{get_sqlite_stat1_table_schema, is_sqlite_stat_table},
+};
 
 /// CTE result: (schema, shared rows)
 ///
@@ -1209,6 +1220,37 @@ fn expand_wildcard_names(
     }
 }
 
+/// The column shape and owning schema of a system table that is synthesized at
+/// scan time and so has no catalog entry. Mirrors the precedence in
+/// `scan::table::execute_table_scan`.
+fn virtual_table_source(
+    name: &str,
+    database: &vibesql_storage::Database,
+) -> Option<(vibesql_catalog::TableSchema, String)> {
+    let main = || vibesql_catalog::DEFAULT_SCHEMA.to_string();
+    if let Some(owner) = resolve_sqlite_schema_query_scope(&database.catalog, name) {
+        return Some((get_sqlite_schema_table_schema(), owner));
+    }
+    if is_sqlite_temp_schema_table(name) {
+        return Some((get_sqlite_schema_table_schema(), "temp".to_string()));
+    }
+    if is_pragma_compile_options_table(name)
+        && database.get_table(name).is_none()
+        && database.catalog.get_view(name).is_none()
+    {
+        return Some((get_pragma_compile_options_table_schema(), main()));
+    }
+    if is_sqlite_stat_table(name) {
+        return Some((get_sqlite_stat1_table_schema(), main()));
+    }
+    let (schema, table) = parse_qualified_name(name);
+    if schema.eq_ignore_ascii_case("information_schema") {
+        return get_information_schema_table_schema(table)
+            .map(|columns| (columns, schema.to_string()));
+    }
+    None
+}
+
 /// Resolve the sources of a FROM clause to their column names for wildcard
 /// expansion. Mirrors the traversal in
 /// `evaluator::combined::subqueries::schema_utils::count_columns_in_from_clause`
@@ -1230,6 +1272,9 @@ pub(super) fn collect_from_sources(
                     prior_ctes.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
                 }) {
                 (schema.columns.iter().map(|c| c.name.clone()).collect(), None, None)
+            } else if let Some((schema, owner)) = virtual_table_source(name, database) {
+                let rowid_index = Some(schema.columns.len());
+                (schema.columns.into_iter().map(|c| c.name).collect(), Some(owner), rowid_index)
             } else if let Some(table) = database.get_table(name) {
                 let schema = &table.schema;
                 let rowid_index = (!schema.without_rowid && !schema.is_view)

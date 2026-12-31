@@ -211,3 +211,31 @@ fn compound_order_by_resolves_aliased_join_columns() {
     let rows = exec(&mut db, "SELECT * FROM v").unwrap();
     assert_eq!(rows.iter().map(|row| row.values[0].to_string()).collect::<Vec<_>>(), ["2", "3"]);
 }
+
+#[test]
+fn compound_order_by_resolves_qualified_schema_table_columns() {
+    let mut db = setup(&["CREATE TABLE a(b)", "CREATE TABLE t(c)"]);
+    let bodies = [
+        "SELECT m.name FROM sqlite_master m UNION SELECT 'x' ORDER BY name",
+        "SELECT sqlite_master.name FROM sqlite_master UNION SELECT 'x' ORDER BY name",
+        "SELECT m.name FROM sqlite_schema m UNION ALL SELECT 'x' ORDER BY name",
+        "SELECT m.name FROM main.sqlite_master m UNION SELECT 'x' ORDER BY m.name",
+        "SELECT m.rowid, m.name FROM sqlite_master m UNION SELECT 9, 'x' ORDER BY rowid",
+    ];
+    for sql in bodies {
+        exec(&mut db, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows = exec(&mut db, bodies[0]).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.values[0].to_string()).collect::<Vec<_>>(),
+        ["a", "t", "x"]
+    );
+    let rows =
+        exec(&mut db, "SELECT * FROM sqlite_temp_master UNION SELECT 1,'x',2,3,4 ORDER BY name");
+    assert_eq!(rows.unwrap().len(), 1);
+
+    // The ALTER-time view check binds the same sources.
+    exec(&mut db, &format!("CREATE VIEW v AS {}", bodies[0])).unwrap();
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    exec(&mut db, "SELECT * FROM v").unwrap();
+}
