@@ -365,6 +365,80 @@ fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
 }
 
 #[test]
+fn rollback_export_preserves_non_main_autoincrement_high_water_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE archive.docs(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)");
+    db.create_fulltext_index("search", "archive.docs", &["body"]).unwrap();
+    ok(&mut db, "INSERT INTO archive.docs VALUES (1, 'green'), (99, 'pear')");
+    db.sync_persistence().unwrap();
+    let lsn = db.persistence_next_lsn().unwrap() - 1;
+    CheckpointWriter::new(path.join("checkpoints"))
+        .unwrap()
+        .create_checkpoint(lsn, &db.to_uncompressed_bytes().unwrap(), 1)
+        .unwrap();
+    db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+    ok(&mut db, "DELETE FROM archive.docs WHERE id = 99");
+
+    let mut recovered = reopen(&db, path);
+    let dump = path.join("rollback.sql");
+    recovered.save_rollback_sql_dump(&dump).unwrap();
+    let mut rolled_back = load_sql_dump(&dump).unwrap();
+    for db in [&mut recovered, &mut rolled_back] {
+        assert!(db.get_table("archive.docs").unwrap().schema.is_autoincrement);
+        ok(db, "INSERT INTO archive.docs(body) VALUES ('ripe')");
+        let table = db.get_table("archive.docs").unwrap();
+        let ids = table.scan_live().map(|(_, row)| row.values[0].clone()).collect::<Vec<_>>();
+        assert_eq!(ids, [SqlValue::Integer(1), SqlValue::Integer(100)]);
+    }
+}
+
+#[test]
+fn rollback_export_rejects_ddl_that_the_previous_splitter_would_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = dir.path().join("rollback.sql");
+    std::fs::write(&dump, "previous dump").unwrap();
+    for (owner, default) in
+        [("main", "green\npear"), ("archive", "green\r\npear"), ("main", "pear \\")]
+    {
+        let mut db = Database::new();
+        ok(&mut db, "CREATE SCHEMA archive");
+        let sql = format!("CREATE TABLE {owner}.docs(body TEXT DEFAULT '{default}')");
+        let Statement::CreateTable(stmt) = Parser::parse_sql(&sql).unwrap() else {
+            panic!("expected CREATE TABLE");
+        };
+        CreateTableExecutor::execute_with_source(&stmt, &mut db, Some(&sql)).unwrap();
+        db.create_fulltext_index("search", &format!("{owner}.docs"), &["body"]).unwrap();
+        let error = db.save_rollback_sql_dump(&dump).unwrap_err().to_string();
+        assert!(error.contains("rollback DDL"), "{error}");
+        assert_eq!(std::fs::read_to_string(&dump).unwrap(), "previous dump");
+
+        let current = dir.path().join("current.sql");
+        db.save_sql_dump(&current).unwrap();
+        let mut loaded = load_sql_dump(&current).unwrap();
+        ok(&mut loaded, &format!("INSERT INTO {owner}.docs DEFAULT VALUES"));
+        let table = loaded.get_table(&format!("{owner}.docs")).unwrap();
+        assert_eq!(table.get_row(0).unwrap().values[0], SqlValue::Varchar(default.into()));
+    }
+
+    let mut db = Database::new();
+    let sql = r"CREATE TABLE notes(body TEXT DEFAULT 'C:\folder\\')";
+    let Statement::CreateTable(stmt) = Parser::parse_sql(sql).unwrap() else {
+        panic!("expected CREATE TABLE");
+    };
+    CreateTableExecutor::execute_with_source(&stmt, &mut db, Some(sql)).unwrap();
+    db.save_rollback_sql_dump(&dump).unwrap();
+    let mut loaded = load_sql_dump(&dump).unwrap();
+    ok(&mut loaded, "INSERT INTO notes DEFAULT VALUES");
+    assert_eq!(
+        loaded.get_table("notes").unwrap().get_row(0).unwrap().values[0],
+        SqlValue::Varchar(r"C:\folder\\".into())
+    );
+}
+
+#[test]
 fn rollback_export_respects_declared_and_shadowed_rowid_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let dump = dir.path().join("rollback.sql");
@@ -536,6 +610,47 @@ fn committed_full_table_clears_are_logged() {
         let loaded = reopen(&db, dir.path());
         assert_eq!(loaded.get_table("docs").unwrap().scan_live().count(), 0, "{statement}");
         assert_index(&loaded, "main", "Search", "docs", &["body"]);
+    }
+}
+
+#[test]
+fn rejected_empty_wal_image_leaves_rows_and_indexes_intact() {
+    for statement in ["DELETE FROM docs", "TRUNCATE TABLE docs"] {
+        for in_transaction in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = logged_db(dir.path());
+            ok(&mut db, "CREATE TABLE docs(id INTEGER, body TEXT)");
+            ok(&mut db, "CREATE INDEX by_id ON docs(id)");
+            db.create_fulltext_index("search", "docs", &["body"]).unwrap();
+            ok(&mut db, "INSERT INTO docs VALUES (1, 'pear')");
+            if in_transaction {
+                ok(&mut db, "BEGIN");
+                ok(&mut db, "INSERT INTO docs VALUES (2, 'pear')");
+            }
+            let count = if in_transaction { 2 } else { 1 };
+            assert_eq!(db.lookup_fulltext_index("search").unwrap().index().doc_freq("pear"), count);
+            db.set_wal_image_size_limit_for_testing(1);
+            let error = super::run(&mut db, statement).unwrap_err();
+            assert!(error.contains("cannot log the change"), "{statement}: {error}");
+
+            let assert_unchanged = |db: &Database| {
+                let table = db.get_table("docs").unwrap();
+                assert_eq!(table.row_count(), count, "{statement}");
+                let Some(IndexData::InMemory { data }) = db.get_index_data("by_id") else {
+                    panic!("missing B-tree body");
+                };
+                assert_eq!(data.len(), count);
+                assert_eq!(
+                    db.lookup_fulltext_index("search").unwrap().index().doc_freq("pear"),
+                    count
+                );
+            };
+            assert_unchanged(&db);
+            if in_transaction {
+                ok(&mut db, "COMMIT");
+            }
+            assert_unchanged(&reopen(&db, dir.path()));
+        }
     }
 }
 
@@ -761,19 +876,54 @@ fn snapshots_keep_clob_and_multiline_text() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::new();
     ok(&mut db, "CREATE TABLE docs(body CLOB)");
-    let body = "green\npear\r\n\n-- not a comment\r\ntail \\";
+    let body = "green\npear\r\n\n-- not a comment\r\nquoted \\' tail \\";
     ok(&mut db, "CREATE TABLE notes(body TEXT)");
     ok(&mut db, "INSERT INTO docs VALUES ('pear')");
-    ok(&mut db, "INSERT INTO notes VALUES ('green\npear\r\n\n-- not a comment\r\ntail')");
+    ok(&mut db, &format!("INSERT INTO notes VALUES ('{}')", body.replace('\'', "''")));
     db.create_fulltext_index("Search", "docs", &["body"]).unwrap();
     db.create_fulltext_index("two\n\n--lines", "notes", &["body"]).unwrap();
 
-    let expected = body.trim_end_matches(" \\");
     for loaded in snapshots(&db, dir.path()) {
         assert_index(&loaded, "main", "Search", "docs", &["body"]);
         assert_index(&loaded, "main", "two\n\n--lines", "notes", &["body"]);
         let notes = loaded.get_table("notes").unwrap();
         let (_, row) = notes.scan_live().next().unwrap();
-        assert_eq!(row.values[0], SqlValue::Varchar(expected.into()));
+        assert_eq!(row.values[0], SqlValue::Varchar(body.into()));
     }
+}
+
+#[test]
+fn json_snapshots_preserve_blob_values_and_pre_export_postings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::new();
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES (X'70656172'), ('pear'), ('x''1234'''), (X'1234'), (X''), (X'FF80')");
+    db.create_fulltext_index("search", "docs", &["body"]).unwrap();
+    let before = db.lookup_fulltext_index("search").unwrap();
+    assert_eq!(before.index().doc_freq("70656172"), 0);
+    assert_eq!(before.index().doc_freq("pear"), 1);
+    assert_eq!(before.index().doc_freq("1234"), 1);
+    let json = dir.path().join("db.json");
+    db.save_json(&json).unwrap();
+    let loaded = Database::load_json(&json).unwrap();
+    let rows = |db: &Database| {
+        db.get_table("docs")
+            .unwrap()
+            .scan_live()
+            .map(|(_, row)| row.values[0].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&loaded), rows(&db));
+    assert_eq!(rows(&loaded)[0], SqlValue::Blob(b"pear".to_vec()));
+    let after = loaded.lookup_fulltext_index("search").unwrap();
+    assert_eq!(**after.index(), **before.index());
+    assert_eq!(after.index().doc_freq("70656172"), 0);
+
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    let value = &mut document["tables"][0]["rows"][0]["body"];
+    assert_eq!(*value, serde_json::json!({ "blob": "70656172" }));
+    *value = serde_json::json!({ "blob": "7Q" });
+    std::fs::write(&json, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(Database::load_json(&json).unwrap_err().to_string().contains("Invalid JSON blob"));
 }

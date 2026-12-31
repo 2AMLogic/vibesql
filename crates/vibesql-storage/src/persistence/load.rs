@@ -84,8 +84,7 @@ pub fn read_sql_dump<P: AsRef<Path>>(path: P) -> Result<String, StorageError> {
 /// another (issue #5634).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quote {
-    /// `'…'` string literal. Escapes an embedded quote by doubling (`''`); also
-    /// honors the legacy `\'` backslash escape.
+    /// `'…'` string literal. Escapes an embedded quote by doubling (`''`).
     Single,
     /// `"…"` quoted identifier. Escapes an embedded quote by doubling (`""`).
     Double,
@@ -114,8 +113,7 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
     // The kind of quote we are currently inside, if any. SQLite has three
     // distinct quoting contexts that nest independently — a delimiter for one
     // context is ordinary text inside another:
-    //   - `Quote::Single` (`'…'`): a string literal. Only `''` escapes; the legacy `\'` escape is
-    //     also honored here (see the `\\` arm below).
+    //   - `Quote::Single` (`'…'`): a string literal. Only `''` escapes, just as in the lexer.
     //   - `Quote::Double` (`"…"`): a quoted identifier. Only `""` escapes.
     //   - `Quote::Bracket` (`[…]`): a quoted identifier. Has no escape; the first `]` closes it.
     // Tracking these separately is what lets a `'` inside a `"…"`/`[…]`
@@ -125,7 +123,6 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
     // splitting and the dump fails to reload with `near "CREATE": syntax error`
     // (issue #5634).
     let mut quote: Option<Quote> = None;
-    let mut escape_next = false;
     // BEGIN/END nesting depth. While > 0, semicolons inside the trigger body do
     // not terminate the outer statement.
     let mut begin_depth: u32 = 0;
@@ -153,13 +150,6 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
         let mut i = 0;
         while i < chars.len() {
             let ch = chars[i];
-
-            if escape_next {
-                current_statement.push(ch);
-                escape_next = false;
-                i += 1;
-                continue;
-            }
 
             // Check for inline comment (-- outside of any quoted context)
             if quote.is_none() && ch == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
@@ -206,11 +196,6 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
             }
 
             match ch {
-                // Legacy backslash escape inside a `'…'` string literal only.
-                '\\' if quote == Some(Quote::Single) => {
-                    current_statement.push(ch);
-                    escape_next = true;
-                }
                 // Open a quoted context. Each kind is tracked separately so a
                 // delimiter for one kind is literal text inside another.
                 '\'' if quote.is_none() => {
@@ -276,7 +261,6 @@ pub fn parse_sql_statements(content: &str) -> Result<Vec<String>, StorageError> 
             current_statement.pop();
         }
         current_statement.push('\n');
-        escape_next = false;
     }
 
     // Handle any remaining statement

@@ -232,6 +232,35 @@ impl Database {
         self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
     }
 
+    /// Clear a table and its indexes, logging an empty replacement image first.
+    ///
+    /// The image contains the unchanged schema and index definitions but no
+    /// rows. Validate and enqueue it before changing the live table so an
+    /// image-size, serialization, or WAL enqueue error leaves the rows and
+    /// their indexes intact.
+    pub fn clear_table_rows(&mut self, table_name: &str) -> Result<usize, StorageError> {
+        let key = self
+            .resolve_table_key_for_write(table_name)
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
+        let row_count = self.tables.get(&key).expect("resolved table key").row_count();
+        if row_count > 0 {
+            if let Some(mut op) = self.build_wal_table_image(&key, false)? {
+                let WalOp::ReplaceTable { rows, .. } = &mut op else {
+                    unreachable!("a table image is a ReplaceTable operation");
+                };
+                *rows = Some(Vec::new());
+                wal_op_fits(&op, self.wal_image_size_limit)?;
+                self.persistence_engine.as_ref().expect("logged table image").send(op)?;
+            }
+        }
+        self.get_table_mut(&key).expect("resolved table key").clear();
+        self.rebuild_indexes(&key);
+        if row_count > 0 {
+            self.invalidate_columnar_cache(&key);
+        }
+        Ok(row_count)
+    }
+
     /// Lower the size limit on ALTER table images, so tests can reach the
     /// "image too large to log" paths without a 4 GiB table.
     #[doc(hidden)]

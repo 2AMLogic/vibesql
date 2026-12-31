@@ -71,42 +71,10 @@ pub fn reset_auto_increment_sequences(
 /// Provides significant performance improvement over row-by-row deletion.
 /// Also resets any AUTO_INCREMENT sequences to their initial values.
 pub fn execute_truncate(database: &mut Database, table_name: &str) -> Result<usize, ExecutorError> {
-    let table = database
-        .get_table_mut(table_name)
-        .ok_or_else(|| ExecutorError::TableNotFound(table_name.to_string()))?;
-
-    let row_count = table.row_count();
-
-    // Clear all data at once (O(1) operation)
-    table.clear();
-
-    // Rebuild user-defined B-tree indexes (clears them since table is now empty)
-    // This ensures auto-created indexes for PK/UNIQUE constraints are also cleared
-    database.rebuild_indexes(table_name);
-
-    // The clear bypasses the per-row delete log, so log the emptied table.
-    if row_count > 0 {
-        database.emit_wal_replace_table(table_name)?;
-    }
-
-    // Invalidate the database-level columnar cache since table data changed.
-    // Note: table.clear() invalidates the table-level cache.
-    // Both invalidations are necessary because they manage separate caches:
-    // - Table-level cache: used by Table::scan_columnar() for SIMD filtering
-    // - Database-level cache: used by Database::get_columnar() for cached access
-    if row_count > 0 {
-        database.invalidate_columnar_cache(table_name);
-    }
+    let row_count = database.clear_table_rows(table_name)?;
 
     // Reset AUTO_INCREMENT sequences
     reset_auto_increment_sequences(database, table_name)?;
-
-    // Invalidate the database-level columnar cache since table data changed.
-    // Note: The table-level cache is already invalidated by table.clear().
-    // Both invalidations are necessary because they manage separate caches:
-    // - Table-level cache: used by Table::scan_columnar() for SIMD filtering
-    // - Database-level cache: used by Database::get_columnar() for cached access
-    database.invalidate_columnar_cache(table_name);
 
     Ok(row_count)
 }

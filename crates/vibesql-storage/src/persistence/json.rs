@@ -510,10 +510,11 @@ fn sql_value_to_json(value: &SqlValue) -> serde_json::Value {
             // Serialize vector as JSON array of floats
             serde_json::Value::Array(v.iter().map(|f| serde_json::json!(f)).collect())
         }
-        SqlValue::Blob(b) => {
-            // Serialize blob as hex string with x'' prefix
-            let hex: String = b.iter().map(|byte| format!("{:02X}", byte)).collect();
-            serde_json::Value::String(format!("x'{}'", hex))
+        // BLOBs can be stored in TEXT columns. A tagged value distinguishes
+        // their bytes from an ordinary string such as "x'70656172'".
+        SqlValue::Blob(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            serde_json::json!({ "blob": hex })
         }
         SqlValue::Null => serde_json::Value::Null,
     }
@@ -745,6 +746,19 @@ fn json_value_to_sql(
 ) -> Result<SqlValue, StorageError> {
     match (json_value, data_type) {
         (serde_json::Value::Null, _) => Ok(SqlValue::Null),
+        (serde_json::Value::Object(object), _)
+            if object.len() == 1 && object.contains_key("blob") =>
+        {
+            let hex = object["blob"]
+                .as_str()
+                .filter(|hex| hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| StorageError::NotImplemented("Invalid JSON blob hex".into()))?;
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("validated hex pair"))
+                .collect();
+            Ok(SqlValue::Blob(bytes))
+        }
         (serde_json::Value::Number(n), DataType::Integer) => n
             .as_i64()
             .map(SqlValue::Integer)

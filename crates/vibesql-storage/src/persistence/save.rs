@@ -68,7 +68,9 @@ impl Database {
     /// indexes, so this export omits their definitions but keeps the indexed
     /// columns, text values and effective rowids. If all three rowid aliases
     /// are shadowed and SQL cannot reproduce the rowids, the export fails
-    /// before replacing the destination. Keep the original files for the definitions.
+    /// before replacing the destination. DDL containing quoted content that the
+    /// old SQL splitter cannot replay faithfully also fails export. Keep the
+    /// original files for the full-text definitions.
     pub fn save_rollback_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
         self.save_dump(path.as_ref(), DumpFormat::Rollback)
     }
@@ -134,8 +136,11 @@ impl Database {
                 // Attached schemas are session-scoped (#6310) and never persisted.
                 && !self.catalog.is_attached_schema(schema_name)
             {
-                writeln!(writer, "CREATE SCHEMA {};", quote_identifier(schema_name))
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                write_dump_ddl(
+                    &mut writer,
+                    &format!("CREATE SCHEMA {}", quote_identifier(schema_name)),
+                    format,
+                )?;
             }
         }
         writeln!(writer)
@@ -145,8 +150,7 @@ impl Database {
         writeln!(writer, "-- Roles")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         for role_name in &self.catalog.list_roles() {
-            writeln!(writer, "CREATE ROLE {};", role_name)
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, &format!("CREATE ROLE {}", role_name), format)?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -202,10 +206,11 @@ impl Database {
                     .filter(|_| schema_name == vibesql_catalog::DEFAULT_SCHEMA)
                     .and_then(|src| main_dump_ddl(src, Keyword::Table, original_name));
                 if let Some(src) = source {
-                    writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    write_dump_ddl(&mut writer, &src, format)?;
                 } else {
-                    write_create_table_ddl(&mut writer, &quoted_output_name, schema)?;
+                    let mut ddl = Vec::new();
+                    write_create_table_ddl(&mut ddl, &quoted_output_name, schema)?;
+                    write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
                 }
                 write_table_data(&mut writer, table, schema, &quoted_output_name, format)?;
 
@@ -237,10 +242,10 @@ impl Database {
                 .filter(|_| owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
                 .and_then(|src| main_dump_ddl(src, Keyword::Index, table_name));
             if let Some(src) = source {
-                writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                write_dump_ddl(&mut writer, &src, format)?;
                 continue;
             }
+            let mut ddl = Vec::new();
             // IVFFlat / HNSW indexes share the B-tree index manager but need
             // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
             // recreates them as B-trees (issue #6890).
@@ -248,19 +253,20 @@ impl Database {
                 (vector, metadata.columns.as_slice())
             {
                 write_special_index(
-                    &mut writer,
+                    &mut ddl,
                     &vector.index_type,
                     owner,
                     &metadata.index_name,
                     table_name,
                     column_name,
                 )?;
+                write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
                 continue;
             }
-            write!(writer, "CREATE")
+            write!(ddl, "CREATE")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             if metadata.unique {
-                write!(writer, " UNIQUE")
+                write!(ddl, " UNIQUE")
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
             // Emit the index name with its original case (#5579). The
@@ -277,7 +283,7 @@ impl Database {
             // quoting, a table named `t1'x1` produces an unterminated string
             // literal (`... ON t1'x1 (...`) and the reload aborts.
             write!(
-                writer,
+                ddl,
                 " INDEX {} ON {} (",
                 quote_dump_index_name(owner, &metadata.index_name, table_name),
                 quote_identifier(table_name)
@@ -286,20 +292,20 @@ impl Database {
 
             for (i, col) in metadata.columns.iter().enumerate() {
                 if i > 0 {
-                    write!(writer, ", ")
+                    write!(ddl, ", ")
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
                 }
                 // Handle both column references and expression indexes
                 use vibesql_ast::IndexColumn;
                 match col {
                     IndexColumn::Column { column_name, .. } => {
-                        write!(writer, "{}", quote_identifier(column_name)).map_err(|e| {
+                        write!(ddl, "{}", quote_identifier(column_name)).map_err(|e| {
                             StorageError::NotImplemented(format!("Write error: {}", e))
                         })?;
                     }
                     IndexColumn::Expression { expr, .. } => {
                         use vibesql_ast::pretty_print::ToSql;
-                        write!(writer, "{}", expr.to_sql()).map_err(|e| {
+                        write!(ddl, "{}", expr.to_sql()).map_err(|e| {
                             StorageError::NotImplemented(format!("Write error: {}", e))
                         })?;
                     }
@@ -309,12 +315,12 @@ impl Database {
                 // valid SQL and would fail to re-lex.
                 use vibesql_ast::OrderDirection;
                 if col.direction() == OrderDirection::Desc {
-                    write!(writer, " DESC")
+                    write!(ddl, " DESC")
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
                 }
             }
 
-            write!(writer, ")")
+            write!(ddl, ")")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
             // Emit WHERE clause for partial indexes so they round-trip through
@@ -323,18 +329,19 @@ impl Database {
             // we look it up by owning schema and name.
             if let Some(where_expr) = catalog_meta.and_then(|m| m.where_clause.as_deref()) {
                 use vibesql_ast::pretty_print::ToSql;
-                write!(writer, " WHERE {}", where_expr.to_sql())
+                write!(ddl, " WHERE {}", where_expr.to_sql())
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
 
-            writeln!(writer, ";")
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
         }
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
         // #6890). Session-scoped ones are left out, as above.
         for meta in self.persistable_spatial_indexes() {
-            write_spatial_index(&mut writer, meta, &meta.schema)?;
+            let mut ddl = Vec::new();
+            write_spatial_index(&mut ddl, meta, &meta.schema)?;
+            write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
         }
         if format == DumpFormat::Current {
             for meta in self.persistable_fulltext_indexes() {
@@ -375,9 +382,7 @@ impl Database {
                 |s| s.clone(),
             );
             // Strip trailing semicolons before adding one
-            let sql = sql.trim_end_matches(';').trim();
-            writeln!(writer, "{};", sql)
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, sql.trim(), format)?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -407,9 +412,7 @@ impl Database {
             }
             match trigger_def.sql_definition.as_ref() {
                 Some(sql) => {
-                    let sql = sql.trim_end_matches(';').trim();
-                    writeln!(writer, "{};", sql)
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    write_dump_ddl(&mut writer, sql.trim(), format)?;
                 }
                 None => {
                     writeln!(
@@ -442,6 +445,47 @@ impl Database {
 
         Ok(())
     }
+}
+
+/// The legacy dump splitter discards line breaks inside literals and treats
+/// backslashes as escapes, unlike the SQL lexer. A row value can be emitted
+/// as a hex BLOB cast to text, but arbitrary DDL has contexts (such as
+/// identifiers and constraints) where such a rewrite is not valid SQL.
+/// Refuse an unsafe rollback dump before it replaces the destination.
+fn write_dump_ddl<W: Write>(
+    writer: &mut W,
+    ddl: &str,
+    format: DumpFormat,
+) -> Result<(), StorageError> {
+    if format == DumpFormat::Rollback {
+        let tokens = Lexer::new(ddl)
+            .tokenize()
+            .map_err(|e| StorageError::Other(format!("Cannot export rollback DDL: {e:?}")))?;
+        for token in tokens {
+            let unsafe_literal = match token {
+                Token::String(value) => {
+                    // The earlier splitter consumes the next character after
+                    // a backslash. An odd run before a doubled or closing
+                    // quote changes where it thinks the literal ends.
+                    value.contains(['\r', '\n'])
+                        || value.split('\'').any(|part| {
+                            let backslashes = part.len() - part.trim_end_matches('\\').len();
+                            backslashes % 2 != 0
+                        })
+                }
+                Token::DelimitedIdentifier(value) => value.contains(['\r', '\n']),
+                _ => false,
+            };
+            if unsafe_literal {
+                return Err(StorageError::Other(
+                    "Cannot export rollback DDL with a line break or backslash in quoted content"
+                        .into(),
+                ));
+            }
+        }
+    }
+    writeln!(writer, "{};", ddl.trim_end().trim_end_matches(';'))
+        .map_err(|e| StorageError::IoError(e.to_string()))
 }
 
 /// Emit a reconstructed `CREATE TABLE <quoted_output_name> (...);` statement
@@ -549,6 +593,11 @@ fn write_create_table_ddl<W: Write>(
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
 
+        if schema.is_autoincrement && schema.rowid_alias_column == Some(i) {
+            write!(writer, " PRIMARY KEY AUTOINCREMENT")
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+
         // Handle generated columns (AS expression syntax)
         if let Some(ref generated_expr) = col.generated_expr {
             use vibesql_ast::pretty_print::ToSql;
@@ -575,7 +624,7 @@ fn write_create_table_ddl<W: Write>(
     }
 
     // Add PRIMARY KEY constraint if present
-    if let Some(pk_cols) = &schema.primary_key {
+    if let Some(pk_cols) = schema.primary_key.as_ref().filter(|_| !schema.is_autoincrement) {
         let quoted_pk: Vec<String> = pk_cols.iter().map(|c| quote_identifier(c)).collect();
         write!(writer, ", PRIMARY KEY ({})", quoted_pk.join(", "))
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
