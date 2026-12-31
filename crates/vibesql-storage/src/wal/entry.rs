@@ -624,6 +624,15 @@ impl WalOp {
         let mut tag_buf = [0u8; 1];
         reader.read_exact(&mut tag_buf).map_err(|e| StorageError::IoError(e.to_string()))?;
         let tag = WalOpTag::from_u8(tag_buf[0])?;
+        if version < super::format::WAL_TRIGGER_VERSION
+            && matches!(tag, WalOpTag::PutTrigger | WalOpTag::DropTrigger)
+        {
+            return Err(StorageError::IoError(format!(
+                "Trigger WAL operation requires format v{}, found v{}",
+                super::format::WAL_TRIGGER_VERSION,
+                version
+            )));
+        }
 
         // DML ops carry an inline table_name starting at WAL format version 2.
         let dml_has_table_name = version >= 2;

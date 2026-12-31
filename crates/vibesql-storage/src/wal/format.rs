@@ -29,7 +29,7 @@ use crate::{
 /// Magic number for WAL files: "VWAL"
 pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 
-/// Current WAL format version.
+/// Newest supported WAL format version.
 ///
 /// - v1: original format; DML ops (`Insert`/`Update`/`Delete`) carried only a numeric `table_id`,
 ///   so row data could not be routed to a table during crash recovery (DML replay was a no-op).
@@ -79,8 +79,12 @@ pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 ///   before.
 /// - v9: adds the `PutTrigger` (tag 0x15) and `DropTrigger` (tag 0x16) ops, so `CREATE TRIGGER`,
 ///   `DROP TRIGGER` and the trigger rewrites made by `ALTER TABLE` survive a crash (issue #6914).
-///   Older v1-v8 logs contain no such ops and are still readable.
-pub const WAL_VERSION: u32 = 9;
+///   File-backed WALs use v8 until the first batch containing one of these ops.
+pub const WAL_VERSION: u32 = WAL_TRIGGER_VERSION;
+
+/// The entry layout used by file-backed writers until a newer op is needed.
+pub(crate) const WAL_BASE_WRITE_VERSION: u32 = 8;
+pub(crate) const WAL_TRIGGER_VERSION: u32 = 9;
 
 /// Size of the WAL header in bytes
 pub const WAL_HEADER_SIZE: usize = 32;

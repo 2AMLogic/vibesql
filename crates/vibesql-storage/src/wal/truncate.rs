@@ -27,11 +27,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::{entry::WalEntry, format::WAL_TRIGGER_VERSION};
 use crate::{
     wal::{
         durable_fs,
-        entry::{Lsn, WalEntry},
-        format::{WAL_HEADER_SIZE, WAL_VERSION},
+        entry::Lsn,
+        format::{WAL_BASE_WRITE_VERSION, WAL_HEADER_SIZE, WAL_VERSION},
         reader::{find_recovery_point, ReadResult, WalReader},
         writer::WalWriter,
     },
@@ -215,7 +217,13 @@ pub(crate) fn truncate_wal_tracked(
     }
 
     // Write new WAL with remaining entries, then fsync it before publishing.
-    let new_size = write_synced_wal(&temp_path, &entries_to_keep)?;
+    let version = wal_reader.header().version.max(WAL_BASE_WRITE_VERSION);
+    let new_size = write_synced_wal(&temp_path, version, |writer| {
+        for entry in &entries_to_keep {
+            writer.append(entry)?;
+        }
+        Ok(())
+    })?;
 
     // Atomically (and durably) replace old WAL with new one.
     durable_fs::publish_renamed(&temp_path, wal_path)
@@ -242,17 +250,18 @@ pub(crate) fn truncate_wal_tracked(
     ))
 }
 
-/// Write a fresh current-version WAL containing `entries` to `temp_path`,
-/// flush it, and fsync it. Returns the resulting file size. On failure the
-/// temp file is removed (best effort).
-fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, StorageError> {
+/// Write a fresh WAL to `temp_path`, flush it, and fsync it. Returns the
+/// resulting file size. On failure the temp file is removed (best effort).
+fn write_synced_wal(
+    temp_path: &Path,
+    version: u32,
+    write_entries: impl FnOnce(&mut WalWriter<BufWriter<File>>) -> Result<(), StorageError>,
+) -> Result<u64, StorageError> {
     let result = (|| {
         let temp_file = File::create(temp_path)
             .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
-        let mut wal_writer = WalWriter::create(BufWriter::new(temp_file))?;
-        for entry in entries {
-            wal_writer.append(entry)?;
-        }
+        let mut wal_writer = WalWriter::create_with_version(BufWriter::new(temp_file), version)?;
+        write_entries(&mut wal_writer)?;
         wal_writer.flush()?;
         let file = wal_writer
             .into_inner()
@@ -274,11 +283,6 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
 ///
 /// Entries are decoded under the file's own (older) header version and
 /// re-serialized in the current layout, so nothing already logged is lost.
-/// This must run before a live engine appends to a pre-existing WAL: the
-/// reader decodes every entry with the file header's version, so a current-
-/// layout entry appended under an old header would be decoded with the old
-/// layout — e.g. a v6 `CreateIndex` would silently lose its index-definition
-/// trailer and fall back to log-only replay (issue #6741).
 ///
 /// Returns `Ok(true)` when the file was rewritten, `Ok(false)` when it was
 /// already current (or missing / header-less). A torn/corrupt tail is dropped,
@@ -287,16 +291,25 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
 /// rename leaves the original WAL untouched; a directory-fsync error after the
 /// rename is still reported.
 pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageError> {
+    Ok(upgrade_wal_to_version(wal_path, WAL_VERSION)?.is_some_and(|(old, new)| old != new))
+}
+
+/// Upgrade only if the existing layout is older than `min_version`. Return
+/// the original and resulting versions, or `None` when there is no header.
+pub(crate) fn upgrade_wal_to_version(
+    wal_path: &Path,
+    min_version: u32,
+) -> Result<Option<(u32, u32)>, StorageError> {
     if fs::metadata(wal_path).map(|m| m.len() < WAL_HEADER_SIZE as u64).unwrap_or(true) {
-        return Ok(false);
+        return Ok(None);
     }
 
     let file = File::open(wal_path)
         .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
     let mut wal_reader = WalReader::open(BufReader::new(file))?;
     let old_version = wal_reader.header().version;
-    if old_version >= WAL_VERSION {
-        return Ok(false);
+    if old_version >= min_version {
+        return Ok(Some((old_version, old_version)));
     }
 
     let mut entries = Vec::new();
@@ -316,16 +329,53 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
     }
 
     let temp_path = wal_path.with_extension("wal.tmp");
-    write_synced_wal(&temp_path, &entries)?;
+    write_synced_wal(&temp_path, min_version, |writer| {
+        for entry in &entries {
+            writer.append(entry)?;
+        }
+        Ok(())
+    })?;
     durable_fs::publish_renamed(&temp_path, wal_path).map_err(|e| e.error)?;
 
     log::info!(
         "WAL format upgraded from v{} to v{} ({} entries rewritten)",
         old_version,
-        WAL_VERSION,
+        min_version,
         entries.len()
     );
-    Ok(true)
+    Ok(Some((old_version, min_version)))
+}
+
+/// Publish the first v9 batch together with the new header. Until the rename
+/// succeeds the old WAL is untouched, so a crash cannot expose a v9 header
+/// without the entries that require it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn append_first_trigger_batch(
+    wal_path: &Path,
+    batch: &[WalEntry],
+) -> Result<(), StorageError> {
+    let file = File::open(wal_path)
+        .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
+    let original_size = file
+        .metadata()
+        .map_err(|e| StorageError::IoError(format!("Failed to stat WAL: {}", e)))?
+        .len();
+    let mut reader = WalReader::open(BufReader::new(file))?;
+
+    let temp_path = wal_path.with_extension("wal.tmp");
+    write_synced_wal(&temp_path, WAL_TRIGGER_VERSION, |writer| {
+        for entry in reader.iter() {
+            writer.append(&entry?)?;
+        }
+        if reader.position() != original_size {
+            return Err(StorageError::IoError("Incomplete read while upgrading WAL".to_string()));
+        }
+        for entry in batch {
+            writer.append(entry)?;
+        }
+        Ok(())
+    })?;
+    durable_fs::publish_renamed(&temp_path, wal_path).map_err(|e| e.error)
 }
 
 /// Truncate WAL in-place by seeking and truncating (more efficient for large files)

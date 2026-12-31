@@ -2344,8 +2344,9 @@ fn test_rolled_back_and_temp_trigger_changes_are_not_replayed() {
     assert_eq!(lg, ["0", "1", "2"]);
 }
 
-/// A v8 WAL (written before the trigger ops) still replays, and is upgraded in
-/// place so later trigger ops can be appended to it.
+/// Opening an existing v8 WAL and appending ordinary writes keeps it readable
+/// by the v8 binary. The first trigger batch promotes it to v9 without losing
+/// the old tail, and later appends reach the replacement WAL.
 #[test]
 fn test_v8_wal_replays_and_accepts_trigger_ops() {
     let dir = tempfile::tempdir().unwrap();
@@ -2359,12 +2360,8 @@ fn test_v8_wal_replays_and_accepts_trigger_ops() {
         db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
         db.sync_persistence().unwrap();
     }
-    // Entries without trigger ops are byte-identical in v8: only the header
-    // version differs.
-    let mut bytes = fs::read(&wal_path).unwrap();
-    assert_eq!(bytes[4..8], vibesql_storage::wal::WAL_VERSION.to_le_bytes());
-    bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
-    fs::write(&wal_path, bytes).unwrap();
+    let original = fs::read(&wal_path).unwrap();
+    assert_eq!(original[4..8], 8u32.to_le_bytes(), "new WALs start at v8");
 
     let manager = RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path);
     let (mut db, _) = manager.recover().unwrap();
@@ -2372,6 +2369,16 @@ fn test_v8_wal_replays_and_accepts_trigger_ops() {
 
     let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
     db.enable_persistence(engine);
+    db.sync_persistence().unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap(), original, "opening a v8 WAL leaves it untouched");
+
+    db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
+    db.sync_persistence().unwrap();
+    let v8_tail = fs::read(&wal_path).unwrap();
+    assert!(v8_tail.starts_with(&original), "ordinary appends leave the v8 header intact");
+    let (ordinary_recovery, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&ordinary_recovery, "old"), [1, 2]);
+
     let trigger = vibesql_catalog::TriggerDefinition::new(
         "tr".to_string(),
         vibesql_ast::TriggerTiming::After,
@@ -2384,10 +2391,14 @@ fn test_v8_wal_replays_and_accepts_trigger_ops() {
     db.catalog.create_trigger(trigger.clone()).unwrap();
     db.emit_wal_put_trigger(&trigger);
     db.sync_persistence().unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap()[4..8], 9u32.to_le_bytes());
+
+    db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(3)])).unwrap();
+    db.sync_persistence().unwrap();
     drop(db);
 
     let (recovered, _) = manager.recover().unwrap();
-    assert_eq!(recovered_ids(&recovered, "old"), [1]);
+    assert_eq!(recovered_ids(&recovered, "old"), [1, 2, 3]);
     assert_eq!(recovered.catalog.get_trigger("tr"), Some(&trigger));
 }
 

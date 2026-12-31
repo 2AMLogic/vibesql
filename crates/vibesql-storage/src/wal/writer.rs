@@ -165,10 +165,13 @@ impl Write for ByteCounter {
 }
 
 impl<W: Write + Seek> WalWriter<W> {
-    /// Create a new WAL file with header
-    pub fn create(mut writer: W) -> Result<Self, StorageError> {
-        // Write header
-        write_header(&mut writer)?;
+    /// Create a new WAL with a header at the latest supported version.
+    pub fn create(writer: W) -> Result<Self, StorageError> {
+        Self::create_with_version(writer, WAL_VERSION)
+    }
+
+    pub(crate) fn create_with_version(mut writer: W, version: u32) -> Result<Self, StorageError> {
+        write_header(&mut writer, version)?;
 
         Ok(Self { writer, next_lsn: 1, entry_count: 0 })
     }
@@ -263,12 +266,12 @@ impl<W: WalSink> WalWriter<W> {
 }
 
 /// Write the WAL file header
-fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
+fn write_header<W: Write>(writer: &mut W, version: u32) -> Result<(), StorageError> {
     // Magic number (4 bytes)
     writer.write_all(WAL_MAGIC).map_err(|e| StorageError::IoError(e.to_string()))?;
 
     // Version (4 bytes)
-    write_u32(writer, WAL_VERSION)?;
+    write_u32(writer, version)?;
 
     // Created timestamp (8 bytes)
     write_u64(writer, current_timestamp_ms())?;

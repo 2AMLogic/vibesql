@@ -249,6 +249,8 @@ On open, the CLI recovers from the latest checkpoint and replays WAL entries wri
 
 The engine lives in `crates/vibesql-storage/src/wal/` (writer, reader, checkpoint, truncate, recovery). DML WAL ops carry an inline `table_name` (WAL format version 2) so `RecoveryManager::apply_op` can route each row mutation back to its table during replay. Since WAL format version 8, `Update`/`Delete` ops locate their row by its effective rowid, not its physical position (compaction and checkpoints both renumber positions, #6893), and every `ALTER TABLE` logs a whole-table `ReplaceTable` image (#6900). Since WAL format version 9, `CREATE TRIGGER`, `DROP TRIGGER` and the trigger rewrites made by `ALTER TABLE` are logged as `PutTrigger` / `DropTrigger` ops (#6914); TEMP and ATTACHed-database triggers are never logged. Server-mode durability is separate (the replicated server routes writes through the Raft log + MVCC state machine).
 
+File-backed WALs start at v8. Opening, appending ordinary entries, and checkpointing preserve v8 compatibility. The first batch containing a trigger WAL operation is published atomically with a v9 header. Once upgraded, the WAL requires a v9 reader even if the transaction later rolls back or a checkpoint removes the trigger record.
+
 ## Release Flow
 
 Run `/repo:release` from this repo to drive a v0.X.Y cut interactively. (This replaced `/loom:release`, which Loom 0.11.0 removed; `/repo:release` discovers and runs this repo's executable `scripts/version.sh` as its bump tool, so the version-bump mechanics below are unchanged.)

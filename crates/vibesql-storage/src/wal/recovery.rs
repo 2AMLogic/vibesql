@@ -4082,7 +4082,7 @@ mod tests {
     }
 
     /// Re-opening a pre-v6 WAL for appending upgrades it in place to the
-    /// current format (issue #6741): otherwise a v6 `CreateIndex` appended
+    /// base write format (issue #6741): otherwise a v6 `CreateIndex` appended
     /// under the old header would be decoded with the v5 layout and silently
     /// lose its index definition. Every previously logged entry survives the
     /// rewrite, and a v6 CreateIndex appended afterwards replays in full.
@@ -4121,7 +4121,7 @@ mod tests {
 
         let file = std::fs::File::open(&wal_path).unwrap();
         let mut reader = WalReader::open(std::io::BufReader::new(file)).unwrap();
-        assert_eq!(reader.header().version, crate::wal::format::WAL_VERSION);
+        assert_eq!(reader.header().version, 8);
         let entries = reader.read_all().unwrap();
         assert_eq!(entries.len(), 7, "all six v5 entries survive the upgrade, plus the new one");
 
