@@ -2053,6 +2053,40 @@ fn test_detach_flushes_pending_state_before_removing_schema() {
 }
 
 #[test]
+fn attach_and_detach_preserve_disabled_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("triggers.vbsql");
+    let path = path.to_str().unwrap();
+    {
+        let mut db = attach_test_executor();
+        db.execute("CREATE TABLE t(x INT)").unwrap();
+        db.execute("CREATE TABLE lg(x INT)").unwrap();
+        db.execute(
+            r#"CREATE TRIGGER "log it" AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.x); END"#,
+        )
+        .unwrap();
+        db.execute(r#"ALTER TRIGGER "log it" DISABLE"#).unwrap();
+        db.db.save_binary(path).unwrap();
+    }
+
+    let mut ex = attach_test_executor();
+    ex.execute(&format!("ATTACH '{path}' AS aux")).unwrap();
+    ex.execute("INSERT INTO aux.t VALUES(1)").unwrap();
+    assert!(ex.execute("SELECT x FROM aux.lg").unwrap().rows.is_empty());
+    ex.execute("DETACH aux").unwrap();
+
+    let mut standalone = SqlExecutor::new(Some(path.to_owned())).unwrap();
+    standalone.execute("INSERT INTO t VALUES(2)").unwrap();
+    assert!(standalone.execute("SELECT x FROM lg").unwrap().rows.is_empty());
+    standalone.execute(r#"ALTER TRIGGER "log it" ENABLE"#).unwrap();
+    standalone.execute("INSERT INTO t VALUES(3)").unwrap();
+    assert_eq!(
+        standalone.execute("SELECT x FROM lg").unwrap().rows,
+        vec![vec![Some("3".to_string())]]
+    );
+}
+
+#[test]
 fn test_attach_newer_format_version_is_hard_error() {
     // Attaching a file written by a newer VibeSQL binary must hard-error via
     // the existing recovery failure policy — never silently present an empty
@@ -2076,7 +2110,7 @@ fn test_attach_newer_format_version_is_hard_error() {
     // `test_read_header_forward_version_is_typed_error`.
     {
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[5] = bytes[5].wrapping_add(1);
+        bytes[5] = vibesql_storage::persistence::binary::format::VERSION + 1;
         std::fs::write(&path, bytes).unwrap();
     }
 

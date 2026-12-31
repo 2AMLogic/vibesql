@@ -511,7 +511,7 @@ mod native {
             let fresh_version = if target.is_some() { WAL_BASE_WRITE_VERSION } else { WAL_VERSION };
             let wal_version = existing_version.unwrap_or(fresh_version);
             let wal_writer = if existing_version.is_some() {
-                WalWriter::open(writer, resume_lsn)?
+                WalWriter::open_with_version(writer, resume_lsn, wal_version)?
             } else {
                 WalWriter::create_with_version(writer, wal_version)?
             };
@@ -526,7 +526,6 @@ mod native {
             let batch_capacity = config.flush_count.min(DEFAULT_FLUSH_COUNT);
             let worker = Worker {
                 wal_writer,
-                wal_version,
                 // A fresh header (or bytes left unsynced by a previous process)
                 // must be covered by the first barrier.
                 dirty: true,
@@ -835,7 +834,6 @@ mod native {
     /// State owned by the background writer thread.
     struct Worker<W: WalSink> {
         wal_writer: WalWriter<W>,
-        wal_version: u32,
         /// Bytes have been written since the last successful storage sync.
         dirty: bool,
         /// A WAL replacement was renamed into place but its directory fsync
@@ -988,18 +986,13 @@ mod native {
         }
 
         fn append_batch(&mut self, batch: &[WalEntry]) -> Result<(), StorageError> {
-            if self.wal_version < WAL_TRIGGER_VERSION
-                && batch.iter().any(|entry| {
-                    matches!(entry.op, WalOp::PutTrigger { .. } | WalOp::DropTrigger { .. })
-                })
-            {
+            if batch.iter().any(|entry| entry.op.write_version() > self.wal_writer.version()) {
                 let target = self.target.as_ref().expect("only file-backed WALs start below v9");
                 let path = target.path.clone();
                 self.wal_writer.flush()?;
                 truncate::append_first_trigger_batch(&path, batch)?;
                 let next_lsn = batch.last().expect("trigger batch is nonempty").lsn + 1;
-                self.reopen(&path, next_lsn)?;
-                self.wal_version = WAL_TRIGGER_VERSION;
+                self.reopen(&path, next_lsn, WAL_TRIGGER_VERSION)?;
                 self.pending_dir_sync = false;
                 return Ok(());
             }
@@ -1075,7 +1068,8 @@ mod native {
                     // `path` now names a new inode: stop writing to the old,
                     // unlinked one (#6801). The retained tail was fsynced in
                     // the replacement before the rename.
-                    self.reopen(&path, self.wal_writer.next_lsn()).map_err(|e| self.poison(e))?;
+                    self.reopen(&path, self.wal_writer.next_lsn(), self.wal_writer.version())
+                        .map_err(|e| self.poison(e))?;
                     Ok(result)
                 }
                 Ok((result, WalReplacement::TruncatedInPlace)) => {
@@ -1098,7 +1092,8 @@ mod native {
                     // The rename happened but its directory fsync failed. The
                     // writer must still follow the new file; the directory
                     // sync is retried by the next barrier.
-                    self.reopen(&path, self.wal_writer.next_lsn()).map_err(|e| self.poison(e))?;
+                    self.reopen(&path, self.wal_writer.next_lsn(), self.wal_writer.version())
+                        .map_err(|e| self.poison(e))?;
                     self.pending_dir_sync = true;
                     Err(e.error)
                 }
@@ -1107,7 +1102,7 @@ mod native {
         }
 
         /// Point the writer at the replaced WAL pathname and restore its LSN.
-        fn reopen(&mut self, path: &Path, next_lsn: Lsn) -> Result<(), StorageError> {
+        fn reopen(&mut self, path: &Path, next_lsn: Lsn, version: u32) -> Result<(), StorageError> {
             let reopened = match &self.target {
                 Some(target) => (target.reopen)(path).map_err(|e| {
                     StorageError::IoError(format!(
@@ -1120,7 +1115,7 @@ mod native {
                     "WAL reopen requires a file-backed persistence engine".to_string(),
                 )),
             };
-            self.wal_writer = WalWriter::open(reopened?, next_lsn)?;
+            self.wal_writer = WalWriter::open_with_version(reopened?, next_lsn, version)?;
             // The replacement file was fsynced before it was renamed.
             self.dirty = false;
             Ok(())

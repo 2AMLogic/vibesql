@@ -1370,7 +1370,7 @@ fn write_trigger_record<W: Write>(
     match &trigger.when_condition {
         Some(expr) => {
             write_bool(writer, true)?;
-            super::expression::write_expression(writer, expr)?;
+            write_trigger_condition(writer, expr, trigger)?;
         }
         None => {
             write_bool(writer, false)?;
@@ -1426,6 +1426,52 @@ fn write_trigger_record<W: Write>(
     }
 
     Ok(())
+}
+
+/// Subqueries in the binary expression codec use regenerated SQL, which can
+/// lose quoting, parentheses or NULL ordering. Store an independently readable
+/// predicate in the record, including for readers that ignore the CREATE text.
+fn write_trigger_condition<W: Write>(
+    writer: &mut W,
+    expr: &vibesql_ast::Expression,
+    trigger: &vibesql_catalog::TriggerDefinition,
+) -> Result<(), StorageError> {
+    use super::expression::write_sql_expression;
+
+    let source =
+        trigger.sql_definition.as_deref().and_then(vibesql_parser::Parser::trigger_when_clause);
+    if source.as_ref().is_some_and(|(original, _)| original.as_ref() != expr) {
+        return Err(StorageError::Other(format!(
+            "trigger {}: stored CREATE text and executable WHEN condition disagree",
+            trigger.name
+        )));
+    }
+    if let Ok(encoded) = encode_v21_trigger_condition(expr) {
+        return writer.write_all(&encoded).map_err(|e| StorageError::IoError(e.to_string()));
+    }
+    if let Some((_, sql)) = source {
+        if vibesql_parser::Parser::parse_expression_sql(sql).as_ref().ok() == Some(expr) {
+            return write_sql_expression(writer, sql);
+        }
+    }
+    Err(StorageError::Other(format!(
+        "trigger {}: WHEN condition cannot be preserved for recovery",
+        trigger.name
+    )))
+}
+
+/// Encode using the v21 checkpoint writer and check the predicate a v21 reader
+/// would execute. A downgrade needs this check because the old CLI re-encodes
+/// every trigger when it checkpoints the converted database.
+pub fn encode_v21_trigger_condition(
+    expr: &vibesql_ast::Expression,
+) -> Result<Vec<u8>, StorageError> {
+    let mut bytes = Vec::new();
+    super::expression::write_expression(&mut bytes, expr)?;
+    if super::expression::read_expression(&mut bytes.as_slice())? != *expr {
+        return Err(StorageError::Other("v21 cannot round-trip this trigger predicate".into()));
+    }
+    Ok(bytes)
 }
 
 /// Read one trigger record written by [`write_trigger_record`] under binary
@@ -1492,7 +1538,7 @@ fn read_trigger_record<R: Read>(
     // Read when_condition
     let has_when = read_bool(reader)?;
     let when_condition =
-        if has_when { Some(Box::new(super::expression::read_expression(reader)?)) } else { None };
+        if has_when { Some(super::expression::read_expression_record(reader)?) } else { None };
 
     // Read triggered_action
     let action_type = read_u8(reader)?;
@@ -1543,7 +1589,11 @@ fn read_trigger_record<R: Read>(
     // parentheses or `NULLS LAST` and so change what the trigger does. The
     // verbatim statement is exact: take the predicate from it when possible.
     let when_condition = when_condition
-        .map(|decoded| sql_definition.as_deref().and_then(parse_when_condition).unwrap_or(decoded));
+        .map(|decoded| match sql_definition.as_deref().and_then(parse_when_condition) {
+            Some(original) => Ok(original),
+            None => decoded.map(Box::new),
+        })
+        .transpose()?;
 
     let mut trigger = vibesql_catalog::TriggerDefinition::new(
         name,
@@ -1602,6 +1652,42 @@ pub(crate) fn decode_trigger_image(
 mod tests {
     use super::{super::format::VERSION, read_catalog_v, write_catalog};
     use crate::Database;
+
+    #[test]
+    fn legacy_unparseable_subquery_recovers_only_with_its_verbatim_trigger() {
+        use super::super::{
+            expression::{read_expression, write_expression},
+            io::{write_bool, write_string},
+        };
+        let sql = r#"CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new."rate(%)")=7 BEGIN SELECT 1; END"#;
+        let predicate = super::parse_when_condition(sql).unwrap();
+        let mut legacy_expr = Vec::new();
+        write_expression(&mut legacy_expr, &predicate).unwrap();
+        assert!(read_expression(&mut legacy_expr.as_slice()).is_err());
+
+        for has_source in [true, false] {
+            // The v21 writer regenerated the subquery without identifier quotes.
+            let mut record = Vec::new();
+            write_string(&mut record, "tr").unwrap();
+            write_string(&mut record, "t").unwrap();
+            record.extend_from_slice(&[1, 0, 0]); // AFTER INSERT, FOR EACH ROW
+            write_bool(&mut record, true).unwrap();
+            record.extend_from_slice(&legacy_expr);
+            record.push(0); // raw SQL action
+            write_string(&mut record, "BEGIN SELECT 1; END").unwrap();
+            write_bool(&mut record, false).unwrap(); // default schema
+            write_bool(&mut record, has_source).unwrap();
+            if has_source {
+                write_string(&mut record, sql).unwrap();
+            }
+            let trigger = super::read_trigger_record(&mut record.as_slice(), 21);
+            if has_source {
+                assert_eq!(trigger.unwrap().when_condition.as_ref(), Some(&predicate));
+            } else {
+                assert!(trigger.unwrap_err().to_string().contains("Failed to parse"));
+            }
+        }
+    }
 
     /// Issue #5619: the verbatim original `CREATE TABLE` source text
     /// (`TableSchema::sql_source`) must survive a binary catalog round-trip.

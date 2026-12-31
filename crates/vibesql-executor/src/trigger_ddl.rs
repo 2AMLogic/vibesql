@@ -38,6 +38,16 @@ impl TriggerExecutor {
         stmt: &CreateTriggerStmt,
         original_sql: Option<&str>,
     ) -> Result<String, ExecutorError> {
+        Self::create_trigger_with_state(db, stmt, original_sql, true)
+    }
+
+    /// Import a stored trigger with its recovered firing state.
+    pub fn create_trigger_with_state(
+        db: &mut Database,
+        stmt: &CreateTriggerStmt,
+        original_sql: Option<&str>,
+        enabled: bool,
+    ) -> Result<String, ExecutorError> {
         // A schema qualifier must name `main`, `temp`, or an existing
         // (e.g. ATTACHed — #6310) schema. The parser defers this check to
         // execution because only the catalog knows the attached databases;
@@ -172,7 +182,7 @@ impl TriggerExecutor {
 
         let target_schema =
             (temp_trigger && (view_target || on_main)).then(|| target.schema().to_owned());
-        let trigger = TriggerDefinition::new(
+        let mut trigger = TriggerDefinition::new(
             stmt.trigger_name.clone(),
             stmt.timing.clone(),
             stmt.event.clone(),
@@ -185,10 +195,10 @@ impl TriggerExecutor {
         .with_target_schema(target_schema)
         .with_sql_definition(original_sql.map(str::to_string));
 
+        trigger.enabled = enabled;
+
         // Store in catalog, and log it for crash recovery (#6914).
-        db.check_wal_trigger(&trigger).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-        db.catalog.create_trigger(trigger.clone())?;
-        db.emit_wal_put_trigger(&trigger);
+        db.put_trigger(trigger)?;
 
         Ok(format!("Trigger '{}' created successfully", stmt.trigger_name))
     }
@@ -215,9 +225,7 @@ impl TriggerExecutor {
                 "disabled"
             }
         };
-        db.check_wal_trigger(&trigger).map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-        db.catalog.update_trigger(trigger.clone())?;
-        db.emit_wal_put_trigger(&trigger);
+        db.put_trigger(trigger)?;
         Ok(format!("Trigger '{}' {state} successfully", stmt.trigger_name))
     }
 

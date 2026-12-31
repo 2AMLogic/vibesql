@@ -12,7 +12,7 @@ use super::{
     Database,
 };
 use crate::{
-    persistence::binary::catalog::{decode_trigger_image, encode_trigger_image},
+    persistence::binary::catalog::encode_trigger_image,
     wal::{PersistenceEngine, WalIndexDefinition, WalIndexOwner, WalOp},
     StorageError,
 };
@@ -227,7 +227,7 @@ impl Database {
         self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
     }
 
-    /// Lower the size limit on ALTER table images, so tests can reach the
+    /// Lower the size limit on table and trigger images, so tests can reach the
     /// "image too large to log" paths without a 4 GiB table.
     #[doc(hidden)]
     pub fn set_wal_image_size_limit_for_testing(&mut self, bytes: usize) {
@@ -424,36 +424,25 @@ impl Database {
             return Ok(None);
         }
         let definition_data = encode_trigger_image(trigger)?;
-        // Refuse a predicate recovery would read back differently (possible
-        // only without verbatim SQL text): it could silently stop firing.
-        if decode_trigger_image(&definition_data)?.when_condition != trigger.when_condition {
-            return Err(StorageError::NotImplemented(format!(
-                "trigger {}: WHEN condition cannot be preserved for crash recovery",
-                trigger.name
-            )));
-        }
         let op = WalOp::PutTrigger { definition_data };
-        wal_op_fits(&op, crate::wal::writer::MAX_WAL_ENTRY_SIZE)?;
+        wal_op_fits(&op, self.wal_image_size_limit)?;
         Ok(Some(op))
     }
 
-    /// Check, before `CREATE TRIGGER` mutates anything, that `trigger` can be
-    /// logged for crash recovery.
-    pub fn check_wal_trigger(&self, trigger: &TriggerDefinition) -> Result<(), StorageError> {
-        self.build_wal_put_trigger(trigger).map(|_| ())
-    }
-
-    /// Log the creation or replacement of `trigger` (WAL format v9, #6914).
-    pub fn emit_wal_put_trigger(&self, trigger: &TriggerDefinition) {
-        match self.build_wal_put_trigger(trigger) {
-            Ok(Some(op)) => self.emit_wal_op(op),
-            Ok(None) => {}
-            // Loud, non-log-level surfacing: the CLI installs no `log` backend.
-            Err(e) => eprintln!(
-                "warning: trigger '{}' cannot be logged for crash recovery: {}",
-                trigger.name, e
-            ),
+    /// Store a new or changed trigger and emit its validated image. Updating
+    /// in place preserves the firing order of existing triggers.
+    pub fn put_trigger(&mut self, trigger: TriggerDefinition) -> Result<(), StorageError> {
+        let op = self.build_wal_put_trigger(&trigger)?;
+        if self.catalog.trigger_exists_in_schema(&trigger.name, trigger.schema.as_deref()) {
+            self.catalog.update_trigger(trigger)
+        } else {
+            self.catalog.create_trigger(trigger)
         }
+        .map_err(|e| StorageError::CatalogError(e.to_string()))?;
+        if let Some(op) = op {
+            self.emit_wal_op(op);
+        }
+        Ok(())
     }
 
     /// Log the drop of a trigger (WAL format v9, #6914).
@@ -489,12 +478,18 @@ impl Database {
     /// Log every persistent trigger that differs from the `before` snapshot.
     ///
     /// Preserve creation order so replay keeps the relative firing order.
-    pub fn emit_wal_trigger_changes(&self, before: &[TriggerDefinition]) {
+    pub fn emit_wal_trigger_changes(
+        &self,
+        before: &[TriggerDefinition],
+    ) -> Result<(), StorageError> {
         for trigger in self.wal_trigger_snapshot() {
             if !before.contains(&trigger) {
-                self.emit_wal_put_trigger(&trigger);
+                if let Some(op) = self.build_wal_put_trigger(&trigger)? {
+                    self.emit_wal_op(op);
+                }
             }
         }
+        Ok(())
     }
 
     /// Emit a WAL create index entry for persistence

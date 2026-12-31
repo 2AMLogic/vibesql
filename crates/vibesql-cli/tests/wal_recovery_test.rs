@@ -2311,6 +2311,29 @@ fn test_rename_column_rewrites_triggers_across_crash_replay() {
     assert_eq!(query_column(bin, &db_path, home.path(), "SELECT x FROM lg"), ["5"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn renamed_quoted_column_in_trigger_subquery_survives_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    let setup = "CREATE TABLE t(a INT);\nCREATE TABLE lg(x INT);\n\
+        CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new.a)=7 \
+        BEGIN INSERT INTO lg VALUES(new.a); END;\n";
+    let rename = "ALTER TABLE t RENAME COLUMN a TO \"rate(%)\";\nINSERT INTO t VALUES(7);\n";
+    for name in ["checkpoint", "wal"] {
+        let db = home.path().join(format!("{name}.vbsql"));
+        if name == "wal" {
+            if crash_after(bin, &db, home.path(), setup, rename).is_none() {
+                return;
+            }
+        } else {
+            run_statement(bin, &db, home.path(), &format!("{setup}{rename}"));
+        }
+        run_statement(bin, &db, home.path(), "INSERT INTO t VALUES(0),(7);\n");
+        assert_eq!(query_column(bin, &db, home.path(), "SELECT x FROM lg"), ["7", "7"], "{name}");
+    }
+}
+
 /// Trigger DDL undone by ROLLBACK / ROLLBACK TO stays undone after recovery,
 /// and TEMP triggers stay session-local.
 #[cfg(unix)]
@@ -2494,6 +2517,94 @@ fn test_binary_format_version_depends_on_disabled_triggers() {
     trigger.disable();
     db.catalog.update_trigger(trigger).unwrap();
     assert_eq!(db.to_uncompressed_bytes().unwrap()[5], VERSION);
+
+    use vibesql_storage::persistence::binary::{
+        read_catalog_v, read_header, write_catalog, write_data, write_header,
+    };
+    let mut bytes = Vec::new();
+    write_header(&mut bytes).unwrap();
+    write_catalog(&mut bytes, &db).unwrap();
+    write_data(&mut bytes, &db).unwrap();
+    let mut reader = &bytes[..];
+    let version = read_header(&mut reader).unwrap();
+    assert_eq!(version, VERSION);
+    assert!(
+        !read_catalog_v(&mut reader, version).unwrap().catalog.get_trigger("tr").unwrap().enabled
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn downgrade_refuses_an_active_predicate_the_old_writer_would_break() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("source.vbsql");
+    let bin = vibesql_binary();
+    run_statement(
+        bin,
+        &db,
+        home.path(),
+        "CREATE TABLE t(\"rate(%)\" INT);\n\
+        CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new.\"rate(%)\")=7 BEGIN SELECT 1; END;\n",
+    );
+    let destination = home.path().join("copies");
+    fs::create_dir(&destination).unwrap();
+    let result =
+        Command::new(bin).arg("downgrade-wal").arg(&db).arg(&destination).output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("v21 checkpoint writer cannot preserve")
+    );
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+/// Set VIBESQL_V8_BINARY to exercise the reader/writer built before #6914.
+#[cfg(unix)]
+#[test]
+fn downgrade_compacts_a_v9_tail_and_disabled_checkpoint_for_v8() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("source.vbsql");
+    let bin = vibesql_binary();
+    let old = std::env::var("VIBESQL_V8_BINARY").unwrap_or_else(|_| bin.to_owned());
+    let setup =
+        format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\nALTER TRIGGER tr DISABLE;\n");
+    let tail =
+        "CREATE TRIGGER live AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.a+100); END;\n\
+                INSERT INTO t VALUES(2);\nBEGIN;\nINSERT INTO t VALUES(99);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else { return };
+    let wal = wal_paths(&db).0;
+    let v9 = fs::read(&wal).unwrap();
+    assert_eq!(v9[4..8], 9u32.to_le_bytes());
+    assert!(v9.len() > 32);
+    let destination = home.path().join("copies");
+    fs::create_dir(&destination).unwrap();
+    let mut cmd = Command::new(bin);
+    cmd.arg("downgrade-wal").arg(&db).arg(&destination).env("HOME", home.path());
+    let refusal = cmd.output().unwrap();
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("cannot persist disabled triggers"));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+
+    let success = cmd.arg("--archive-disabled-triggers").output().unwrap();
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let path = String::from_utf8(success.stdout).unwrap();
+    let copy = Path::new(path.trim());
+    assert_eq!(fs::read(copy).unwrap()[5], 21);
+    assert_eq!(fs::read(wal_paths(copy).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(fs::read(&wal).unwrap(), v9);
+    assert_eq!(query_column(&old, copy, home.path(), "SELECT a FROM t ORDER BY a"), ["1", "2"]);
+    run_statement(&old, copy, home.path(), "INSERT INTO t VALUES(3);\n");
+    assert_eq!(
+        query_column(bin, copy, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "102", "103"]
+    );
+    let archive = fs::read_to_string(copy.with_file_name("disabled-triggers.sql")).unwrap();
+    run_statement(bin, copy, home.path(), &archive);
+    run_statement(bin, copy, home.path(), "INSERT INTO t VALUES(4);\n");
+    run_statement(bin, copy, home.path(), "ALTER TRIGGER tr ENABLE;\nINSERT INTO t VALUES(5);\n");
+    assert_eq!(
+        query_column(bin, copy, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "5", "102", "103", "104", "105"]
+    );
 }
 
 /// Opening an existing v8 WAL and appending ordinary writes keeps it readable
@@ -2540,8 +2651,7 @@ fn test_v8_wal_replays_and_accepts_trigger_ops() {
         None,
         vibesql_ast::TriggerAction::RawSql("BEGIN SELECT 1; END".to_string()),
     );
-    db.catalog.create_trigger(trigger.clone()).unwrap();
-    db.emit_wal_put_trigger(&trigger);
+    db.put_trigger(trigger.clone()).unwrap();
     db.sync_persistence().unwrap();
     assert_eq!(fs::read(&wal_path).unwrap()[4..8], 9u32.to_le_bytes());
 

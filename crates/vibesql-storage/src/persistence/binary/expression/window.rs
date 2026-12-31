@@ -65,6 +65,7 @@ pub(super) fn write_window_function_spec<W: Write>(
 
 pub(super) fn read_window_function_spec<R: Read>(
     reader: &mut R,
+    read_expression: &mut super::ReadChild<'_, R>,
 ) -> Result<WindowFunctionSpec, StorageError> {
     let tag = read_u8(reader)?;
     match tag {
@@ -74,15 +75,12 @@ pub(super) fn read_window_function_spec<R: Read>(
             let arg_count = read_u32(reader)?;
             let mut args = Vec::new();
             for _ in 0..arg_count {
-                args.push(super::read_expression(reader)?);
+                args.push(read_expression(reader)?);
             }
             // Read filter (optional expression)
             let has_filter = read_u8(reader)?;
-            let filter = if has_filter == 1 {
-                Some(Box::new(super::read_expression(reader)?))
-            } else {
-                None
-            };
+            let filter =
+                if has_filter == 1 { Some(Box::new(read_expression(reader)?)) } else { None };
             Ok(WindowFunctionSpec::Aggregate { name, args, filter })
         }
         1 => {
@@ -91,7 +89,7 @@ pub(super) fn read_window_function_spec<R: Read>(
             let arg_count = read_u32(reader)?;
             let mut args = Vec::new();
             for _ in 0..arg_count {
-                args.push(super::read_expression(reader)?);
+                args.push(read_expression(reader)?);
             }
             Ok(WindowFunctionSpec::Ranking { name, args })
         }
@@ -101,7 +99,7 @@ pub(super) fn read_window_function_spec<R: Read>(
             let arg_count = read_u32(reader)?;
             let mut args = Vec::new();
             for _ in 0..arg_count {
-                args.push(super::read_expression(reader)?);
+                args.push(read_expression(reader)?);
             }
             Ok(WindowFunctionSpec::Value { name, args })
         }
@@ -137,14 +135,17 @@ pub(super) fn write_window_spec<W: Write>(
     Ok(())
 }
 
-pub(super) fn read_window_spec<R: Read>(reader: &mut R) -> Result<WindowSpec, StorageError> {
+pub(super) fn read_window_spec<R: Read>(
+    reader: &mut R,
+    read_expression: &mut super::ReadChild<'_, R>,
+) -> Result<WindowSpec, StorageError> {
     // Read partition_by
     let has_partition_by = read_bool(reader)?;
     let partition_by = if has_partition_by {
         let count = read_u32(reader)?;
         let mut exprs = Vec::new();
         for _ in 0..count {
-            exprs.push(super::read_expression(reader)?);
+            exprs.push(read_expression(reader)?);
         }
         Some(exprs)
     } else {
@@ -161,7 +162,7 @@ pub(super) fn read_window_spec<R: Read>(reader: &mut R) -> Result<WindowSpec, St
 
     // Read frame
     let has_frame = read_bool(reader)?;
-    let frame = if has_frame { Some(read_window_frame(reader)?) } else { None };
+    let frame = if has_frame { Some(read_window_frame(reader, read_expression)?) } else { None };
 
     Ok(WindowSpec { base_window_name: None, partition_by, order_by: None, frame })
 }
@@ -203,7 +204,10 @@ fn write_window_frame<W: Write>(writer: &mut W, frame: &WindowFrame) -> Result<(
     Ok(())
 }
 
-fn read_window_frame<R: Read>(reader: &mut R) -> Result<WindowFrame, StorageError> {
+fn read_window_frame<R: Read>(
+    reader: &mut R,
+    read_expression: &mut super::ReadChild<'_, R>,
+) -> Result<WindowFrame, StorageError> {
     // Read unit
     let unit_tag = read_u8(reader)?;
     let unit = match unit_tag {
@@ -219,11 +223,11 @@ fn read_window_frame<R: Read>(reader: &mut R) -> Result<WindowFrame, StorageErro
     };
 
     // Read start bound
-    let start = read_frame_bound(reader)?;
+    let start = read_frame_bound(reader, read_expression)?;
 
     // Read end bound
     let has_end = read_bool(reader)?;
-    let end = if has_end { Some(read_frame_bound(reader)?) } else { None };
+    let end = if has_end { Some(read_frame_bound(reader, read_expression)?) } else { None };
 
     // Read exclude clause
     let has_exclude = read_bool(reader)?;
@@ -282,17 +286,20 @@ fn write_frame_bound<W: Write>(writer: &mut W, bound: &FrameBound) -> Result<(),
     Ok(())
 }
 
-fn read_frame_bound<R: Read>(reader: &mut R) -> Result<FrameBound, StorageError> {
+fn read_frame_bound<R: Read>(
+    reader: &mut R,
+    read_expression: &mut super::ReadChild<'_, R>,
+) -> Result<FrameBound, StorageError> {
     let tag = read_u8(reader)?;
     match tag {
         0 => Ok(FrameBound::UnboundedPreceding),
         1 => {
-            let expr = Box::new(super::read_expression(reader)?);
+            let expr = Box::new(read_expression(reader)?);
             Ok(FrameBound::Preceding(expr))
         }
         2 => Ok(FrameBound::CurrentRow),
         3 => {
-            let expr = Box::new(super::read_expression(reader)?);
+            let expr = Box::new(read_expression(reader)?);
             Ok(FrameBound::Following(expr))
         }
         4 => Ok(FrameBound::UnboundedFollowing),

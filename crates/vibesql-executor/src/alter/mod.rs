@@ -212,7 +212,7 @@ impl AlterTableExecutor {
             database
                 .emit_wal_replace_table(table_name)
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-            database.emit_wal_trigger_changes(&triggers_before);
+            database.emit_wal_trigger_changes(&triggers_before)?;
         }
 
         result

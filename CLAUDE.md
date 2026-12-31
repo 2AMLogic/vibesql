@@ -249,6 +249,18 @@ On open, the CLI recovers from the latest checkpoint and replays WAL entries wri
 
 The engine lives in `crates/vibesql-storage/src/wal/` (writer, reader, checkpoint, truncate, recovery). DML WAL ops carry an inline `table_name` (WAL format version 2) so `RecoveryManager::apply_op` can route each row mutation back to its table during replay. Since WAL format version 8, `Update`/`Delete` ops locate their row by its effective rowid, not its physical position (compaction and checkpoints both renumber positions, #6893), and every `ALTER TABLE` logs a whole-table `ReplaceTable` image (#6900). Since WAL format version 9, `CREATE TRIGGER`, `ALTER TRIGGER`, `DROP TRIGGER` and the trigger rewrites made by `ALTER TABLE` are logged as `PutTrigger` / `DropTrigger` ops (#6914); TEMP and ATTACHed-database triggers are never logged. Server-mode durability is separate (the replicated server routes writes through the Raft log + MVCC state machine).
 
+To roll a CLI database back to the WAL v8 / snapshot v21 binary, close its session and run
+`vibesql downgrade-wal SOURCE.vbsql OUTPUT_PARENT` with the newer CLI. It takes the source lock,
+recovers committed transactions, and prints the database path in a new private directory under
+`OUTPUT_PARENT`. Open that copy with the older CLI. Keep the source for rollback verification.
+A disabled trigger requires `--archive-disabled-triggers` because v21 cannot store its firing
+state. This option moves disabled definitions out of the copy's catalog into
+`disabled-triggers.sql`. Their names are available in the v8 copy. To restore them after
+upgrading, review the script against any intervening schema changes and execute it with the
+newer CLI. Restored triggers are created after the copy's existing triggers. Conversion fails
+if a disabled trigger has no preserved creation SQL or if the v21 checkpoint writer would
+change an active trigger predicate.
+
 File-backed WALs start at v8. Opening, appending ordinary entries, and checkpointing preserve v8 compatibility. The first batch containing a trigger WAL operation is published atomically with a v9 header. Once upgraded, the WAL requires a v9 reader even if the transaction later rolls back or a checkpoint removes the trigger record. WAL images and binary checkpoints preserve the enabled state. A snapshot or checkpoint holding a disabled persistent trigger is stamped binary format v22, so older binaries report a newer format; all others are still written as v21.
 
 ## Release Flow

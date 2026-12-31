@@ -59,6 +59,19 @@ fn trigger_body_limit_order_rejection(
 }
 
 impl Parser {
+    /// Return the predicate and its verbatim text from a CREATE TRIGGER statement. The
+    /// grammar supplies both boundaries, even with nested CASE or keyword identifiers.
+    pub fn trigger_when_clause(sql: &str) -> Option<(Box<vibesql_ast::Expression>, &str)> {
+        let (tokens, spans) = Lexer::new(sql).tokenize_with_spans().ok()?.into_iter().unzip();
+        let mut parser = Self::new_with_source(tokens, spans, sql.to_owned());
+        let vibesql_ast::Statement::CreateTrigger(trigger) = parser.parse_statement().ok()? else {
+            return None;
+        };
+        let range = parser.trigger_when_tokens?;
+        let source = sql.get(parser.spans[range.start].start..parser.spans[range.end - 1].end)?;
+        Some((trigger.when_condition?, source))
+    }
+
     /// Parse CREATE TRIGGER statement
     ///
     /// Syntax:
@@ -324,9 +337,11 @@ impl Parser {
             // admitted (it is rejected at parse time everywhere else).
             let prev_in_trigger_body = self.in_trigger_body;
             self.in_trigger_body = true;
+            let start = self.position;
             let expr_result = self.parse_expression();
             self.in_trigger_body = prev_in_trigger_body;
             let expr = expr_result?;
+            self.trigger_when_tokens = Some(start..self.position);
             // SQLite rejects a bound parameter / variable in the WHEN clause at
             // create time (triggerE-1.1.1: `WHEN new.a = ?`). NEW/OLD column
             // references are *not* variables and must still be allowed.

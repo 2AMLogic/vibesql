@@ -4,6 +4,7 @@ mod codegen;
 mod commands;
 mod config;
 mod data_io;
+mod downgrade;
 mod executor;
 mod formatter;
 mod repl;
@@ -41,6 +42,7 @@ INTERACTIVE REPL:
 
 SUBCOMMANDS:
   codegen           Generate TypeScript types from database schema
+  downgrade-wal     Recover a separate database copy for the WAL v8 CLI
 
 CONFIGURATION:
   Settings can be configured in ~/.vibesqlrc (TOML format):
@@ -195,6 +197,17 @@ EXAMPLES:
         no_metadata: bool,
     },
 
+    /// Recover a database into a new directory readable by the WAL v8 CLI
+    DowngradeWal {
+        /// Source database path (including its WAL and checkpoint siblings)
+        input: String,
+        /// Parent for the new, private vibesql-v8-* directory
+        output_parent: std::path::PathBuf,
+        /// Keep disabled trigger definitions in disabled-triggers.sql outside the v8 catalog
+        #[arg(long)]
+        archive_disabled_triggers: bool,
+    },
+
     /// Import a SQLite database into VibeSQL format
     #[command(about = "Import a SQLite .db file into VibeSQL")]
     Import {
@@ -237,6 +250,12 @@ fn main() -> anyhow::Result<()> {
         return match cmd {
             Commands::Codegen { schema, output, camel_case, no_metadata } => {
                 run_codegen(database_arg, schema, output, camel_case, no_metadata)
+            }
+            Commands::DowngradeWal { input, output_parent, archive_disabled_triggers } => {
+                let copy =
+                    downgrade::write_v8_copy(&input, &output_parent, archive_disabled_triggers)?;
+                println!("{}", copy.display());
+                Ok(())
             }
             Commands::Import { input, output } => run_import(&input, output.as_deref()),
             Commands::Export { input, output } => run_export(&input, &output),

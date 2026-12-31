@@ -167,6 +167,9 @@ fn execute_statement_for_load(
             // catalog entry would have no sql_definition.
             TriggerExecutor::create_trigger_with_sql(db, &trigger_stmt, Some(original_sql))?;
         }
+        vibesql_ast::Statement::AlterTrigger(stmt) => {
+            TriggerExecutor::alter_trigger(db, &stmt)?;
+        }
         vibesql_ast::Statement::CreateRole(role_stmt) => {
             RoleExecutor::execute_create_role(&role_stmt, db)?;
         }

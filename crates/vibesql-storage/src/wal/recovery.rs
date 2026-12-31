@@ -1162,16 +1162,7 @@ fn replay_put_trigger(db: &mut Database, definition_data: &[u8]) -> Result<(), S
         );
         return Ok(());
     }
-    let name = trigger.name.clone();
-    let result = if db.catalog.trigger_exists_in_schema(&name, trigger.schema.as_deref()) {
-        db.catalog.update_trigger(trigger)
-    } else {
-        db.catalog.create_trigger(trigger)
-    };
-    if let Err(e) = result {
-        log::warn!("Failed to restore trigger {} during recovery: {}", name, e);
-    }
-    Ok(())
+    db.put_trigger(trigger)
 }
 
 /// Record the table a replayed row mutation targets (issue #6787).

@@ -395,21 +395,7 @@ impl Database {
             {
                 continue;
             }
-            match trigger_def.sql_definition.as_ref() {
-                Some(sql) => {
-                    let sql = sql.trim_end_matches(';').trim();
-                    writeln!(writer, "{};", sql)
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-                None => {
-                    writeln!(
-                        writer,
-                        "-- Skipped trigger '{}' (no preserved SQL text)",
-                        trigger_def.name
-                    )
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-            }
+            write_dump_trigger(&mut writer, trigger_def, None)?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -1023,21 +1009,7 @@ impl Database {
             self.catalog.creation_seq(schema_name, &trigger_def.name).unwrap_or(u64::MAX)
         });
         for trigger_def in owned_triggers {
-            match trigger_def.sql_definition.as_ref() {
-                Some(sql) => {
-                    let sql = strip_schema_qualifier(sql.trim_end_matches(';').trim(), schema_name);
-                    writeln!(writer, "{};", sql)
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-                None => {
-                    writeln!(
-                        writer,
-                        "-- Skipped trigger '{}' (no preserved SQL text)",
-                        trigger_def.name
-                    )
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                }
-            }
+            write_dump_trigger(&mut writer, trigger_def, Some(schema_name))?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -1053,6 +1025,31 @@ impl Database {
 
         Ok(())
     }
+}
+
+/// Recreate a trigger in a standalone SQL dump, including its firing state.
+fn write_dump_trigger<W: Write>(
+    writer: &mut W,
+    trigger: &vibesql_catalog::TriggerDefinition,
+    attached_schema: Option<&str>,
+) -> Result<(), StorageError> {
+    let write_error = |e: std::io::Error| StorageError::IoError(e.to_string());
+    if let Some(sql) = &trigger.sql_definition {
+        let sql = sql.trim().trim_end_matches(';');
+        if let Some(schema) = attached_schema {
+            writeln!(writer, "{};", strip_schema_qualifier(sql, schema)).map_err(write_error)?;
+        } else {
+            writeln!(writer, "{sql};").map_err(write_error)?;
+        }
+        if !trigger.enabled {
+            writeln!(writer, "ALTER TRIGGER {} DISABLE;", quote_identifier(&trigger.name))
+                .map_err(write_error)?;
+        }
+    } else {
+        writeln!(writer, "-- Skipped trigger '{}' (no preserved SQL text)", trigger.name)
+            .map_err(write_error)?;
+    }
+    Ok(())
 }
 
 /// Emit `INSERT INTO ...` statements for a table's live (non-deleted) rows.

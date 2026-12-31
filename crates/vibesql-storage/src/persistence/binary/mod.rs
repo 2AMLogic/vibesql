@@ -242,7 +242,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::{
-        format::{BASE_VERSION, MAGIC},
+        format::{MAGIC, VERSION},
         io::*,
         *,
     };
@@ -254,11 +254,11 @@ mod tests {
 
         assert_eq!(buf.len(), 16);
         assert_eq!(&buf[0..5], MAGIC);
-        assert_eq!(buf[5], BASE_VERSION);
+        assert_eq!(buf[5], VERSION);
 
         let mut reader = &buf[..];
         let version = read_header(&mut reader).unwrap();
-        assert_eq!(version, BASE_VERSION);
+        assert_eq!(version, VERSION);
     }
 
     #[test]

@@ -399,6 +399,16 @@ impl WalEntry {
 }
 
 impl WalOp {
+    /// Oldest header compatible with the layout emitted by the current writer.
+    pub(super) fn write_version(&self) -> u32 {
+        match self {
+            Self::PutTrigger { .. } | Self::DropTrigger { .. } => {
+                super::format::WAL_TRIGGER_VERSION
+            }
+            _ => super::format::WAL_BASE_WRITE_VERSION,
+        }
+    }
+
     /// Serialize the operation to bytes
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), StorageError> {
         match self {

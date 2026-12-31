@@ -724,7 +724,7 @@ pub(super) fn execute_rename_table(
     database
         .emit_wal_replace_table(logged_name.canonical())
         .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-    database.emit_wal_trigger_changes(&triggers_before);
+    database.emit_wal_trigger_changes(&triggers_before)?;
 
     Ok(format!("Table '{}' renamed to '{}'", stmt.table_name, stmt.new_table_name))
 }
