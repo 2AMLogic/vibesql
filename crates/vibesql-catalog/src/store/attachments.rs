@@ -112,7 +112,12 @@ impl super::Catalog {
                 && !v.name.to_ascii_lowercase().starts_with(&name_prefix)
         });
         self.triggers.retain(|_, t| {
-            !t.schema.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&canonical))
+            // A TEMP trigger pinned on the detached database goes too: a later
+            // ATTACH reusing the alias is a different database.
+            ![&t.schema, &t.target_schema]
+                .into_iter()
+                .flatten()
+                .any(|s| s.eq_ignore_ascii_case(&canonical))
         });
         self.indexes.retain(|_, idx| !idx.schema().eq_ignore_ascii_case(&canonical));
 

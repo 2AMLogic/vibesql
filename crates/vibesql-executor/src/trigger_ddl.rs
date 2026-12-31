@@ -119,7 +119,7 @@ impl TriggerExecutor {
         // "cannot create trigger on system table" (sqlite3 3.51.0, trigger1-1.9).
         // These messages are produced verbatim via `Other` so the TCL conformance
         // shim passes them through unchanged.
-        if is_system_table_name(&stmt.table_name) {
+        if is_system_table_name(bare) {
             return Err(ExecutorError::Other("cannot create trigger on system table".to_string()));
         }
 

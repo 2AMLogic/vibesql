@@ -260,7 +260,16 @@ impl super::super::Catalog {
     ) -> impl Iterator<Item = &'a TriggerDefinition> + 'a {
         // A qualified DML target pins the binding even for callers that do
         // not separately supply its schema.
-        let (table_name, dml_schema) = match table_name.split_once('.') {
+        // A period can also be part of a quoted name (`main."s.t"`): split
+        // only on a real schema, and never a name the DML schema holds whole.
+        let is_whole_name = dml_schema
+            .and_then(|s| self.get_schema_case_insensitive(self.resolve_schema_name(s)))
+            .is_some_and(|s| s.get_table(table_name, self.case_sensitive_identifiers).is_some());
+        let qualified = table_name.split_once('.').filter(|(owner, _)| {
+            !is_whole_name
+                && self.get_schema_case_insensitive(self.resolve_schema_name(owner)).is_some()
+        });
+        let (table_name, dml_schema) = match qualified {
             Some((owner, table)) => (table, Some(self.resolve_schema_name(owner))),
             None => (table_name, dml_schema),
         };

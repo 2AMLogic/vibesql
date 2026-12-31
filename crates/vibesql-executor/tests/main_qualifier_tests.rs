@@ -555,3 +555,96 @@ fn temp_trigger_keeps_the_view_resolved_at_creation() {
     run_all(&mut db, &["CREATE TEMP VIEW v AS SELECT 3 AS a", "DROP VIEW main.v"]);
     assert!(triggers_named_tm(&db).is_empty());
 }
+
+#[test]
+fn temp_trigger_fires_on_quoted_main_table_containing_a_period() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE main.\"s.t\"(a)",
+            "CREATE TABLE temp.\"s.t\"(z)",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.\"s.t\" \
+             BEGIN INSERT INTO log VALUES(new.a); END",
+            "INSERT INTO main.\"s.t\" VALUES(42)",
+        ],
+    );
+    assert_eq!(query(&db, "SELECT v FROM log"), ["42"]);
+}
+
+#[test]
+fn column_rename_updates_the_runtime_when_clause_in_subqueries() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a,b)",
+            "CREATE TEMP TABLE t(x)",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t \
+             WHEN EXISTS(SELECT 1 WHERE new.b=7) BEGIN INSERT INTO log VALUES(new.a); END",
+            "INSERT INTO main.t VALUES(23,7)",
+            "ALTER TABLE main.t RENAME COLUMN b TO c",
+            "INSERT INTO main.t VALUES(24,7)",
+        ],
+    );
+    assert_eq!(query(&db, "SELECT v FROM log"), ["23", "24"]);
+}
+
+#[test]
+fn column_rename_rewrites_schema_qualified_sources_in_trigger_bodies() {
+    for alter in ["ALTER TABLE main.t RENAME COLUMN b TO c", "ALTER TABLE t RENAME COLUMN b TO c"] {
+        let mut db = Database::new();
+        run_all(
+            &mut db,
+            &[
+                "CREATE TABLE t(a,b)",
+                "CREATE TABLE log(v)",
+                "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t \
+                 BEGIN INSERT INTO log SELECT b FROM main.t; END",
+                alter,
+                "INSERT INTO main.t VALUES(1,2)",
+            ],
+        );
+        assert_eq!(query(&db, "SELECT v FROM log"), ["2"], "{alter}");
+    }
+}
+
+#[test]
+fn temp_trigger_on_qualified_system_table_is_rejected() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE seed(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "INSERT INTO seed DEFAULT VALUES",
+        ],
+    );
+    let err = try_exec(
+        &mut db,
+        "CREATE TEMP TRIGGER tm AFTER INSERT ON main.sqlite_sequence BEGIN SELECT 1; END",
+    )
+    .unwrap_err();
+    assert!(err.contains("cannot create trigger on system table"), "{err}");
+}
+
+#[test]
+fn detach_drops_the_binding_of_a_temp_view_trigger() {
+    let mut db = Database::new();
+    db.catalog.attach_database("aux", ":memory:").unwrap();
+    run_all(
+        &mut db,
+        &[
+            "CREATE VIEW aux.v AS SELECT 1 AS a",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm INSTEAD OF INSERT ON aux.v \
+             BEGIN INSERT INTO log VALUES(new.a); END",
+        ],
+    );
+    db.catalog.detach_database("aux").unwrap();
+    db.catalog.attach_database("aux", ":memory:").unwrap();
+    run_all(&mut db, &["CREATE VIEW aux.v AS SELECT 2 AS a"]);
+    assert!(try_exec(&mut db, "INSERT INTO aux.v VALUES(42)").is_err());
+    assert!(query(&db, "SELECT v FROM log").is_empty());
+}

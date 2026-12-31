@@ -7,8 +7,8 @@ use vibesql_storage::Database;
 use crate::{
     errors::ExecutorError,
     trigger_rename::{
-        rewrite_column_refs_in_trigger_sql_with_quote, rewrite_table_refs_in_trigger_definition,
-        rewrite_table_refs_in_view_sql, RenameTarget,
+        rewrite_column_refs_for_target, rewrite_column_refs_in_trigger_sql_with_quote,
+        rewrite_table_refs_in_trigger_definition, rewrite_table_refs_in_view_sql, RenameTarget,
     },
 };
 
@@ -1108,7 +1108,15 @@ pub(super) fn rewrite_triggers_for_column_rename(
         })
         .collect();
 
-    let renamed_table_lc = table.to_ascii_lowercase();
+    // The exact table the ALTER resolved, however the statement spelled it.
+    let bare = table.split_once('.').map_or(table, |(_, bare)| bare);
+    let resolved = database
+        .catalog
+        .resolve_table_schema_name(table)
+        .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+    let scope = RenameScope::new(database, &resolved, bare);
+
+    let renamed_table_lc = bare.to_ascii_lowercase();
     let old_column_owned = old_column.to_string();
     let table_has_column = move |t: &str, c: &str| -> bool {
         let t_lc = t.to_ascii_lowercase();
@@ -1146,18 +1154,14 @@ pub(super) fn rewrite_triggers_for_column_rename(
         // table only when this trigger fires on the renamed table. Gate the
         // new/old rewrite on that (SQLite rewrites the WHEN clause and body
         // `new.old_col` references for such triggers, e.g. altercol-3.x).
-        // A target pinned to `main` (#7010) is not the subject when a same-named
-        // temp table's column is renamed.
-        let subject_is_renamed = match &existing.target_schema {
-            Some(pinned) => {
-                let bare = table.split_once('.').map_or(table, |(_, bare)| bare);
-                existing.table_name.eq_ignore_ascii_case(bare)
-                    && database.catalog.resolve_table_schema_name(table).is_some_and(|schema| {
-                        schema.eq_ignore_ascii_case(&database.catalog.canonical_schema_name(pinned))
-                    })
-            }
-            None => existing.table_name.eq_ignore_ascii_case(table),
-        };
+        // A same-named table in another schema is not the subject (#7010).
+        let subject_is_renamed = existing.table_name.eq_ignore_ascii_case(bare)
+            && database.catalog.trigger_bound_schema(&existing).is_some_and(|bound| {
+                database.catalog.canonical_schema_name(&bound).eq_ignore_ascii_case(&resolved)
+            });
+        let in_schema =
+            |s: &str| database.catalog.canonical_schema_name(s).eq_ignore_ascii_case(&resolved);
+        let target = scope.target(existing.schema.as_deref(), &in_schema);
         // An ambiguous unqualified reference to the renamed column aborts the
         // ALTER (SQLite: "error in trigger <name>: ambiguous column name: <col>").
         // Map the resolver error to that message, using `Other` so the verbatim
@@ -1168,9 +1172,9 @@ pub(super) fn rewrite_triggers_for_column_rename(
                 name, col
             ))
         };
-        let new_body = rewrite_column_refs_in_trigger_sql_with_quote(
+        let new_body = rewrite_column_refs_for_target(
             &body_text,
-            table,
+            &target,
             old_column,
             new_column,
             &table_has_column,
@@ -1182,9 +1186,9 @@ pub(super) fn rewrite_triggers_for_column_rename(
             .sql_definition
             .as_ref()
             .map(|sql| {
-                rewrite_column_refs_in_trigger_sql_with_quote(
+                rewrite_column_refs_for_target(
                     sql,
-                    table,
+                    &target,
                     old_column,
                     new_column,
                     &table_has_column,
@@ -1219,7 +1223,19 @@ pub(super) fn rewrite_triggers_for_column_rename(
         // its own right. A WHEN clause can only reference the subject table's
         // columns via `NEW`/`OLD`, so rewriting is unambiguous when the trigger
         // fires on the renamed table (altercol-3.3).
-        let new_when_condition = if subject_is_renamed {
+        // Take it from the rewritten text when there is one, which also covers
+        // references inside subqueries.
+        let reparsed_when = new_sql_definition
+            .as_deref()
+            .filter(|sql| Some(*sql) != existing.sql_definition.as_deref())
+            .and_then(|sql| match vibesql_parser::parse_with_arena_fallback(sql) {
+                Ok(vibesql_ast::Statement::CreateTrigger(create)) => create.when_condition,
+                _ => None,
+            });
+        let new_when_condition = if let Some(when) = reparsed_when {
+            let changed = existing.when_condition.as_ref() != Some(&when);
+            Some((when, changed))
+        } else if subject_is_renamed {
             existing.when_condition.as_ref().map(|expr| {
                 let mut rewritten = expr.clone();
                 let changed = vibesql_ast::rename::rename_column_in_expression(
