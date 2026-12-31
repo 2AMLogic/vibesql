@@ -85,10 +85,10 @@
 //!   replicated schema): after the positional pass, enumerate the DEFAULT-firing sites in a
 //!   deterministic order and evaluate each one with the **executor's own DEFAULT evaluator**
 //!   ([`vibesql_executor::evaluate_default_expression`]), **once per firing row** — exactly the
-//!   per-row evaluation `apply_default_values` performs at execution time. (sqlite3 stamps one
-//!   statement-stable `CURRENT_TIMESTAMP` across a multi-row INSERT; VibeSQL's executor has no
-//!   per-statement 'now' cache, so per-row draws are the faithful semantics — see the #5382 review
-//!   notes.) The drawn values travel in `TxnEntry::frozen_defaults`.
+//!   per-row evaluation `apply_default_values_with_batch_context` performs at execution time.
+//!   (sqlite3 stamps one statement-stable `CURRENT_TIMESTAMP` across a multi-row INSERT; VibeSQL's
+//!   executor has no per-statement 'now' cache, so per-row draws are the faithful semantics — see
+//!   the #5382 review notes.) The drawn values travel in `TxnEntry::frozen_defaults`.
 //! - [`substitute_volatile_defaults`] (apply, every replica): repeat the same enumeration against
 //!   the same (replicated, hence identical) schema and splice the values in as literals — the
 //!   executor then never fires the volatile DEFAULT. A site/value count mismatch means the schema
@@ -609,7 +609,7 @@ fn transform_insert_default_sites(
                             // Omitted from an explicit column list: the
                             // DEFAULT fires for every row — one drawn
                             // value per row (matching the executor's
-                            // per-row `apply_default_values`). Append
+                            // per-row `apply_default_values_with_batch_context`). Append
                             // the column and the per-row literals.
                             reject_unfreezable_default(default_expr, &column.name, &schema.name)?;
                             for row in rows.iter_mut() {
