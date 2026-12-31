@@ -50,7 +50,7 @@ impl super::super::Catalog {
     /// The collision check is scoped to the trigger's own schema (see
     /// [`trigger_storage_key`]): creating `temp.tr1` when a `main.tr1` already
     /// exists succeeds, matching SQLite's per-schema trigger namespace.
-    pub fn create_trigger(&mut self, trigger: TriggerDefinition) -> Result<(), CatalogError> {
+    pub fn create_trigger(&mut self, mut trigger: TriggerDefinition) -> Result<(), CatalogError> {
         let key = trigger_storage_key(
             trigger.schema.as_deref(),
             &trigger.name,
@@ -62,6 +62,19 @@ impl super::super::Catalog {
         let trigger_schema =
             trigger.schema.clone().unwrap_or_else(|| crate::DEFAULT_SCHEMA.to_string());
         let trigger_name = trigger.name.clone();
+        // Programmatic callers may supply an unbound TEMP view trigger.
+        if trigger.is_temp()
+            && trigger.timing == vibesql_ast::TriggerTiming::InsteadOf
+            && trigger.target_schema.is_none()
+        {
+            if let Some(crate::ResolvedRelation::View(view)) =
+                self.resolve_relation(&trigger.table_name, None)
+            {
+                trigger.target_schema =
+                    Some(view.schema.as_deref().unwrap_or(crate::DEFAULT_SCHEMA).to_string());
+                trigger.table_name = view.name.clone();
+            }
+        }
         self.triggers.insert(key, trigger);
         self.record_creation_seq(&trigger_schema, &trigger_name);
         Ok(())
@@ -266,18 +279,17 @@ impl super::super::Catalog {
                 // target resolved to, require the trigger's bound schema to match.
                 // When either side cannot be resolved, fall back to the legacy
                 // name-only match so no existing single-schema behavior regresses.
-                && match dml_schema {
-                    Some(dml) => self.trigger_bound_schema(trigger).is_none_or(|bound| {
-                        // View triggers are bound by logical name (`temp`).
-                        self.canonical_schema_name(&bound)
-                            .eq_ignore_ascii_case(&self.canonical_schema_name(dml))
-                    }),
-                    None => true,
-                }
+                && dml_schema.is_none_or(|schema| self.trigger_matches_schema(trigger, schema))
         })
     }
 
-    /// Resolve the internal schema name a trigger is bound to.
+    fn trigger_matches_schema(&self, trigger: &TriggerDefinition, schema: &str) -> bool {
+        self.trigger_bound_schema(trigger).is_none_or(|bound| {
+            self.resolve_schema_name(&bound).eq_ignore_ascii_case(self.resolve_schema_name(schema))
+        })
+    }
+
+    /// Resolve the schema a trigger is bound to.
     ///
     /// SQLite binds a trigger to the table its (unqualified) `table_name`
     /// resolves to *from the trigger's own schema*:
@@ -289,15 +301,14 @@ impl super::super::Catalog {
     /// A trigger with a pinned [`TriggerDefinition::target_schema`] is bound
     /// there, whatever temp tables exist (#7010).
     ///
-    /// Returns the internal schema name (`main` or `temp_<id>`) the trigger is
-    /// bound to, or `None` if the target table cannot be resolved (e.g. it was
-    /// dropped); callers treat `None` as "do not schema-filter".
+    /// A pinned target or view uses the logical schema label (`temp` for the
+    /// session database). A table lookup returns its internal schema name,
+    /// or `None` when the table cannot be resolved.
     pub fn trigger_bound_schema(&self, trigger: &TriggerDefinition) -> Option<String> {
-        if trigger.timing == vibesql_ast::TriggerTiming::InsteadOf {
-            // The target is a view, which table resolution cannot see.
-            self.view_trigger_schema(trigger, None)
-        } else if let Some(schema) = &trigger.target_schema {
+        if let Some(schema) = &trigger.target_schema {
             Some(schema.clone())
+        } else if trigger.timing == vibesql_ast::TriggerTiming::InsteadOf {
+            Some(trigger.schema.as_deref().unwrap_or(crate::DEFAULT_SCHEMA).to_string())
         } else if trigger.is_temp() {
             // The caller may be inside a main/attached trigger or FK action.
             let _scope = self.scoped_unqualified_resolution_restriction(None);
@@ -317,33 +328,6 @@ impl super::super::Catalog {
                 trigger.table_name
             ))
         }
-    }
-
-    /// The logical schema (`main`, `temp`, or an attached name) of the view an
-    /// `INSTEAD OF` trigger is defined on. A `TEMP` trigger with a bare target
-    /// resolves temp, then main, then attached. `dropped` names the schema of a
-    /// view being dropped, which still counts as present.
-    fn view_trigger_schema(
-        &self,
-        trigger: &TriggerDefinition,
-        dropped: Option<&str>,
-    ) -> Option<String> {
-        if let Some(schema) = &trigger.target_schema {
-            return Some(schema.clone());
-        }
-        if !trigger.is_temp() {
-            return Some(trigger.schema.as_deref().unwrap_or(crate::DEFAULT_SCHEMA).to_string());
-        }
-        let name = trigger.table_name.as_str();
-        [crate::TEMP_SCHEMA, crate::DEFAULT_SCHEMA]
-            .into_iter()
-            .chain(self.attached_databases.iter().map(|a| a.name.as_str()))
-            .chain(dropped)
-            .find(|schema| {
-                dropped.is_some_and(|d| d.eq_ignore_ascii_case(schema))
-                    || self.view_exists_in_schema(name, Some(schema))
-            })
-            .map(str::to_string)
     }
 
     /// Drop all triggers defined *on* a table (called when dropping the table).
@@ -418,18 +402,9 @@ impl super::super::Catalog {
             if !trigger.table_name.eq_ignore_ascii_case(&bare_table_name) {
                 return false;
             }
-            match &schema_filter {
-                // Drop only triggers bound to the same internal schema as the
-                // dropped table. When the trigger's binding cannot be resolved
-                // (e.g. its target was already gone), drop it — its only
-                // anchor was the table now being removed.
-                Some(schema) => self
-                    .trigger_bound_schema(trigger)
-                    .is_none_or(|bound| bound.eq_ignore_ascii_case(schema)),
-                // No resolvable owning schema for the dropped table: match by
-                // table name only (mirrors the index-drop fallback).
-                None => true,
-            }
+            schema_filter
+                .as_deref()
+                .is_none_or(|schema| self.trigger_matches_schema(trigger, schema))
         })
     }
 
@@ -446,15 +421,8 @@ impl super::super::Catalog {
     /// DROP VIEW v;   -- v_ins is gone; recreating v + v_ins succeeds
     /// ```
     ///
-    /// This is the view analogue of [`Catalog::drop_table_triggers`] (#5597). It
-    /// is kept separate because views live in a single flat map (not the
-    /// per-schema table maps), so the table-based [`trigger_bound_schema`]
-    /// resolution does not apply to a view target. Instead, schema-awareness is
-    /// derived directly from the `temp`/`main` tag both the view and the trigger
-    /// carry: a temp trigger on a temp view, and a main trigger on a main view.
-    /// This keeps a `main` INSTEAD OF trigger on a `main` view from being dropped
-    /// when a same-named `temp` view is dropped, and vice versa (temp shadows
-    /// main).
+    /// Compare the dropped view with the binding recorded at trigger creation.
+    /// A namesake created or dropped later cannot change that binding.
     ///
     /// `view_name` is the dropped view's name and `view_schema` the schema it
     /// lived in (`None` for main), read *before* the view was removed.
@@ -483,9 +451,7 @@ impl super::super::Catalog {
                     && trigger.table_name.eq_ignore_ascii_case(bare_view_name)
                     // Only the dropped view's triggers: a namesake in another
                     // schema keeps its own.
-                    && self
-                        .view_trigger_schema(trigger, Some(view_schema))
-                        .is_some_and(|bound| bound.eq_ignore_ascii_case(view_schema))
+                    && self.trigger_matches_schema(trigger, view_schema)
             })
             .map(|(key, _)| key.clone())
             .collect();

@@ -985,7 +985,8 @@ fn check_views_after_table_rename(
             &cv.query,
             database,
             new_name,
-            columns.clone(),
+            &columns,
+            view.schema.as_deref(),
         ) {
             return Err(ExecutorError::Other(format!(
                 "error in view {} after rename: ambiguous column name: {}",
@@ -1127,6 +1128,12 @@ pub(super) fn rewrite_triggers_for_column_rename(
     // name-only `get_trigger` resolves temp-first and would rewrite a `temp`
     // trigger twice while leaving its `main` namesake untouched (issue #6296).
     let existing_triggers: Vec<_> = database.catalog.iter_triggers().cloned().collect();
+    let sim = super::drop_column_checks::DropSimulation::for_column_change(
+        database,
+        table,
+        old_column,
+        Some(new_column),
+    );
     let mut pending_updates = Vec::new();
     for existing in existing_triggers {
         let name = existing.name.clone();
@@ -1145,10 +1152,9 @@ pub(super) fn rewrite_triggers_for_column_rename(
             Some(pinned) => {
                 let bare = table.split_once('.').map_or(table, |(_, bare)| bare);
                 existing.table_name.eq_ignore_ascii_case(bare)
-                    && database
-                        .catalog
-                        .resolve_table_schema_name(table)
-                        .is_some_and(|schema| schema.eq_ignore_ascii_case(pinned))
+                    && database.catalog.resolve_table_schema_name(table).is_some_and(|schema| {
+                        schema.eq_ignore_ascii_case(&database.catalog.canonical_schema_name(pinned))
+                    })
             }
             None => existing.table_name.eq_ignore_ascii_case(table),
         };
@@ -1197,7 +1203,8 @@ pub(super) fn rewrite_triggers_for_column_rename(
         if !database.writable_schema() {
             if let Some(col) =
                 super::drop_column_checks::find_ambiguous_column_in_trigger_after_column_rename(
-                    &new_body, database, table, old_column, new_column,
+                    &new_body,
+                    &sim.in_schema(existing.schema.as_deref()),
                 )
             {
                 return Err(ExecutorError::Other(format!(
@@ -1433,6 +1440,12 @@ pub(super) fn rewrite_views_for_column_rename(
     // post-rename re-resolution of the whole query (SQLite:
     // "error in view <name> after rename: ambiguous column name: <col>") —
     // aborts the whole ALTER before any view is mutated.
+    let sim = super::drop_column_checks::DropSimulation::for_column_change(
+        database,
+        table,
+        old_column,
+        Some(new_column),
+    );
     let view_names = database.catalog.list_views();
     let mut pending: Vec<(String, String, vibesql_ast::SelectStmt)> = Vec::new();
     for name in view_names {
@@ -1470,7 +1483,8 @@ pub(super) fn rewrite_views_for_column_rename(
             continue;
         };
         if let Some(col) = super::drop_column_checks::find_ambiguous_column_in_query(
-            &cv.query, database, table, old_column, new_column,
+            &cv.query,
+            &sim.in_schema(view.schema.as_deref()),
         ) {
             return Err(ExecutorError::Other(format!(
                 "error in view {} after rename: ambiguous column name: {}",

@@ -21,10 +21,9 @@ pub struct TriggerDefinition {
     pub event: TriggerEvent,
     /// Table name the trigger is on
     pub table_name: String,
-    /// Schema the `ON` target is pinned to when the bare `table_name` would not
-    /// resolve there on its own: `Some("main")` for a `TEMP` trigger written
-    /// `ON main.<table>`, which must not bind to a same-named temp table
-    /// (#7010). `None` otherwise. Not persisted: only temp triggers set it.
+    /// The resolved schema of a TEMP trigger's view or explicitly main-qualified table.
+    /// Stored separately so `table_name` stays bare when a namesake exists.
+    /// Only session-local triggers need this binding.
     pub target_schema: Option<String>,
     /// Granularity (ROW or STATEMENT)
     pub granularity: TriggerGranularity,

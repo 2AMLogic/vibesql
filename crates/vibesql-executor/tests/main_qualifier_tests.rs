@@ -470,3 +470,88 @@ fn drop_column_rejects_bare_reference_to_altered_table_without_shadow() {
     let err = try_exec(&mut db, "ALTER TABLE main.t DROP COLUMN b").unwrap_err();
     assert!(err.contains("error in trigger tm after drop column: no such column: b"), "{err}");
 }
+
+#[test]
+fn rename_column_checks_a_main_trigger_in_its_own_schema() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a,b)",
+            "CREATE TEMP TABLE t(a,b)",
+            "CREATE TABLE lookup(c)",
+            "INSERT INTO lookup VALUES(42)",
+            "CREATE TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT c FROM t, lookup; END",
+        ],
+    );
+    let err = try_exec(&mut db, "ALTER TABLE main.t RENAME COLUMN b TO c").unwrap_err();
+    assert!(err.contains("error in trigger tr after rename: ambiguous column name: c"), "{err}");
+    run_all(&mut db, &["INSERT INTO main.t VALUES (1,2)"]);
+    assert_eq!(query(&db, "SELECT b FROM main.t"), ["2"]);
+}
+
+#[test]
+fn drop_column_checks_views_in_their_attached_schema() {
+    let mut db = Database::new();
+    db.catalog.attach_database("aux", ":memory:").expect("attach aux");
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a,b)",
+            "CREATE TABLE aux.z(k,spare,other)",
+            "CREATE VIEW aux.v AS SELECT k FROM z",
+            "ALTER TABLE main.t DROP COLUMN b",
+            "CREATE TEMP TABLE z(x)",
+            "ALTER TABLE aux.z DROP COLUMN spare",
+        ],
+    );
+    let err = try_exec(&mut db, "ALTER TABLE aux.z DROP COLUMN k").unwrap_err();
+    assert!(err.contains("error in view v after drop column: no such column: k"), "{err}");
+
+    // An unrelated attachment can even contain a broken namesake of aux.v.
+    db.catalog.attach_database("other", ":memory:").expect("attach other");
+    run_all(
+        &mut db,
+        &["CREATE VIEW other.v AS SELECT k FROM missing", "ALTER TABLE aux.z DROP COLUMN other"],
+    );
+}
+
+#[test]
+fn drop_column_resolves_a_shadowing_view_in_a_temp_trigger_body() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE t(a,b)",
+            "CREATE TABLE log(v)",
+            "CREATE TEMP TRIGGER tm AFTER INSERT ON main.t BEGIN INSERT INTO log SELECT b FROM t; END",
+            "CREATE TEMP VIEW t AS SELECT 42 AS b",
+            "ALTER TABLE main.t DROP COLUMN b",
+            "INSERT INTO main.t VALUES (1)",
+        ],
+    );
+    assert_eq!(take_log(&mut db), ["42"]);
+}
+
+#[test]
+fn temp_trigger_keeps_the_view_resolved_at_creation() {
+    let mut db = Database::new();
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE log(v)",
+            "CREATE VIEW v AS SELECT 1 AS a",
+            "CREATE TEMP TRIGGER tm INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES(new.a); END",
+            "CREATE TEMP VIEW v AS SELECT 2 AS a",
+            "INSERT INTO main.v VALUES (7)",
+        ],
+    );
+    assert_eq!(take_log(&mut db), ["7"]);
+    let err = try_exec(&mut db, "INSERT INTO temp.v VALUES (8)").unwrap_err();
+    assert!(err.contains("without INSTEAD OF trigger"), "{err}");
+    run_all(&mut db, &["DROP VIEW temp.v", "INSERT INTO main.v VALUES (9)"]);
+    assert_eq!(take_log(&mut db), ["9"]);
+
+    run_all(&mut db, &["CREATE TEMP VIEW v AS SELECT 3 AS a", "DROP VIEW main.v"]);
+    assert!(triggers_named_tm(&db).is_empty());
+}

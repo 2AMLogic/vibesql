@@ -28,7 +28,9 @@ use vibesql_ast::{
     FrameBound, FromClause, InsertSource, OnConflictAction, PseudoTable, SelectItem, SelectStmt,
     Statement, TableConstraintKind, TriggerAction, WhereClause, WindowFunctionSpec, WindowSpec,
 };
-use vibesql_catalog::{TableSchema, TriggerDefinition, ViewDefinition};
+use vibesql_catalog::{
+    ResolvedRelation, TableSchema, TriggerDefinition, ViewDefinition, DEFAULT_SCHEMA, TEMP_SCHEMA,
+};
 use vibesql_storage::Database;
 
 use crate::errors::ExecutorError;
@@ -98,6 +100,12 @@ fn table_schema_label(database: &Database, table_name: &str) -> String {
     }
 }
 
+/// Unqualified references in a persistent object bind in its owning schema.
+fn body_scope(owner: Option<&str>) -> Option<&str> {
+    let owner = owner.unwrap_or(DEFAULT_SCHEMA);
+    (!owner.eq_ignore_ascii_case(TEMP_SCHEMA)).then_some(owner)
+}
+
 /// Shared pre-/post-check walk over every view and trigger *in `table_name`'s
 /// own schema* (see [`precheck_schema_objects`] for why this is scoped rather
 /// than whole-catalog).
@@ -133,21 +141,13 @@ fn check_schema_objects(
 
     let suffix = if dropped.is_some() { " after drop column" } else { "" };
 
-    // Views/triggers in this catalog are only ever tagged `None` (main) or
-    // `Some("temp")` (see `ViewDefinition`/`TriggerDefinition::schema` — there
-    // is no attached-database tag), so the re-parse scope collapses to a
-    // binary temp/non-temp split: an object is in-scope only when its OWN
-    // `is_temp()` matches whether the ALTERED TABLE's schema is temp. Scoping
-    // by the object's own declared schema (not the table it targets) matches
-    // SQLite, where e.g. a `CREATE TEMP TRIGGER ... ON <main table>` is
-    // reloaded by a `temp`-schema re-parse, not a `main` one.
-    let owner_is_temp = table_schema_label(database, table_name).eq_ignore_ascii_case("temp");
-
-    // Resolve the altered table to its canonical catalog name once so FROM
-    // references in any spelling ("T1", "main.t1", ...) simulate the drop.
-    let sim = DropSimulation::new(database, dropped);
-
     let altered_schema = table_schema_label(database, table_name);
+    let same_schema =
+        |owner: Option<&str>| owner.unwrap_or(DEFAULT_SCHEMA).eq_ignore_ascii_case(&altered_schema);
+    let sim = match dropped {
+        Some((table, column)) => DropSimulation::for_column_change(database, table, column, None),
+        None => DropSimulation::new(database),
+    };
     let altered_name = table_name.rsplit('.').next().unwrap_or(table_name);
     // A temp trigger pinned on the altered table (`ON main.<table>`, #7010)
     // depends on it although another schema owns the trigger.
@@ -173,7 +173,7 @@ fn check_schema_objects(
     let mut objects: Vec<(u64, SchemaObject<'_>)> = database
         .catalog
         .iter_views()
-        .filter(|view| view.is_temp() == owner_is_temp)
+        .filter(|view| same_schema(view.schema.as_deref()))
         .map(|view| {
             (
                 object_creation_seq(database, view.schema.as_deref(), &view.name),
@@ -184,7 +184,7 @@ fn check_schema_objects(
             database
                 .catalog
                 .iter_triggers()
-                .filter(|trigger| trigger.is_temp() == owner_is_temp || pinned_here(trigger))
+                .filter(|trigger| same_schema(trigger.schema.as_deref()) || pinned_here(trigger))
                 .map(|trigger| {
                     (
                         object_creation_seq(database, trigger.schema.as_deref(), &trigger.name),
@@ -202,18 +202,7 @@ fn check_schema_objects(
     });
 
     for (_, object) in objects {
-        // Temp tables are invisible to main's views and triggers.
-        let object_is_temp = match &object {
-            SchemaObject::View(view) => view.is_temp(),
-            SchemaObject::Trigger(trigger) => trigger.is_temp(),
-        };
-        let _scope = (!object_is_temp
-            && altered_schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
-        .then(|| {
-            database.catalog.scoped_unqualified_resolution_restriction(Some(
-                database.catalog.canonical_schema_name(vibesql_catalog::DEFAULT_SCHEMA),
-            ))
-        });
+        let sim = sim.in_schema(object.schema());
         match object {
             SchemaObject::View(view) => {
                 // SQLite's schema re-parse resolves each view's body, so a view
@@ -351,6 +340,13 @@ impl SchemaObject<'_> {
         }
     }
 
+    fn schema(&self) -> Option<&str> {
+        match self {
+            Self::View(view) => view.schema.as_deref(),
+            Self::Trigger(trigger) => trigger.schema.as_deref(),
+        }
+    }
+
     fn is_trigger(&self) -> bool {
         matches!(self, SchemaObject::Trigger(_))
     }
@@ -427,17 +423,19 @@ impl BrokenSchemaObjects {
 /// rewrite pass itself walks the whole catalog, and the fallback decision is
 /// genuinely per-object in SQLite.
 pub(super) fn snapshot_broken_schema_objects(database: &Database) -> BrokenSchemaObjects {
-    let sim = DropSimulation::new(database, None);
+    let sim = DropSimulation::new(database);
     let mut broken = BrokenSchemaObjects::default();
     for view in database.catalog.iter_views() {
         if find_missing_table_in_view(view, database).is_some()
-            || find_missing_column_in_view(view, &sim).is_some()
+            || find_missing_column_in_view(view, &sim.in_schema(view.schema.as_deref())).is_some()
         {
             broken.views.insert((view.is_temp(), view.name.to_ascii_lowercase()));
         }
     }
     for trigger in database.catalog.iter_triggers() {
-        if find_trigger_resolution_error(trigger, &sim).is_some() {
+        if find_trigger_resolution_error(trigger, &sim.in_schema(trigger.schema.as_deref()))
+            .is_some()
+        {
             broken.triggers.insert((trigger.is_temp(), trigger.name.to_ascii_lowercase()));
         }
     }
@@ -458,69 +456,47 @@ pub(super) fn snapshot_broken_schema_objects(database: &Database) -> BrokenSchem
 /// `columns_of_relation` reads, since `sqlite_master`/DML resolution reads
 /// the catalog) is not re-synced until `sync_catalog_schema_from_storage`
 /// runs *after* the whole ALTER — including trigger/view rewriting — returns
-/// (`alter/mod.rs`). Without the `renamed` simulation, a post-rename
+/// (`alter/mod.rs`). Without the column-change simulation, a post-rename
 /// re-validation (see [`find_ambiguous_column_in_query`]) would resolve the
 /// altered table's columns as they were *before* the rename, silently
 /// missing exactly the newly-introduced ambiguity it exists to catch
 /// (altercol.test 16.1.1).
+#[derive(Clone, Copy)]
 pub(super) struct DropSimulation<'a> {
     db: &'a Database,
-    /// `(canonical altered-table name, dropped column)`; `None` = pre-check.
-    dropped: Option<(String, &'a str)>,
-    /// `(canonical altered-table name, old column, new column)`; `None` when
-    /// not simulating a rename.
-    renamed: Option<(String, &'a str, &'a str)>,
-    /// Schema of the altered table, telling `main.t` from `temp.t`.
-    altered_schema: Option<String>,
-    /// `(new table name, columns)` when simulating `ALTER TABLE ... RENAME
-    /// TO <new table name>` ahead of the catalog mutation: a FROM-clause
-    /// reference to the new name resolves to the renamed table's columns
-    /// even though no table of that name exists in the catalog yet.
-    table_renamed: Option<(String, Vec<String>)>,
+    /// Unqualified relation lookup in the body currently being validated.
+    scope: Option<&'a str>,
+    column_change: Option<ColumnChange<'a>>,
+    table_renamed: Option<(&'a str, &'a [String])>,
+}
+
+#[derive(Clone, Copy)]
+struct ColumnChange<'a> {
+    table: &'a TableSchema,
+    old: &'a str,
+    /// `None` for DROP COLUMN.
+    new: Option<&'a str>,
 }
 
 impl<'a> DropSimulation<'a> {
-    pub(super) fn new(db: &'a Database, dropped: Option<(&str, &'a str)>) -> Self {
-        let altered_schema =
-            dropped.and_then(|(table, _)| db.catalog.resolve_table_schema_name(table));
-        let dropped = dropped.map(|(table, column)| {
-            let canonical = db
-                .catalog
-                .get_table(table)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| table.to_string());
-            (canonical, column)
-        });
-        DropSimulation { db, dropped, renamed: None, altered_schema, table_renamed: None }
+    fn new(db: &'a Database) -> Self {
+        Self { db, scope: None, column_change: None, table_renamed: None }
     }
 
-    /// Simulate a table as already renamed to `new_table` (whose columns are
-    /// `columns`), ahead of the drop+create that performs the rename.
-    fn new_for_table_rename(db: &'a Database, new_table: &str, columns: Vec<String>) -> Self {
-        DropSimulation {
-            db,
-            dropped: None,
-            renamed: None,
-            altered_schema: None,
-            table_renamed: Some((new_table.to_string(), columns)),
-        }
+    /// Resolve the ALTER target before entering any dependent object's scope.
+    pub(super) fn for_column_change(
+        db: &'a Database,
+        name: &str,
+        old: &'a str,
+        new: Option<&'a str>,
+    ) -> Self {
+        let column_change =
+            db.catalog.get_table(name).map(|table| ColumnChange { table, old, new });
+        Self { column_change, ..Self::new(db) }
     }
 
-    /// Simulate `table`'s `old_col` as already renamed to `new_col`, ahead of
-    /// the catalog re-sync that only happens after the whole ALTER returns.
-    fn new_for_rename(db: &'a Database, table: &str, old_col: &'a str, new_col: &'a str) -> Self {
-        let canonical = db
-            .catalog
-            .get_table(table)
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| table.to_string());
-        DropSimulation {
-            db,
-            dropped: None,
-            renamed: Some((canonical, old_col, new_col)),
-            altered_schema: db.catalog.resolve_table_schema_name(table),
-            table_renamed: None,
-        }
+    pub(super) fn in_schema(self, owner: Option<&'a str>) -> Self {
+        Self { scope: body_scope(owner), ..self }
     }
 
     /// The (possibly simulated) column names of a FROM-clause relation, or
@@ -531,45 +507,29 @@ impl<'a> DropSimulation<'a> {
         if let Some((new_table, columns)) = &self.table_renamed {
             let bare = name.rsplit('.').next().unwrap_or(name);
             if bare.eq_ignore_ascii_case(new_table) {
-                return Some(columns.clone());
+                return Some(columns.to_vec());
             }
         }
-        if let Some(schema) = self.db.catalog.get_table(name) {
-            let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-            // Even a bare FROM name can resolve to a namesake in another schema.
-            let is_altered_table = |altered: &str| {
-                schema.name.eq_ignore_ascii_case(altered)
-                    && self
-                        .db
-                        .catalog
-                        .resolve_table_schema_name(name)
-                        .as_deref()
-                        .zip(self.altered_schema.as_deref())
-                        .is_some_and(|(resolved, owner)| resolved.eq_ignore_ascii_case(owner))
-            };
-            if let Some((altered, dropped_col)) = &self.dropped {
-                if is_altered_table(altered) {
-                    cols.retain(|c| !c.eq_ignore_ascii_case(dropped_col));
-                }
+        match self.db.catalog.resolve_relation(name, self.scope)? {
+            ResolvedRelation::View(view) => view.columns.clone(),
+            ResolvedRelation::Table { table, .. } => {
+                // Both lookups borrow the same immutable catalog. Only change
+                // columns of the exact table the ALTER statement resolved.
+                let change = self.column_change.filter(|c| std::ptr::eq(c.table, table));
+                Some(
+                    table
+                        .columns
+                        .iter()
+                        .filter_map(|col| match change {
+                            Some(c) if c.old.eq_ignore_ascii_case(&col.name) => {
+                                c.new.map(str::to_string)
+                            }
+                            _ => Some(col.name.clone()),
+                        })
+                        .collect(),
+                )
             }
-            if let Some((altered, old_col, new_col)) = &self.renamed {
-                if is_altered_table(altered) {
-                    for c in cols.iter_mut() {
-                        if c.eq_ignore_ascii_case(old_col) {
-                            *c = (*new_col).to_string();
-                        }
-                    }
-                }
-            }
-            return Some(cols);
         }
-        if let Some(view) = self.db.catalog.get_view(name) {
-            // A lax-created (unresolved) view has no column list; validating
-            // objects built on top of it is skipped — the broken view itself
-            // is reported directly when its own turn comes.
-            return view.columns.clone();
-        }
-        None
     }
 }
 
@@ -671,22 +631,20 @@ fn relations_of_from<'a>(
 /// Only cycles passing through `view` itself are reported, so a view that
 /// merely reads from some *other* circular view is attributed to that view.
 fn view_is_circular(db: &Database, view: &ViewDefinition) -> bool {
-    let target = view.name.to_ascii_lowercase();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = view_from_relations(view);
-    while let Some(name) = stack.pop() {
-        let bare = name.rsplit('.').next().unwrap_or(&name).to_ascii_lowercase();
-        if bare == target {
-            return true;
-        }
-        if !visited.insert(bare) {
+    let mut visited = HashSet::new();
+    let mut pending = vec![view];
+    while let Some(current) = pending.pop() {
+        if !visited.insert((current.schema.as_deref(), current.name.as_str())) {
             continue;
         }
-        if db.catalog.get_table(&name).is_some() {
-            continue;
-        }
-        if let Some(next) = db.catalog.get_view(&name) {
-            stack.extend(view_from_relations(next));
+        let scope = body_scope(current.schema.as_deref());
+        for name in view_from_relations(current) {
+            if let Some(ResolvedRelation::View(next)) = db.catalog.resolve_relation(&name, scope) {
+                if std::ptr::eq(next, view) {
+                    return true;
+                }
+                pending.push(next);
+            }
         }
     }
     false
@@ -962,20 +920,16 @@ fn first_missing_in_window_spec(spec: &WindowSpec, scope: &ViewScope) -> Option<
 /// ordering: schema rename, then trigger rewrite, then view rewrite) — but
 /// NOT yet to the *catalog* copy, which is only re-synced after the whole
 /// ALTER (including this validation) returns. `table`/`old_column`/
-/// `new_column` drive a [`DropSimulation::new_for_rename`] so `table`'s
+/// `new_column` drive a [`DropSimulation::for_column_change`] so `table`'s
 /// columns resolve as they will look once synced, rather than the catalog's
 /// still-stale pre-rename list (without this, `table` would never appear to
 /// own `new_column`, and the ambiguity this function exists to catch could
 /// never be detected).
 pub(super) fn find_ambiguous_column_in_query(
     query: &SelectStmt,
-    database: &Database,
-    table: &str,
-    old_column: &str,
-    new_column: &str,
+    sim: &DropSimulation,
 ) -> Option<String> {
-    let sim = DropSimulation::new_for_rename(database, table, old_column, new_column);
-    first_ambiguous_in_select(query, &sim, false)
+    first_ambiguous_in_select(query, sim, false)
 }
 
 /// Post-`RENAME TO` re-resolution of a dependent view's (already
@@ -994,9 +948,13 @@ pub(super) fn find_ambiguous_column_after_table_rename(
     query: &SelectStmt,
     database: &Database,
     new_table: &str,
-    columns: Vec<String>,
+    columns: &[String],
+    owner: Option<&str>,
 ) -> Option<String> {
-    let sim = DropSimulation::new_for_table_rename(database, new_table, columns);
+    let sim = DropSimulation {
+        table_renamed: Some((new_table, columns)),
+        ..DropSimulation::new(database).in_schema(owner)
+    };
     first_ambiguous_in_select(query, &sim, true)
 }
 
@@ -1015,17 +973,13 @@ pub(super) fn find_ambiguous_column_after_table_rename(
 /// resolver does not model are skipped (never a false positive).
 pub(super) fn find_ambiguous_column_in_trigger_after_column_rename(
     body_sql: &str,
-    database: &Database,
-    table: &str,
-    old_column: &str,
-    new_column: &str,
+    sim: &DropSimulation,
 ) -> Option<String> {
     let statements = crate::trigger_execution::TriggerFirer::parse_trigger_sql(body_sql).ok()?;
-    let sim = DropSimulation::new_for_rename(database, table, old_column, new_column);
     statements.iter().find_map(|stmt| match stmt {
-        Statement::Select(select) => first_ambiguous_in_select(select, &sim, false),
+        Statement::Select(select) => first_ambiguous_in_select(select, sim, false),
         Statement::Insert(insert) => match &insert.source {
-            InsertSource::Select(select) => first_ambiguous_in_select(select, &sim, false),
+            InsertSource::Select(select) => first_ambiguous_in_select(select, sim, false),
             _ => None,
         },
         _ => None,
@@ -1432,7 +1386,8 @@ fn find_trigger_resolution_error(
     //    bare name instead (altercol/alter.test 17.1 vs 17.3: `error in trigger u7t: no such table:
     //    main.u8` for a main-schema trigger, but `error in trigger uu7t: no such table: u8` for the
     //    TEMP-schema namesake — verified against sqlite3 3.51.0).
-    if let Some(missing) = find_missing_table_in_statements(&statements, sim.db, trigger.is_temp())
+    if let Some(missing) =
+        missing_table_in_statements(&statements, sim.db, sim.scope, &mut HashSet::new())
     {
         return Some(format!("no such table: {}", missing));
     }
@@ -2021,33 +1976,6 @@ fn find_missing_pseudo_in_trigger(
 // Missing-table resolution in trigger bodies
 // ============================================================================
 
-/// First base-table reference in `statements` (INSERT/UPDATE/DELETE targets and
-/// FROM-clause tables, in SQL text order) that resolves to neither a table nor a
-/// view — named the way SQLite's `no such table:` message spells it. An
-/// unqualified name is reported as `main.<name>` when `owner_is_temp` is
-/// `false` (the referencing trigger lives in the main schema), or bare
-/// `<name>` when `owner_is_temp` is `true` (the referencing trigger lives in
-/// the `temp` schema — see the call site in [`find_trigger_resolution_error`]).
-/// CTE names in scope are excluded (they are not base tables), and the check
-/// is skipped (returns `None`) for anything it cannot judge — conservative in
-/// the direction that never blocks an ALTER SQLite allows.
-///
-/// A reference that resolves to a **view** is expanded: SQLite's schema
-/// re-parse resolves a trigger body's reference to a view by expanding that
-/// view, so a trigger that writes to / reads from a view whose own body names
-/// a missing table reports the *view's* missing table (altertab.test 24.2.1:
-/// `INSERT INTO v1 ...` with `v1 AS SELECT * FROM nosuchtable` → `error in
-/// trigger AFTER: no such table: main.nosuchtable`).
-fn find_missing_table_in_statements(
-    statements: &[Statement],
-    db: &Database,
-    owner_is_temp: bool,
-) -> Option<String> {
-    let qualifier = if owner_is_temp { None } else { Some("main") };
-    let mut visiting: HashSet<String> = HashSet::new();
-    missing_table_in_statements(statements, db, qualifier, &mut visiting)
-}
-
 /// First missing base table reachable from `view`'s defining query (its own
 /// FROM clauses, CTE bodies, expression subqueries, and — transitively — the
 /// bodies of any views it selects from), spelled the way SQLite's `no such
@@ -2083,18 +2011,10 @@ fn missing_table_in_view(
     let reparsed = view.sql_definition.as_deref().and_then(reparse_view_query);
     let query = reparsed.unwrap_or_else(|| view.query.clone());
     let statements = [Statement::Select(Box::new(query))];
-    let qualifier = if view.is_temp() {
-        None
-    } else {
-        Some(view.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA))
-    };
-    missing_table_in_statements(&statements, db, qualifier, visiting)
+    missing_table_in_statements(&statements, db, body_scope(view.schema.as_deref()), visiting)
 }
 
-/// Shared worker for [`find_missing_table_in_statements`] and
-/// [`missing_table_in_view`]. `qualifier` is the schema prefix used to spell
-/// an unqualified missing name (`None` = report it bare, as for a TEMP-schema
-/// owner).
+/// Resolve body references in the owning schema, expanding nested views in their own scope.
 fn missing_table_in_statements(
     statements: &[Statement],
     db: &Database,
@@ -2121,21 +2041,20 @@ fn missing_table_in_statements(
         if bare.len() >= 7 && bare.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
             continue;
         }
-        // Resolve as written (handles `schema.table`, temp shadowing, and the
-        // implicit main schema) and, failing that, by its bare name.
-        if db.catalog.get_table(&name).is_some() || db.catalog.get_table(bare).is_some() {
-            continue;
-        }
-        if let Some(view) = db.catalog.get_view(&name).or_else(|| db.catalog.get_view(bare)) {
-            if let Some(missing) = missing_table_in_view(view, db, visiting) {
-                return Some(missing);
+        match db.catalog.resolve_relation(&name, qualifier) {
+            Some(ResolvedRelation::Table { .. }) => {}
+            Some(ResolvedRelation::View(view)) => {
+                if let Some(missing) = missing_table_in_view(view, db, visiting) {
+                    return Some(missing);
+                }
             }
-            continue;
+            None => {
+                return Some(match qualifier {
+                    Some(schema) if !name.contains('.') => format!("{schema}.{name}"),
+                    _ => name,
+                })
+            }
         }
-        return Some(match qualifier {
-            Some(schema) if !name.contains('.') => format!("{}.{}", schema, name),
-            _ => name,
-        });
     }
     None
 }
