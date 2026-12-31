@@ -108,6 +108,9 @@ pub enum ExecutorError {
     /// SQLite-compatible error message (output as-is without prefix)
     /// Used when we need to match SQLite's exact error message format
     SqliteCompatError(String),
+    /// An internal AUTOINCREMENT write failed. The caller's conflict clause
+    /// applies to the target table, so this error always aborts the statement.
+    SequenceWriteFailed(Box<ExecutorError>),
     StorageError(String),
     SubqueryReturnedMultipleRows {
         expected: usize,
@@ -761,6 +764,7 @@ impl std::fmt::Display for ExecutorError {
                 // Output the message as-is without any prefix (for SQLite compatibility)
                 write!(f, "{}", msg)
             }
+            ExecutorError::SequenceWriteFailed(err) => err.fmt(f),
             ExecutorError::StorageError(msg) => {
                 write!(f, "{}", vibe_msg!("executor-storage-error", message = msg.as_str()))
             }

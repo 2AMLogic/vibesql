@@ -48,6 +48,7 @@ pub fn load_sql_dump<P: AsRef<Path>>(path: P) -> Result<Database, ExecutorError>
 
     // Create a new database to populate
     let mut db = Database::new();
+    let mut saved_sequence_schemas = Vec::new();
 
     // Execute each statement
     for (idx, stmt_sql) in statements.iter().enumerate() {
@@ -69,15 +70,16 @@ pub fn load_sql_dump<P: AsRef<Path>>(path: P) -> Result<Database, ExecutorError>
         })?;
 
         // Execute the statement
-        execute_statement_for_load(&mut db, statement, trimmed).map_err(|e| {
-            ExecutorError::Other(format!(
-                "Failed to execute statement {} in {:?}: {}\nStatement: {}",
-                idx + 1,
-                path.as_ref(),
-                e,
-                truncate_for_error(trimmed, 100)
-            ))
-        })?;
+        execute_statement_for_load(&mut db, statement, trimmed, &mut saved_sequence_schemas)
+            .map_err(|e| {
+                ExecutorError::Other(format!(
+                    "Failed to execute statement {} in {:?}: {}\nStatement: {}",
+                    idx + 1,
+                    path.as_ref(),
+                    e,
+                    truncate_for_error(trimmed, 100)
+                ))
+            })?;
     }
 
     Ok(db)
@@ -91,6 +93,7 @@ fn execute_statement_for_load(
     db: &mut Database,
     statement: vibesql_ast::Statement,
     original_sql: &str,
+    saved_sequence_schemas: &mut Vec<String>,
 ) -> Result<(), ExecutorError> {
     match statement {
         vibesql_ast::Statement::CreateSchema(schema_stmt) => {
@@ -104,6 +107,29 @@ fn execute_statement_for_load(
             }
         }
         vibesql_ast::Statement::CreateTable(create_stmt) => {
+            let (schema, name) =
+                crate::information_schema::parse_qualified_name(&create_stmt.table_name);
+            if crate::autoincrement::is_sqlite_sequence_table(name) {
+                let schema = if create_stmt.temporary
+                    || schema.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                {
+                    db.catalog.temp_schema_name()
+                } else {
+                    schema
+                };
+                if !saved_sequence_schemas.iter().any(|saved| saved.eq_ignore_ascii_case(schema)) {
+                    saved_sequence_schemas.push(schema.to_owned());
+                    // Earlier AUTOINCREMENT tables implicitly created this table
+                    // and their live rows may already have bumped its counters.
+                    // Drop it so the saved definition (which ALTER TABLE may
+                    // have changed) and rows are replayed in its place.
+                    let qualified = format!("{schema}.{name}");
+                    if db.get_table(&qualified).is_some() {
+                        db.drop_table(&qualified)
+                            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+                    }
+                }
+            }
             // Trusted replay of the engine's own persisted dump. A dump must
             // always round-trip, so we bypass the user-facing reserved-name and
             // duplicate-column guards: a `sqlite_`-prefixed table that
@@ -150,7 +176,7 @@ fn execute_statement_for_load(
                     decode_dump_vector(expr)?;
                 }
             }
-            InsertExecutor::execute(db, &insert_stmt)?;
+            InsertExecutor::execute_preserving_sequences(db, &insert_stmt, saved_sequence_schemas)?;
         }
         vibesql_ast::Statement::Update(update_stmt) => {
             UpdateExecutor::execute(&update_stmt, db)?;
