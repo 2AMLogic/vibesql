@@ -1388,13 +1388,17 @@ fn write_trigger_record<W: Write>(
         }
     }
 
-    // Write granularity as u8 (0 = Row, 1 = Statement)
-    let granularity = match trigger.granularity {
-        vibesql_ast::TriggerGranularity::Row => 0u8,
-        vibesql_ast::TriggerGranularity::Statement => 1u8,
+    // Preserve the original tags for enabled triggers. Older readers reject
+    // disabled tags instead of silently re-enabling a trigger.
+    use vibesql_ast::TriggerGranularity::{Row, Statement};
+    let flags = match (&trigger.granularity, trigger.enabled) {
+        (Row, true) => 0,
+        (Statement, true) => 1,
+        (Row, false) => 2,
+        (Statement, false) => 3,
     };
     writer
-        .write_all(&[granularity])
+        .write_all(&[flags])
         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
     // Write when_condition (optional)
@@ -1505,15 +1509,17 @@ fn read_trigger_record<R: Read>(
         }
     };
 
-    // Read granularity
-    let granularity_byte = read_u8(reader)?;
-    let granularity = match granularity_byte {
-        0 => vibesql_ast::TriggerGranularity::Row,
-        1 => vibesql_ast::TriggerGranularity::Statement,
-        _ => {
+    use vibesql_ast::TriggerGranularity::{Row, Statement};
+    // Legacy records use only tags 0 and 1 and default to enabled.
+    let (granularity, enabled) = match read_u8(reader)? {
+        0 => (Row, true),
+        1 => (Statement, true),
+        2 => (Row, false),
+        3 => (Statement, false),
+        invalid => {
             return Err(StorageError::NotImplemented(format!(
                 "Invalid trigger granularity: {}",
-                granularity_byte
+                invalid
             )))
         }
     };
@@ -1568,7 +1574,7 @@ fn read_trigger_record<R: Read>(
         None
     };
 
-    Ok(vibesql_catalog::TriggerDefinition::new(
+    let mut trigger = vibesql_catalog::TriggerDefinition::new(
         name,
         timing,
         event,
@@ -1578,7 +1584,9 @@ fn read_trigger_record<R: Read>(
         triggered_action,
     )
     .with_schema(schema)
-    .with_sql_definition(sql_definition))
+    .with_sql_definition(sql_definition);
+    trigger.enabled = enabled;
+    Ok(trigger)
 }
 
 /// First binary format version whose trigger record carries every field the

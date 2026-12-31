@@ -2344,6 +2344,87 @@ fn test_rolled_back_and_temp_trigger_changes_are_not_replayed() {
     assert_eq!(lg, ["0", "1", "2"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_temp_rename_does_not_upgrade_main_trigger_wal() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("temp_rename.vbsql");
+    let bin = vibesql_binary();
+    // Checkpoint the trigger, then start a fresh v8 WAL as an older binary would.
+    run_statement(bin, &db, home.path(), &format!("{TRIGGER_TABLES}{CREATE_TR}"));
+    let (wal, _) = wal_paths(&db);
+    fs::remove_file(&wal).unwrap();
+    run_statement(
+        bin,
+        &db,
+        home.path(),
+        "CREATE TEMP TABLE tmp(a INTEGER);\nALTER TABLE temp.tmp RENAME TO t;\n",
+    );
+    assert_eq!(fs::read(wal).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(query_column(bin, &db, home.path(), TRIGGER_ROWS).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_session_target_triggers_stay_out_of_main_wal() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("session_targets.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let tail = "CREATE TEMP VIEW v AS SELECT a FROM t;\n\
+                CREATE TRIGGER tv INSTEAD OF INSERT ON v BEGIN INSERT INTO lg VALUES(42); END;\n\
+                ATTACH ':memory:' AS aux;\nCREATE TABLE aux.q(a INT);\n\
+                CREATE TRIGGER tq AFTER INSERT ON aux.q BEGIN SELECT 1; END;\n\
+                INSERT INTO lg SELECT count(*) FROM aux.sqlite_master \
+                WHERE type = 'trigger' AND name = 'tq';\n\
+                INSERT INTO v VALUES(7);\n\
+                INSERT INTO t VALUES(7);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    assert_eq!(fs::read(wal_paths(&db).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT a FROM t"), ["7"]);
+    // Verify the attached trigger existed in its own schema and the TEMP
+    // trigger actually fired before the crash. Neither should become main.
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT x FROM lg ORDER BY x"), ["1", "42"]);
+    assert!(query_column(bin, &db, home.path(), TRIGGER_ROWS).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_alter_trigger_state_survives_replay_and_checkpoint() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    for (name, change, table) in [
+        ("disable", "ALTER TRIGGER tr DISABLE;", "t"),
+        ("rename", "ALTER TRIGGER tr DISABLE;\nALTER TABLE t RENAME TO u;", "u"),
+    ] {
+        let db = home.path().join(format!("{name}.vbsql"));
+        let setup = format!("{TRIGGER_TABLES}{CREATE_TR}");
+        let Some(()) = crash_after(bin, &db, home.path(), &setup, &format!("{change}\n")) else {
+            return;
+        };
+        let lg = "SELECT x FROM lg ORDER BY x";
+        // First reopen replays the WAL, second reads the resulting checkpoint.
+        for value in [1, 2] {
+            run_statement(
+                bin,
+                &db,
+                home.path(),
+                &format!("INSERT INTO {table} VALUES({value});\n"),
+            );
+        }
+        assert!(query_column(bin, &db, home.path(), lg).is_empty(), "{name}");
+        let Some(()) =
+            crash_after(bin, &db, home.path(), "SELECT 1;\n", "ALTER TRIGGER tr ENABLE;\n")
+        else {
+            return;
+        };
+        run_statement(bin, &db, home.path(), &format!("INSERT INTO {table} VALUES(3);\n"));
+        assert_eq!(query_column(bin, &db, home.path(), lg), ["3"]);
+    }
+}
+
 /// Opening an existing v8 WAL and appending ordinary writes keeps it readable
 /// by the v8 binary. The first trigger batch promotes it to v9 without losing
 /// the old tail, and later appends reach the replacement WAL.

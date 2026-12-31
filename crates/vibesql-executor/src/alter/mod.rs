@@ -153,15 +153,13 @@ impl AlterTableExecutor {
                 // matching sqlite3) and keeps the catalog + storage copies in
                 // sync via its drop+create, so no further bookkeeping is needed
                 // here (issue #5634).
-                let result = table_options::execute_rename_table(rename_table, database);
+                let result =
+                    table_options::execute_rename_table(rename_table, database, triggers_before);
                 if result.is_ok() {
                     // Invalidate the database-level columnar cache for both table names
                     // since the cache key is based on table name
                     database.invalidate_columnar_cache(old_name);
                     database.invalidate_columnar_cache(new_name);
-                    // Rename has logged the schema-qualified table image. Restore
-                    // the triggers that replay of its DropTable removes (#6914).
-                    database.emit_wal_trigger_changes(&triggers_before, &[old_name, new_name]);
                 }
                 return result;
             }
@@ -199,7 +197,7 @@ impl AlterTableExecutor {
             database
                 .emit_wal_replace_table(table_name)
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-            database.emit_wal_trigger_changes(&triggers_before, &[]);
+            database.emit_wal_trigger_changes(&triggers_before);
         }
 
         result

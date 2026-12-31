@@ -218,7 +218,7 @@ pub(crate) fn truncate_wal_tracked(
 
     // Write new WAL with remaining entries, then fsync it before publishing.
     let version = wal_reader.header().version.max(WAL_BASE_WRITE_VERSION);
-    let new_size = write_synced_wal(&temp_path, version, |writer| {
+    let new_size = write_synced_wal(wal_path, &temp_path, version, |writer| {
         for entry in &entries_to_keep {
             writer.append(entry)?;
         }
@@ -253,13 +253,35 @@ pub(crate) fn truncate_wal_tracked(
 /// Write a fresh WAL to `temp_path`, flush it, and fsync it. Returns the
 /// resulting file size. On failure the temp file is removed (best effort).
 fn write_synced_wal(
+    wal_path: &Path,
     temp_path: &Path,
     version: u32,
     write_entries: impl FnOnce(&mut WalWriter<BufWriter<File>>) -> Result<(), StorageError>,
 ) -> Result<u64, StorageError> {
+    // A previous crash may have left a stale replacement. Never follow a
+    // symlink or reuse a possibly more permissive inode for the WAL copy.
+    if let Err(e) = fs::remove_file(temp_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(StorageError::IoError(format!("Failed to remove stale temp WAL: {e}")));
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let temp_file = options
+        .open(temp_path)
+        .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {e}")))?;
     let result = (|| {
-        let temp_file = File::create(temp_path)
-            .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
+        let permissions = fs::metadata(wal_path)
+            .map_err(|e| StorageError::IoError(format!("Failed to stat WAL: {e}")))?
+            .permissions();
+        temp_file.set_permissions(permissions).map_err(|e| {
+            StorageError::IoError(format!("Failed to set temp WAL permissions: {e}"))
+        })?;
         let mut wal_writer = WalWriter::create_with_version(BufWriter::new(temp_file), version)?;
         write_entries(&mut wal_writer)?;
         wal_writer.flush()?;
@@ -329,7 +351,7 @@ pub(crate) fn upgrade_wal_to_version(
     }
 
     let temp_path = wal_path.with_extension("wal.tmp");
-    write_synced_wal(&temp_path, min_version, |writer| {
+    write_synced_wal(wal_path, &temp_path, min_version, |writer| {
         for entry in &entries {
             writer.append(entry)?;
         }
@@ -363,7 +385,7 @@ pub(crate) fn append_first_trigger_batch(
     let mut reader = WalReader::open(BufReader::new(file))?;
 
     let temp_path = wal_path.with_extension("wal.tmp");
-    write_synced_wal(&temp_path, WAL_TRIGGER_VERSION, |writer| {
+    write_synced_wal(wal_path, &temp_path, WAL_TRIGGER_VERSION, |writer| {
         for entry in reader.iter() {
             writer.append(&entry?)?;
         }

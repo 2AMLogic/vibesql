@@ -2589,6 +2589,26 @@ mod live_truncation_tests {
         assert!(engine.writer_error().is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_trigger_upgrade_preserves_private_wal_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        f.db.sync_persistence().unwrap();
+        std::fs::set_permissions(&f.wal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A stale file from an interrupted rewrite must not dictate the new mode.
+        let stale = f.wal_path.with_extension("wal.tmp");
+        std::fs::write(&stale, []).unwrap();
+        std::fs::set_permissions(stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        f.db.emit_wal_drop_trigger(None, "first_v9_op");
+        f.db.sync_persistence().unwrap();
+        let mode = std::fs::metadata(&f.wal_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(recovered_ids(&f), [1]);
+    }
+
     #[test]
     fn test_failed_trigger_upgrade_keeps_v8_wal_intact() {
         let mut f = fixture(PersistenceConfig::default());

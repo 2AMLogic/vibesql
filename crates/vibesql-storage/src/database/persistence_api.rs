@@ -499,15 +499,10 @@ impl Database {
 
     /// Log every persistent trigger that differs from the `before` snapshot.
     ///
-    /// Triggers on any of `replaced_tables` are logged even when unchanged:
-    /// `RENAME TO` logs a `DropTable`, whose replay removes the table's
-    /// triggers. Creation order is preserved among the logged triggers, which
-    /// fixes their relative firing order after recovery.
-    pub fn emit_wal_trigger_changes(&self, before: &[TriggerDefinition], replaced_tables: &[&str]) {
-        let bare = |name: &str| name.rsplit_once('.').map_or(name, |(_, n)| n).to_lowercase();
+    /// Preserve creation order so replay keeps the relative firing order.
+    pub fn emit_wal_trigger_changes(&self, before: &[TriggerDefinition]) {
         for trigger in self.wal_trigger_snapshot() {
-            let on_replaced = replaced_tables.iter().any(|t| bare(t) == bare(&trigger.table_name));
-            if on_replaced || !before.contains(&trigger) {
+            if !before.contains(&trigger) {
                 self.emit_wal_put_trigger(&trigger);
             }
         }
