@@ -385,6 +385,16 @@ impl WalEntry {
 }
 
 impl WalOp {
+    pub(crate) fn requires_fulltext_format(&self) -> bool {
+        match self {
+            Self::CreateIndex { definition: Some(def), .. } => def.kind == WalIndexKind::Fulltext,
+            Self::ReplaceTable { indexes, .. } => {
+                indexes.iter().any(|index| index.definition.kind == WalIndexKind::Fulltext)
+            }
+            _ => false,
+        }
+    }
+
     /// Serialize the operation to bytes
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), StorageError> {
         match self {
@@ -1460,6 +1470,27 @@ mod tests {
             let decoded = WalEntry::deserialize(&mut &buf[..]).unwrap();
             assert_eq!(entry, decoded);
         }
+    }
+
+    #[test]
+    fn standalone_log_uses_the_lowest_compatible_header() {
+        use crate::wal::{WalReader, WalWriter};
+        let mut writer = WalWriter::create(std::io::Cursor::new(Vec::new())).unwrap();
+        let ordinary = kind_entry(WalIndexKind::Spatial);
+        writer.append(&ordinary).unwrap();
+        let mut cursor = writer.into_inner();
+        cursor.set_position(0);
+        let mut reader = WalReader::open(cursor.clone()).unwrap();
+        assert_eq!(reader.header().version, 8);
+        assert_eq!(reader.read_all().unwrap(), [ordinary.clone()]);
+
+        let mut writer = WalWriter::open(cursor, 8).unwrap();
+        let mut fulltext = kind_entry(WalIndexKind::Fulltext);
+        fulltext.lsn = 8;
+        writer.append(&fulltext).unwrap();
+        let mut reader = WalReader::open(writer.into_inner()).unwrap();
+        assert_eq!(reader.header().version, 9);
+        assert_eq!(reader.read_all().unwrap(), [ordinary, fulltext]);
     }
 
     #[test]

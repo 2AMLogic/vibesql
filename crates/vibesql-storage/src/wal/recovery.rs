@@ -4138,7 +4138,7 @@ mod tests {
 
         let file = std::fs::File::open(&wal_path).unwrap();
         let mut reader = WalReader::open(std::io::BufReader::new(file)).unwrap();
-        assert_eq!(reader.header().version, crate::wal::format::WAL_VERSION);
+        assert_eq!(reader.header().version, crate::wal::format::BASE_WAL_VERSION);
         let entries = reader.read_all().unwrap();
         assert_eq!(entries.len(), 7, "all six v5 entries survive the upgrade, plus the new one");
 

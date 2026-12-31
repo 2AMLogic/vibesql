@@ -511,7 +511,7 @@ impl Database {
 
     /// Whether `schema` is session-scoped (a temp schema or an ATTACHed
     /// database schema) and therefore never persisted to WAL (#6310).
-    pub(super) fn is_session_scoped_schema(&self, schema: &str) -> bool {
+    pub(crate) fn is_session_scoped_schema(&self, schema: &str) -> bool {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
     }
 

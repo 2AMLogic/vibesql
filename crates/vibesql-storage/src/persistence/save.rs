@@ -52,8 +52,20 @@ impl Database {
     /// db.save_sql_dump("database.sql").unwrap();
     /// ```
     pub fn save_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
-        let path_ref = path.as_ref();
+        self.save_dump(path.as_ref(), true)
+    }
 
+    /// Export a recovered database for the v21 binary's SQL dump loader.
+    ///
+    /// Recover the checkpoint and WAL with this binary first. Load the dump
+    /// into a fresh database on the previous binary. It cannot create full-text
+    /// indexes, so this export omits their definitions but keeps the indexed
+    /// columns and rows. Keep the original files for the definitions.
+    pub fn save_rollback_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
+        self.save_dump(path.as_ref(), false)
+    }
+
+    fn save_dump(&self, path_ref: &Path, include_fulltext: bool) -> Result<(), StorageError> {
         // Create temp file in the same directory to ensure atomic rename works
         // (rename across filesystems would fail)
         let temp_path = {
@@ -68,7 +80,7 @@ impl Database {
         };
 
         // Write to temp file - clean up on error
-        let result = self.write_sql_dump_to_file(&temp_path);
+        let result = self.write_sql_dump_to_file(&temp_path, include_fulltext);
         if let Err(e) = &result {
             // Clean up temp file on error
             let _ = fs::remove_file(&temp_path);
@@ -86,7 +98,11 @@ impl Database {
     }
 
     /// Internal helper to write the SQL dump to a file
-    fn write_sql_dump_to_file(&self, path: &Path) -> Result<(), StorageError> {
+    fn write_sql_dump_to_file(
+        &self,
+        path: &Path,
+        include_fulltext: bool,
+    ) -> Result<(), StorageError> {
         let file = File::create(path).map_err(|e| {
             StorageError::NotImplemented(format!("Failed to create temp file: {}", e))
         })?;
@@ -316,8 +332,10 @@ impl Database {
         for meta in self.persistable_spatial_indexes() {
             write_spatial_index(&mut writer, meta, &meta.schema)?;
         }
-        for meta in self.persistable_fulltext_indexes() {
-            write_fulltext_index(&mut writer, meta, &meta.schema)?;
+        if include_fulltext {
+            for meta in self.persistable_fulltext_indexes() {
+                write_fulltext_index(&mut writer, meta, &meta.schema)?;
+            }
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;

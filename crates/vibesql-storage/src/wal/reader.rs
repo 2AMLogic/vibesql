@@ -323,7 +323,7 @@ mod tests {
         let cursor = create_test_wal();
         let reader = WalReader::open(cursor).unwrap();
 
-        assert_eq!(reader.header().version, super::super::format::WAL_VERSION);
+        assert_eq!(reader.header().version, super::super::format::BASE_WAL_VERSION);
     }
 
     #[test]

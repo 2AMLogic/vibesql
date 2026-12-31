@@ -131,7 +131,8 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   is rejected cleanly by `read_header` (version > VERSION). Issue #6900.
 /// - v22 includes tables from all persistent schemas. Non-main table names in catalog records are
 ///   schema-qualified. A final section stores full-text definitions (index, schema, table, field
-///   count and field names). The first lookup builds postings from the recovered rows.
+///   count and field names). The first lookup builds postings from recovered rows. Writers keep v21
+///   for snapshots without persistent full-text definitions or tables outside main.
 pub const VERSION: u8 = 22;
 
 /// Type tags for binary serialization
@@ -194,6 +195,10 @@ impl TypeTag {
 ///
 /// Total: 16 bytes
 pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
+    write_header_v(writer, VERSION)
+}
+
+pub(super) fn write_header_v<W: Write>(writer: &mut W, version: u8) -> Result<(), StorageError> {
     // Magic number (5 bytes)
     writer
         .write_all(MAGIC)
@@ -201,7 +206,7 @@ pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
 
     // Version (1 byte)
     writer
-        .write_all(&[VERSION])
+        .write_all(&[version])
         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
     // Flags (1 byte) - reserved for future use (compression, encryption, etc.)

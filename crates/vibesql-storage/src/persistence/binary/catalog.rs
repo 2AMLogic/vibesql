@@ -10,6 +10,14 @@ use super::io::*;
 use crate::{persistence::save, Database, StorageError};
 
 pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), StorageError> {
+    write_catalog_v(writer, db, super::format::VERSION)
+}
+
+pub(super) fn write_catalog_v<W: Write>(
+    writer: &mut W,
+    db: &Database,
+    version: u8,
+) -> Result<(), StorageError> {
     // Write schemas
     // Skip built-in schemas (main and all temp schemas) - they are recreated on load
     let schemas: Vec<String> = db
@@ -80,7 +88,8 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
             // catalog got serialized to a snapshot/checkpoint.
             // v22 qualifies non-main tables (and dotted main names) on disk.
             let display = &table.schema.name;
-            if owner != vibesql_catalog::DEFAULT_SCHEMA || display.contains('.') {
+            if version >= 22 && (owner != vibesql_catalog::DEFAULT_SCHEMA || display.contains('.'))
+            {
                 write_string(writer, &format!("{owner}.{display}"))?;
             } else {
                 write_string(writer, display)?;
@@ -181,7 +190,9 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
         write_string(writer, &metadata.index_name)?;
         // v22+: encoded like the table records above.
         let table = db.index_bare_table_name(&metadata.schema, &metadata.table_name);
-        if metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.') {
+        if version >= 22
+            && (metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.'))
+        {
             write_string(writer, &format!("{}.{table}", metadata.schema))?;
         } else {
             write_string(writer, table)?;
@@ -537,6 +548,9 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // v20-and-earlier readers are unaffected; the read path gates on
     // `version >= 21`.
     write_full_schema_section(writer, db)?;
+    if version < 22 {
+        return Ok(());
+    }
 
     let indexes: Vec<_> = db.persistable_fulltext_indexes().collect();
     write_u32(writer, indexes.len() as u32)?;

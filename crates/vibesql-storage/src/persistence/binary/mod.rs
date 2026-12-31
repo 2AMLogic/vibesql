@@ -36,6 +36,24 @@ pub use expression::{read_expression, write_expression};
 pub use format::{read_header, write_header};
 
 impl Database {
+    fn write_snapshot<W: Write>(&self, writer: &mut W) -> Result<(), StorageError> {
+        // A v21 reader treats every table as a main table. Qualifying another
+        // schema under that header would silently change ownership on rollback.
+        let version = if self.persistable_fulltext_indexes().next().is_some()
+            || self.catalog.list_schemas().iter().any(|name| {
+                name != vibesql_catalog::DEFAULT_SCHEMA
+                    && !self.is_session_scoped_schema(name)
+                    && self.catalog.get_schema(name).is_some_and(|schema| schema.table_count() > 0)
+            }) {
+            format::VERSION
+        } else {
+            21
+        };
+        format::write_header_v(writer, version)?;
+        catalog::write_catalog_v(writer, self, version)?;
+        write_data(writer, self)
+    }
+
     /// Save database in efficient binary format
     ///
     /// Binary format is faster and more compact than SQL dumps.
@@ -53,14 +71,7 @@ impl Database {
 
         let mut writer = BufWriter::new(file);
 
-        // Write header
-        write_header(&mut writer)?;
-
-        // Write catalog section
-        write_catalog(&mut writer, self)?;
-
-        // Write data section
-        write_data(&mut writer, self)?;
+        self.write_snapshot(&mut writer)?;
 
         writer
             .flush()
@@ -79,15 +90,7 @@ impl Database {
     /// WAL checkpoints without a round-trip through the filesystem.
     pub fn to_uncompressed_bytes(&self) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::new();
-        {
-            let mut writer = BufWriter::new(&mut bytes);
-            write_header(&mut writer)?;
-            write_catalog(&mut writer, self)?;
-            write_data(&mut writer, self)?;
-            writer
-                .flush()
-                .map_err(|e| StorageError::NotImplemented(format!("Failed to flush: {}", e)))?;
-        }
+        self.write_snapshot(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -172,23 +175,7 @@ impl Database {
     #[cfg(feature = "compression")]
     pub fn save_compressed<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
         // First, save to temporary in-memory buffer
-        let mut uncompressed_data = Vec::new();
-        {
-            let mut writer = BufWriter::new(&mut uncompressed_data);
-
-            // Write header
-            write_header(&mut writer)?;
-
-            // Write catalog section
-            write_catalog(&mut writer, self)?;
-
-            // Write data section
-            write_data(&mut writer, self)?;
-
-            writer
-                .flush()
-                .map_err(|e| StorageError::NotImplemented(format!("Failed to flush: {}", e)))?;
-        }
+        let uncompressed_data = self.to_uncompressed_bytes()?;
 
         // Compress the data using zstd (level 3 - good balance of speed and compression)
         let compressed_data = zstd::encode_all(&uncompressed_data[..], 3)

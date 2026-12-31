@@ -10,7 +10,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use super::format::WAL_HEADER_SIZE;
 use super::{
     entry::{Lsn, WalEntry},
-    format::{WAL_MAGIC, WAL_VERSION},
+    format::{BASE_WAL_VERSION, VERSION_OFFSET, WAL_MAGIC, WAL_VERSION},
 };
 use crate::{
     persistence::binary::io::{write_u32, write_u64},
@@ -127,6 +127,8 @@ impl<W: WalSink + ?Sized> WalSink for Box<W> {
 /// WAL writer for appending entries to a WAL file
 pub struct WalWriter<W: Write + Seek> {
     writer: W,
+    /// Lowest known header version. Reopened files may already be v9.
+    pub(super) version: u32,
     /// Current log sequence number (next to be assigned)
     next_lsn: Lsn,
     /// Number of entries written
@@ -165,21 +167,21 @@ impl Write for ByteCounter {
 }
 
 impl<W: Write + Seek> WalWriter<W> {
-    /// Create a new WAL file with header
+    /// Create a new WAL file with header. Standalone writers require a
+    /// seekable sink that honors positional writes for header promotion.
+    /// For append-only files use the file-backed persistence engine.
     pub fn create(mut writer: W) -> Result<Self, StorageError> {
-        // Write header
         write_header(&mut writer)?;
-
-        Ok(Self { writer, next_lsn: 1, entry_count: 0 })
+        Ok(Self { writer, version: BASE_WAL_VERSION, next_lsn: 1, entry_count: 0 })
     }
 
-    /// Open an existing WAL file for appending
+    /// Open an existing v8+ WAL on a sink supporting positional writes.
     /// Returns the writer positioned at the end, ready to append
     pub fn open(mut writer: W, next_lsn: Lsn) -> Result<Self, StorageError> {
         // Seek to end to append
         writer.seek(SeekFrom::End(0)).map_err(|e| StorageError::IoError(e.to_string()))?;
 
-        Ok(Self { writer, next_lsn, entry_count: 0 })
+        Ok(Self { writer, version: BASE_WAL_VERSION, next_lsn, entry_count: 0 })
     }
 
     /// Append an entry to the WAL
@@ -191,6 +193,18 @@ impl<W: Write + Seek> WalWriter<W> {
 
         let len = checked_entry_len(entry_buf.len(), MAX_WAL_ENTRY_SIZE)?;
         let checksum = crc32(&entry_buf);
+
+        // Standalone seekable sinks (including in-memory logs) can update
+        // the header directly. The file-backed engine promotes its O_APPEND
+        // file atomically before handing us the first such batch.
+        if self.version < WAL_VERSION && entry.op.requires_fulltext_format() {
+            self.writer
+                .seek(SeekFrom::Start(VERSION_OFFSET as u64))
+                .map_err(|e| StorageError::IoError(e.to_string()))?;
+            write_u32(&mut self.writer, WAL_VERSION)?;
+            self.writer.seek(SeekFrom::End(0)).map_err(|e| StorageError::IoError(e.to_string()))?;
+            self.version = WAL_VERSION;
+        }
 
         // Write: [len:u32][crc:u32][data:...]
         write_u32(&mut self.writer, len)?;
@@ -268,7 +282,7 @@ fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
     writer.write_all(WAL_MAGIC).map_err(|e| StorageError::IoError(e.to_string()))?;
 
     // Version (4 bytes)
-    write_u32(writer, WAL_VERSION)?;
+    write_u32(writer, BASE_WAL_VERSION)?;
 
     // Created timestamp (8 bytes)
     write_u64(writer, current_timestamp_ms())?;

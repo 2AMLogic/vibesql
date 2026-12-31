@@ -29,6 +29,13 @@ use crate::{
 /// Magic number for WAL files: "VWAL"
 pub const WAL_MAGIC: &[u8; 4] = b"VWAL";
 
+/// Offset of the little-endian version word immediately after the signature.
+pub(super) const VERSION_OFFSET: usize = WAL_MAGIC.len();
+
+/// Default write version. v9 only extends the index-kind tags, so v8
+/// remains valid until an operation carries a full-text definition.
+pub(crate) const BASE_WAL_VERSION: u32 = 8;
+
 /// Current WAL format version.
 ///
 /// - v1: original format; DML ops (`Insert`/`Update`/`Delete`) carried only a numeric `table_id`,

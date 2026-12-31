@@ -13,7 +13,7 @@ use vibesql_storage::{
         fulltext::{Bm25Params, FulltextQuery},
         IndexData,
     },
-    wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager},
+    wal::{CheckpointWriter, PersistenceConfig, PersistenceEngine, RecoveryManager, WalHeader},
     Database, FulltextIndexMetadata, StorageError,
 };
 
@@ -126,6 +126,133 @@ fn logged_db(dir: &Path) -> Database {
 fn reopen(db: &Database, dir: &Path) -> Database {
     db.sync_persistence().unwrap();
     RecoveryManager::new(dir.join("checkpoints")).with_wal(dir.join("db.wal")).recover().unwrap().0
+}
+
+fn wal_version(dir: &Path) -> u32 {
+    WalHeader::read(&mut std::fs::File::open(dir.join("db.wal")).unwrap()).unwrap().version
+}
+
+#[test]
+fn ordinary_snapshots_and_reopened_logs_stay_rollback_compatible() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    ok(&mut db, "CREATE INDEX by_body ON docs(body)");
+    db.sync_persistence().unwrap();
+    assert_eq!(wal_version(path), 8);
+    drop(db);
+
+    let wal = path.join("db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    let (mut db, stats) =
+        RecoveryManager::new(path.join("checkpoints")).with_wal(&wal).recover().unwrap();
+    db.enable_persistence(
+        PersistenceEngine::open_with_start_lsn(
+            &wal,
+            PersistenceConfig::default(),
+            stats.last_lsn + 1,
+        )
+        .unwrap(),
+    );
+    db.sync_persistence().unwrap();
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+    ok(&mut db, "INSERT INTO docs VALUES ('green')");
+    db.sync_persistence().unwrap();
+    assert_eq!(wal_version(path), 8);
+    assert!(std::fs::read(&wal).unwrap().starts_with(&before));
+
+    session_tables(&mut db);
+    let bytes = db.to_uncompressed_bytes().unwrap();
+    assert_eq!(bytes[5], 21);
+    let file = path.join("docs.vbsql");
+    db.save_binary(&file).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let loaded = Database::load_binary(&file).unwrap();
+    assert_eq!(loaded.get_table("docs").unwrap().row_count(), 2);
+    assert!(loaded.index_exists("by_body"));
+}
+
+#[test]
+fn fulltext_promotes_on_first_definition_and_checkpoint_releases_old_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    db.sync_persistence().unwrap();
+    let prefix = db.persistence_next_lsn().unwrap() - 1;
+    assert_eq!(wal_version(path), 8);
+    db.create_fulltext_index("search", "docs", &["body"]).unwrap();
+    assert_index(&reopen(&db, path), "main", "search", "docs", &["body"]);
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], 22);
+    assert_eq!(wal_version(path), 9);
+
+    // A retained definition still requires v9 after compaction.
+    db.truncate_persistence_wal(prefix, Some(0)).unwrap();
+    assert_eq!(wal_version(path), 9);
+    db.drop_fulltext_index("search").unwrap();
+    let bytes = db.to_uncompressed_bytes().unwrap();
+    assert_eq!(bytes[5], 21);
+    db.sync_persistence().unwrap();
+    let lsn = db.persistence_next_lsn().unwrap() - 1;
+    CheckpointWriter::new(path.join("checkpoints"))
+        .unwrap()
+        .create_checkpoint(lsn, &bytes, 1)
+        .unwrap();
+    db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+    assert_eq!(wal_version(path), 8);
+
+    ok(&mut db, "INSERT INTO docs VALUES ('green')");
+    let loaded = reopen(&db, path);
+    assert_eq!(loaded.get_table("docs").unwrap().row_count(), 2);
+    assert!(loaded.get_fulltext_index_metadata("search").is_none());
+    assert_eq!(wal_version(path), 8);
+    db.create_fulltext_index("again", "docs", &["body"]).unwrap();
+    assert_index(&reopen(&db, path), "main", "again", "docs", &["body"]);
+    assert_eq!(wal_version(path), 9);
+}
+
+#[test]
+fn downgrade_from_qualified_checkpoint_and_fulltext_wal_via_sql_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = logged_db(path);
+    ok(&mut db, "CREATE SCHEMA archive");
+    ok(&mut db, "CREATE TABLE docs(body TEXT)");
+    ok(&mut db, "CREATE TABLE archive.docs(body TEXT)");
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], 22, "qualified owners need v22");
+    ok(&mut db, "INSERT INTO docs VALUES ('pear')");
+    db.create_fulltext_index("search", "archive.docs", &["body"]).unwrap();
+    db.sync_persistence().unwrap();
+    let lsn = db.persistence_next_lsn().unwrap() - 1;
+    let bytes = db.to_uncompressed_bytes().unwrap();
+    assert_eq!(bytes[5], 22);
+    CheckpointWriter::new(path.join("checkpoints"))
+        .unwrap()
+        .create_checkpoint(lsn, &bytes, 1)
+        .unwrap();
+    db.truncate_persistence_wal(lsn, Some(0)).unwrap();
+    ok(&mut db, "INSERT INTO archive.docs VALUES ('green')");
+    ok(&mut db, "ALTER TABLE archive.docs RENAME COLUMN body TO title");
+    let recovered = reopen(&db, path);
+    assert_eq!(wal_version(path), 9, "ALTER table images carry the definition");
+    assert_index(&recovered, "archive", "search", "docs", &["title"]);
+
+    let dump = path.join("rollback.sql");
+    recovered.save_rollback_sql_dump(&dump).unwrap();
+    assert!(!std::fs::read_to_string(&dump).unwrap().contains("CREATE FULLTEXT INDEX"));
+    let rolled_back = load_sql_dump(dump).unwrap();
+    for (name, expected) in [("main.docs", "pear"), ("archive.docs", "green")] {
+        let table = rolled_back.get_table(name).unwrap();
+        assert_eq!(table.row_count(), 1);
+        assert_eq!(
+            table.scan_live().next().unwrap().1.values[0],
+            SqlValue::Varchar(expected.into())
+        );
+    }
+    assert_index(&recovered, "archive", "search", "docs", &["title"]);
 }
 
 #[test]

@@ -23,7 +23,7 @@
 
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,7 +31,7 @@ use crate::{
     wal::{
         durable_fs,
         entry::{Lsn, WalEntry},
-        format::{WAL_HEADER_SIZE, WAL_VERSION},
+        format::{WalHeader, BASE_WAL_VERSION, VERSION_OFFSET, WAL_HEADER_SIZE, WAL_VERSION},
         reader::{find_recovery_point, ReadResult, WalReader},
         writer::WalWriter,
     },
@@ -195,7 +195,10 @@ pub(crate) fn truncate_wal_tracked(
 
     // Everything is covered by the checkpoint: cut the live file back to its
     // header in place (see the function docs for why this is crash-safe).
-    if allow_in_place && entries_to_keep.is_empty() {
+    if allow_in_place
+        && entries_to_keep.is_empty()
+        && wal_reader.header().version == BASE_WAL_VERSION
+    {
         fs::OpenOptions::new()
             .write(true)
             .open(wal_path)
@@ -242,7 +245,7 @@ pub(crate) fn truncate_wal_tracked(
     ))
 }
 
-/// Write a fresh current-version WAL containing `entries` to `temp_path`,
+/// Write a fresh WAL containing `entries` to `temp_path`,
 /// flush it, and fsync it. Returns the resulting file size. On failure the
 /// temp file is removed (best effort).
 fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, StorageError> {
@@ -269,12 +272,45 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
     result
 }
 
-/// Rewrite an existing WAL written at an older format version so its header
-/// (and therefore every entry appended after it) uses [`WAL_VERSION`].
+/// Promote the live v8 log before the first full-text batch. Only the
+/// version tag changes: stream the existing frames verbatim so memory is
+/// bounded and no acknowledged entry can be discarded as a torn tail.
+pub(super) fn promote_fulltext_wal(path: &Path) -> Result<bool, StorageError> {
+    let io_error =
+        |e: io::Error| StorageError::IoError(format!("Promoting {}: {e}", path.display()));
+    let mut source = File::open(path).map_err(io_error)?;
+    let mut header = [0; WAL_HEADER_SIZE];
+    source.read_exact(&mut header).map_err(io_error)?;
+    match WalHeader::read(&mut &header[..])?.version {
+        WAL_VERSION => return Ok(false),
+        BASE_WAL_VERSION => {}
+        version => {
+            return Err(StorageError::IoError(format!("Expected a v8 WAL, found v{version}")))
+        }
+    }
+    header[VERSION_OFFSET..VERSION_OFFSET + std::mem::size_of::<u32>()]
+        .copy_from_slice(&WAL_VERSION.to_le_bytes());
+    let temp_path = path.with_extension("wal.tmp");
+    let result = (|| {
+        let mut file = File::create(&temp_path).map_err(io_error)?;
+        file.write_all(&header).map_err(io_error)?;
+        io::copy(&mut source, &mut file).map_err(io_error)?;
+        durable_fs::sync_temp_file(&file, &temp_path)
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    durable_fs::publish_renamed(&temp_path, path).map_err(|e| e.error)?;
+    Ok(true)
+}
+
+/// Upgrade pre-v8 layouts for append. A v8 file already carries all
+/// required trailers. The first full-text definition promotes it to v9.
 ///
 /// Entries are decoded under the file's own (older) header version and
 /// re-serialized in the current layout, so nothing already logged is lost.
-/// This must run before a live engine appends to a pre-existing WAL: the
+/// Pre-v8 WALs require a layout upgrade before appending: the
 /// reader decodes every entry with the file header's version, so a current-
 /// layout entry appended under an old header would be decoded with the old
 /// layout — e.g. a v6 `CreateIndex` would silently lose its index-definition
@@ -295,7 +331,7 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
         .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
     let mut wal_reader = WalReader::open(BufReader::new(file))?;
     let old_version = wal_reader.header().version;
-    if old_version >= WAL_VERSION {
+    if old_version >= BASE_WAL_VERSION {
         return Ok(false);
     }
 
@@ -322,7 +358,7 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
     log::info!(
         "WAL format upgraded from v{} to v{} ({} entries rewritten)",
         old_version,
-        WAL_VERSION,
+        BASE_WAL_VERSION,
         entries.len()
     );
     Ok(true)
@@ -795,6 +831,24 @@ mod tests {
     // ------------------------------------------------------------------
 
     use crate::wal::durable_fs::{arm_fail_point, FailPoint};
+
+    #[test]
+    fn promotion_preserves_the_acknowledged_prefix_across_failed_publish() {
+        let dir = TempDir::new().unwrap();
+        let path = create_test_wal(dir.path(), 3);
+        let before = fs::read(&path).unwrap();
+        arm_fail_point(FailPoint::Rename, &path);
+        assert!(promote_fulltext_wal(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert!(promote_fulltext_wal(&path).unwrap());
+        let after = fs::read(&path).unwrap();
+        assert_eq!(&after[WAL_HEADER_SIZE..], &before[WAL_HEADER_SIZE..]);
+        let mut reader = WalReader::open(File::open(&path).unwrap()).unwrap();
+        assert_eq!(reader.header().version, 9);
+        assert_eq!(reader.read_all().unwrap().len(), 3);
+        assert!(!promote_fulltext_wal(&path).unwrap());
+    }
 
     #[test]
     fn test_truncate_temp_sync_failure_leaves_wal_intact() {
