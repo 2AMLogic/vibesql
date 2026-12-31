@@ -23,40 +23,98 @@ pub struct InsertOutcome {
     pub returning: Option<crate::select::SelectResult>,
 }
 
-/// Execute an INSERT statement
-/// Returns number of rows inserted
-pub fn execute_insert(
-    db: &mut vibesql_storage::Database,
-    stmt: &vibesql_ast::InsertStmt,
-) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, None, None).map(|outcome| outcome.affected_rows)
+#[derive(Clone, Copy)]
+pub(super) enum SequenceMode<'a> {
+    Track,
+    Replay(&'a [String]),
+    WriteCounter,
 }
 
-/// Execute an INSERT statement, capturing RETURNING rows (SQLite 3.35.0+)
-///
-/// Returns an [`InsertOutcome`] carrying the number of affected rows, the
-/// number of rows handled via the upsert `DO UPDATE` arm, and, when the
-/// statement carries a RETURNING clause, the projected NEW rows (values as
-/// actually inserted, including defaults, generated columns, and auto
-/// INTEGER PRIMARY KEY) — one per affected row, in insertion order. Rows
-/// skipped by `OR IGNORE` / `ON CONFLICT DO NOTHING` do not appear. For
-/// `ON DUPLICATE KEY UPDATE`, the post-UPDATE row is returned.
-pub fn execute_insert_returning(
+impl SequenceMode<'_> {
+    fn tracks(self, schema: &str) -> bool {
+        match self {
+            Self::Track => true,
+            Self::Replay(saved) => !saved.iter().any(|name| name.eq_ignore_ascii_case(schema)),
+            Self::WriteCounter => false,
+        }
+    }
+
+    /// Whether `value` is a saved `sqlite_sequence` name that dump replay must
+    /// store as text. Older builds wrote counters without column affinity, so
+    /// `'0123'` can sit in a NUMERIC column.
+    fn replays_counter_name(
+        self,
+        table: &str,
+        column: &str,
+        value: &vibesql_types::SqlValue,
+    ) -> bool {
+        use vibesql_types::SqlValue;
+        matches!(self, Self::Replay(_))
+            && crate::autoincrement::is_sqlite_sequence_table(table)
+            && column.eq_ignore_ascii_case("name")
+            && matches!(value, SqlValue::Varchar(_) | SqlValue::Character(_))
+    }
+}
+
+fn insert_table_identifier(stmt: &vibesql_ast::InsertStmt) -> TableIdentifier {
+    match &stmt.schema_name {
+        Some(schema) => TableIdentifier::qualified(
+            schema,
+            stmt.schema_quoted,
+            &stmt.table_name,
+            stmt.table_quoted,
+        ),
+        None => TableIdentifier::new(&stmt.table_name, stmt.table_quoted),
+    }
+}
+
+/// A customized sequence can reject an AUTOINCREMENT counter write. Give
+/// those inserts the same rollback scope as inserts that can run triggers.
+/// Dump replay can discard the entire database on failure.
+pub(super) fn execute_top_level(
     db: &mut vibesql_storage::Database,
     stmt: &vibesql_ast::InsertStmt,
+    procedural_context: Option<&crate::procedural::ExecutionContext>,
+    sequence_mode: SequenceMode<'_>,
 ) -> Result<InsertOutcome, ExecutorError> {
-    execute_insert_internal(db, stmt, None, None)
+    let needs_sequence_scope = matches!(sequence_mode, SequenceMode::Track)
+        && crate::autoincrement::insert_needs_sequence_scope(db, &insert_table_identifier(stmt));
+    let may_fire = crate::raise_scope::table_may_fire_trigger(db, &stmt.table_name);
+    crate::raise_scope::run_top_level_dml_with_conflict_scope(
+        db,
+        needs_sequence_scope || may_fire,
+        stmt.conflict_clause,
+        |db| execute_insert_internal(db, stmt, procedural_context, None, sequence_mode),
+    )
 }
 
-/// Execute an INSERT statement with procedural context
-/// Returns number of rows inserted
-pub fn execute_insert_with_procedural_context(
+/// Add a counter inside the originating INSERT's transaction. Explicitly
+/// supplying only name and seq lets the normal INSERT path fill defaults.
+pub(crate) fn insert_sequence_counter(
     db: &mut vibesql_storage::Database,
-    stmt: &vibesql_ast::InsertStmt,
-    procedural_context: &crate::procedural::ExecutionContext,
-) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, Some(procedural_context), None)
-        .map(|outcome| outcome.affected_rows)
+    owning_schema: &str,
+    name: vibesql_types::SqlValue,
+    seq: vibesql_types::SqlValue,
+) -> Result<(), ExecutorError> {
+    use vibesql_ast::{Expression, InsertSource, InsertStmt};
+
+    let stmt = InsertStmt {
+        with_clause: None,
+        schema_name: Some(owning_schema.to_owned()),
+        schema_quoted: false,
+        table_name: crate::autoincrement::SQLITE_SEQUENCE_TABLE.to_owned(),
+        table_quoted: false,
+        columns: vec!["name".to_owned(), "seq".to_owned()],
+        source: InsertSource::Values(vec![vec![
+            Expression::Literal(name),
+            Expression::Literal(seq),
+        ]]),
+        conflict_clause: None,
+        on_conflict: Vec::new(),
+        on_duplicate_key_update: None,
+        returning: None,
+    };
+    execute_insert_internal(db, &stmt, None, None, SequenceMode::WriteCounter).map(|_| ())
 }
 
 /// Execute an INSERT statement with trigger context
@@ -67,7 +125,7 @@ pub fn execute_insert_with_trigger_context(
     stmt: &vibesql_ast::InsertStmt,
     trigger_context: &crate::trigger_execution::TriggerContext,
 ) -> Result<usize, ExecutorError> {
-    execute_insert_internal(db, stmt, None, Some(trigger_context))
+    execute_insert_internal(db, stmt, None, Some(trigger_context), SequenceMode::Track)
         .map(|outcome| outcome.affected_rows)
 }
 
@@ -301,6 +359,7 @@ fn execute_insert_internal(
     stmt: &vibesql_ast::InsertStmt,
     procedural_context: Option<&crate::procedural::ExecutionContext>,
     trigger_context: Option<&crate::trigger_execution::TriggerContext>,
+    sequence_mode: SequenceMode<'_>,
 ) -> Result<InsertOutcome, ExecutorError> {
     // Build full table name for error messages and privilege checks
     let full_table_name = match &stmt.schema_name {
@@ -329,8 +388,10 @@ fn execute_insert_internal(
         });
     }
 
-    // Check INSERT privilege on the table
-    PrivilegeChecker::check_insert(db, &full_table_name)?;
+    // Counter maintenance uses the privilege of the originating INSERT.
+    if !matches!(sequence_mode, SequenceMode::WriteCounter) {
+        PrivilegeChecker::check_insert(db, &full_table_name)?;
+    }
 
     // Materialize statement-level WITH-clause CTEs once, up front, so they
     // are visible to subqueries in VALUES rows, the INSERT ... SELECT
@@ -375,15 +436,7 @@ fn execute_insert_internal(
     // Use TableIdentifier for SQL:1999 case-sensitive lookups when quoted
     // For schema-qualified names, use TableIdentifier::qualified to preserve
     // the individual quoted status of schema and table parts
-    let table_id = match &stmt.schema_name {
-        Some(schema_name) => TableIdentifier::qualified(
-            schema_name,
-            stmt.schema_quoted,
-            &stmt.table_name,
-            stmt.table_quoted,
-        ),
-        None => TableIdentifier::new(&stmt.table_name, stmt.table_quoted),
-    };
+    let table_id = insert_table_identifier(stmt);
     let schema = db
         .catalog
         .get_table_by_identifier(&table_id)
@@ -971,7 +1024,14 @@ fn execute_insert_internal(
             // STRICT tables (issue #5837) apply SQLite's rigid strict-datatype
             // rules (with lossless coercions) in place of the default affinity
             // coercion, erroring with `cannot store <T> value in <T> column ...`.
-            let coerced_value = if let Some(st) = schema.strict_type_of(*col_idx) {
+            let keep_saved_name = sequence_mode.replays_counter_name(
+                &schema.name,
+                &schema.columns[*col_idx].name,
+                &value,
+            );
+            let coerced_value = if keep_saved_name {
+                value
+            } else if let Some(st) = schema.strict_type_of(*col_idx) {
                 crate::strict::enforce_strict_type(
                     value,
                     st,
@@ -1833,7 +1893,7 @@ fn execute_insert_internal(
     // SQLite: last_insert_rowid() is NOT updated for WITHOUT ROWID tables
     // (see SQLite documentation R-47220-63683)
     if let Some(id) = last_generated_id {
-        if !schema.without_rowid {
+        if !schema.without_rowid && !matches!(sequence_mode, SequenceMode::WriteCounter) {
             db.set_last_insert_rowid(id);
         }
     }
@@ -1891,17 +1951,16 @@ fn execute_insert_internal(
     // resolution. `unwrap_or(0)` covers a statement that considered zero rows
     // (e.g. `INSERT ... SELECT` whose SELECT is empty): sqlite3 still creates
     // a `(table, 0)` row on such a statement's first successful run
-    // (autoinc-9.1). Placed after every fallible step in this function
-    // (including the assertion-rollback path above), so a statement that
-    // ultimately errors out never reaches it — matching sqlite3's
-    // whole-statement rollback of the bookkeeping too.
-    if schema.is_autoincrement {
+    // (autoinc-9.1). Run the counter write after the target's triggers and
+    // assertions, while the statement can still roll back both writes.
+    if schema.is_autoincrement && sequence_mode.tracks(&autoinc_owner_schema) {
         crate::autoincrement::bump_sequence_after_insert(
             db,
             &schema.name,
             &autoinc_owner_schema,
             batch_max_ipk.unwrap_or(0),
-        )?;
+        )
+        .map_err(|err| ExecutorError::SequenceWriteFailed(Box::new(err)))?;
     }
 
     // Project the RETURNING clause against the rows actually inserted/updated
@@ -2264,11 +2323,13 @@ fn execute_insert_on_view(
     use vibesql_ast::TriggerTiming;
 
     // Find INSTEAD OF INSERT triggers for this view
-    let triggers = crate::TriggerFirer::find_triggers(
+    let triggers = crate::TriggerFirer::find_triggers_in_schema(
         db,
         &view_def.name,
         TriggerTiming::InsteadOf,
         vibesql_ast::TriggerEvent::Insert,
+        // The resolved view's schema: a temp namesake must not redirect it.
+        Some(view_def.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA)),
     );
 
     if triggers.is_empty() {

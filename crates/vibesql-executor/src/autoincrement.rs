@@ -20,8 +20,10 @@
 //!
 //! Reference: <https://sqlite.org/autoinc.html>
 
+use std::sync::LazyLock;
+
 use vibesql_catalog::{ColumnSchema, TableIdentifier, TableSchema};
-use vibesql_storage::{Database, Row};
+use vibesql_storage::{Database, Row, Table};
 use vibesql_types::{DataType, SqlValue};
 
 use crate::errors::ExecutorError;
@@ -46,7 +48,7 @@ pub fn is_sqlite_sequence_table(name: &str) -> bool {
 /// declared without a type, e.g. `CREATE TABLE t(a)` — see
 /// `vibesql-parser/src/parser/create/table.rs`), so it round-trips arbitrary
 /// values through a normal `UPDATE sqlite_sequence` unchanged.
-fn sqlite_sequence_table_schema() -> TableSchema {
+static STANDARD_SEQUENCE_SCHEMA: LazyLock<TableSchema> = LazyLock::new(|| {
     let mut schema = TableSchema::new(
         SQLITE_SEQUENCE_TABLE.to_string(),
         vec![
@@ -56,7 +58,7 @@ fn sqlite_sequence_table_schema() -> TableSchema {
     );
     schema.set_sql_source(format!("CREATE TABLE {}(name,seq)", SQLITE_SEQUENCE_TABLE));
     schema
-}
+});
 
 /// The schema-qualified physical name of the `sqlite_sequence` table living in
 /// `owning_schema` (e.g. `main.sqlite_sequence` or `temp_7.sqlite_sequence`).
@@ -72,6 +74,34 @@ fn sqlite_sequence_table_schema() -> TableSchema {
 /// which `drop_table.rs`/`truncate` already use correctly.
 fn sequence_table_in(owning_schema: &str) -> String {
     format!("{}.{}", owning_schema, SQLITE_SEQUENCE_TABLE)
+}
+
+/// The standard sequence has two nullable, untyped columns and no constraints
+/// or indexes. Writes can use the direct storage path in that case.
+fn is_standard_sequence(db: &Database, qualified: &str) -> bool {
+    db.get_table(qualified).is_some_and(|table| {
+        let schema = &table.schema;
+        schema.columns == STANDARD_SEQUENCE_SCHEMA.columns
+            && schema.storage_format == STANDARD_SEQUENCE_SCHEMA.storage_format
+            && schema.primary_key.is_none()
+            && schema.unique_constraints.is_empty()
+            && schema.check_constraints.is_empty()
+            && schema.foreign_keys.is_empty()
+            && !schema.strict
+            && !schema.without_rowid
+            && db.catalog.indexes_for_resolved_table(qualified).next().is_none()
+    })
+}
+
+/// Customized sequence writes can fail SQL validation after the user table
+/// has been written. Arm statement rollback for those writes.
+pub(crate) fn insert_needs_sequence_scope(db: &Database, target: &TableIdentifier) -> bool {
+    if !db.catalog.get_table_by_identifier(target).is_some_and(|schema| schema.is_autoincrement) {
+        return false;
+    }
+    let owner = db.catalog.resolve_table_schema_name(target.display());
+    let owner = owner.as_deref().unwrap_or_else(|| db.catalog.get_current_schema());
+    !is_standard_sequence(db, &sequence_table_in(owner))
 }
 
 /// Lazily create the `sqlite_sequence` table in `owning_schema` if it does not
@@ -102,7 +132,7 @@ pub fn ensure_sqlite_sequence_table(
     }
     database
         .create_table_with_identifier(
-            sqlite_sequence_table_schema(),
+            STANDARD_SEQUENCE_SCHEMA.clone(),
             TableIdentifier::qualified(owning_schema, false, SQLITE_SEQUENCE_TABLE, false),
         )
         .map_err(|e| ExecutorError::StorageError(e.to_string()))
@@ -121,35 +151,61 @@ fn parse_seq_value(value: &SqlValue) -> Option<i64> {
         SqlValue::Integer(v) | SqlValue::Bigint(v) => Some(*v),
         SqlValue::Smallint(v) => Some(*v as i64),
         SqlValue::Unsigned(v) => i64::try_from(*v).ok(),
-        SqlValue::Real(f) | SqlValue::Double(f) | SqlValue::Numeric(f) => {
-            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
-                Some(*f as i64)
-            } else {
-                None
-            }
-        }
+        SqlValue::Float(f) => parse_seq_real(f64::from(*f)),
+        SqlValue::Real(f) | SqlValue::Double(f) | SqlValue::Numeric(f) => parse_seq_real(*f),
         SqlValue::Varchar(s) | SqlValue::Character(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
 }
 
-/// Look up the `sqlite_sequence` row for `table_display_name` (exact,
-/// case-sensitive match on `name` — SQLite compares with the default BINARY
-/// collation). Returns `Some(parsed_seq)` when a row exists (`parsed_seq` is
-/// `None` when the stored value is NULL/non-numeric/out-of-range — see
-/// [`parse_seq_value`]), or `None` when no row exists for this table yet.
-fn lookup_sequence_row(
+fn parse_seq_real(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, which is out of range.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
+}
+
+/// Resolve the saved layout once per scan and match the exact display name.
+fn sequence_name_filter<'a>(table: &Table, name: &'a str) -> impl Fn(&Row) -> bool + Clone + 'a {
+    let name_col = table.schema.get_column_index("name");
+    move |row| {
+        let value = name_col.and_then(|index| row.values.get(index));
+        matches!(value, Some(SqlValue::Varchar(s) | SqlValue::Character(s)) if s.as_str() == name)
+    }
+}
+
+fn lookup_sequence_row<'a>(table: &'a Table, table_display_name: &str) -> Option<(usize, &'a Row)> {
+    let matches = sequence_name_filter(table, table_display_name);
+    table.scan_live().find(|(_, row)| matches(row))
+}
+
+/// A saved definition can give `name` or `seq` a type that rewrites the value
+/// (NUMERIC stores `"0123"` as 123; REAL rounds integers above 2^53). Such a
+/// counter is lost or lowered, so fail the originating statement, which rolls
+/// the write back.
+fn ensure_counter_preserved(
     database: &Database,
     seq_table: &str,
-    table_display_name: &str,
-) -> Option<Option<i64>> {
-    let table = database.get_table(seq_table)?;
-    table.scan_live().find_map(|(_, row)| match row.values.first() {
-        Some(SqlValue::Varchar(s)) if s.as_str() == table_display_name => {
-            Some(row.values.get(1).and_then(parse_seq_value))
-        }
-        _ => None,
-    })
+    name: &str,
+    seq: Option<i64>,
+) -> Result<(), ExecutorError> {
+    let Some((table, (_, row))) = database
+        .get_table(seq_table)
+        .and_then(|table| Some((table, lookup_sequence_row(table, name)?)))
+    else {
+        return Err(ExecutorError::SqliteCompatError(format!(
+            "sqlite_sequence cannot store table name {name:?}"
+        )));
+    };
+    match seq {
+        Some(seq) if read_sequence_value(table, row) != Some(seq) => Err(
+            ExecutorError::SqliteCompatError(format!("sqlite_sequence cannot store value {seq}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn read_sequence_value(table: &Table, row: &Row) -> Option<i64> {
+    let seq_col = table.schema.get_column_index("seq")?;
+    row.values.get(seq_col).and_then(parse_seq_value)
 }
 
 /// The `sqlite_sequence.seq` high-water mark for `table_display_name`, or
@@ -173,8 +229,9 @@ pub fn sequence_high_water_mark(
     table_display_name: &str,
     owning_schema: &str,
 ) -> Option<i64> {
-    let seq_table = sequence_table_in(owning_schema);
-    lookup_sequence_row(database, &seq_table, table_display_name).and_then(|v| v)
+    let table = database.get_table(&sequence_table_in(owning_schema))?;
+    let (_, row) = lookup_sequence_row(table, table_display_name)?;
+    read_sequence_value(table, row)
 }
 
 /// Compute the rowid a NULL/omitted INTEGER PRIMARY KEY insert into an
@@ -244,32 +301,40 @@ pub fn bump_sequence_after_insert(
     // inserted into, so a main table's counter never lands in
     // `temp.sqlite_sequence` and vice-versa (autoinc-4.x, issues #6173/#6350).
     let seq_table = sequence_table_in(owning_schema);
-    let existing = lookup_sequence_row(database, &seq_table, table_display_name);
-    let existing_valid = existing.and_then(|v| v);
-    let new_val = existing_valid.unwrap_or(i64::MIN).max(min_value);
-    let row_exists = existing.is_some();
+    let table = database
+        .get_table(&seq_table)
+        .ok_or_else(|| ExecutorError::TableNotFound(seq_table.clone()))?;
+    let existing = lookup_sequence_row(table, table_display_name);
+    let high_water_mark = existing
+        .and_then(|(_, row)| read_sequence_value(table, row))
+        .unwrap_or(i64::MIN)
+        .max(min_value);
+    let seq = SqlValue::Integer(high_water_mark);
 
-    if row_exists {
-        let name = table_display_name.to_string();
-        database
-            .update_row_matching(
-                &seq_table,
-                move |row| matches!(row.values.first(), Some(SqlValue::Varchar(s)) if s.as_str() == name),
-                vec![("seq", SqlValue::Integer(new_val))],
-            )
-            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
-    } else {
-        database
-            .insert_row(
-                &seq_table,
-                Row::new(vec![
-                    SqlValue::Varchar(arcstr::ArcStr::from(table_display_name)),
-                    SqlValue::Integer(new_val),
-                ]),
-            )
-            .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    if is_standard_sequence(database, &seq_table) {
+        let result = if existing.is_some() {
+            database
+                .update_row_matching(
+                    &seq_table,
+                    sequence_name_filter(table, table_display_name),
+                    vec![("seq", seq)],
+                )
+                .map(|_| ())
+        } else {
+            let name = SqlValue::Varchar(arcstr::ArcStr::from(table_display_name));
+            database.insert_row(&seq_table, Row::new(vec![name, seq]))
+        };
+        return result.map_err(ExecutorError::from);
     }
-    Ok(())
+
+    if let Some((index, row)) = existing {
+        let row = row.clone();
+        crate::update::update_sequence_column(database, &seq_table, index, row, "seq", seq)?;
+    } else {
+        let name = SqlValue::Varchar(arcstr::ArcStr::from(table_display_name));
+        crate::insert::insert_sequence_counter(database, owning_schema, name, seq)?;
+    }
+    ensure_counter_preserved(database, &seq_table, table_display_name, Some(high_water_mark))
 }
 
 /// Remove the `sqlite_sequence` entry for a dropped or truncated AUTOINCREMENT
@@ -290,15 +355,28 @@ pub fn remove_sequence_entry(
     owning_schema: &str,
 ) -> Result<(), ExecutorError> {
     let seq_table = sequence_table_in(owning_schema);
-    if database.get_table(&seq_table).is_none() {
+    let Some(table) = database.get_table(&seq_table) else {
         return Ok(());
+    };
+    let matches = sequence_name_filter(table, table_display_name);
+    // A saved definition may be referenced by foreign keys, so apply their
+    // actions as a DELETE would before removing the counter.
+    let rows: Vec<Row> =
+        table.scan_live().filter(|(_, row)| matches(row)).map(|(_, row)| row.clone()).collect();
+    for row in &rows {
+        crate::delete::integrity::check_no_child_references(database, &seq_table, row)?;
     }
-    let name = table_display_name.to_string();
-    database
-        .delete_row_matching(&seq_table, move |row| {
-            matches!(row.values.first(), Some(SqlValue::Varchar(s)) if s.as_str() == name)
-        })
-        .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    // Re-read the table: the foreign key actions above may have changed it.
+    if let Some(table) = database.get_table(&seq_table) {
+        let matches = sequence_name_filter(table, table_display_name);
+        while database.delete_row_matching(&seq_table, &matches)? {}
+        crate::expression_index_maintenance::rebuild_expression_indexes_after_compaction(
+            database, &seq_table,
+        );
+        crate::partial_index_maintenance::rebuild_partial_indexes_after_compaction(
+            database, &seq_table,
+        );
+    }
     Ok(())
 }
 
@@ -326,18 +404,18 @@ pub fn rename_sequence_entry(
     old_display_name: &str,
     new_display_name: &str,
     owning_schema: &str,
-) {
+) -> Result<(), ExecutorError> {
     let seq_table = sequence_table_in(owning_schema);
-    if database.get_table(&seq_table).is_none() {
-        return;
-    }
-    let old_name = old_display_name.to_string();
-    let new_name = new_display_name.to_string();
-    let _ = database.update_row_matching(
-        &seq_table,
-        move |row| matches!(row.values.first(), Some(SqlValue::Varchar(s)) if s.as_str() == old_name),
-        vec![("name", SqlValue::Varchar(arcstr::ArcStr::from(new_name)))],
-    );
+    let Some((index, row)) = database
+        .get_table(&seq_table)
+        .and_then(|table| lookup_sequence_row(table, old_display_name))
+    else {
+        return Ok(());
+    };
+    let row = row.clone();
+    let name = SqlValue::Varchar(arcstr::ArcStr::from(new_display_name));
+    crate::update::update_sequence_column(database, &seq_table, index, row, "name", name)?;
+    ensure_counter_preserved(database, &seq_table, new_display_name, None)
 }
 
 #[cfg(test)]
@@ -368,8 +446,9 @@ mod tests {
     /// Helper: read a `sqlite_sequence` row for `name` from `owning_schema`'s
     /// `sqlite_sequence` table, exactly as the production paths do.
     fn lookup_in(db: &Database, owning_schema: &str, name: &str) -> Option<Option<i64>> {
-        let seq_table = sequence_table_in(owning_schema);
-        lookup_sequence_row(db, &seq_table, name)
+        let table = db.get_table(&sequence_table_in(owning_schema))?;
+        let (_, row) = lookup_sequence_row(table, name)?;
+        Some(read_sequence_value(table, row))
     }
 
     #[test]
@@ -422,7 +501,7 @@ mod tests {
         bump_sequence_after_insert(&mut db, "t1", "main", 11).unwrap();
         bump_sequence_after_insert(&mut db, "other", "main", 3).unwrap();
 
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
 
         assert_eq!(lookup_in(&db, "main", "t1"), None);
         assert_eq!(lookup_in(&db, "main", "t2"), Some(Some(11)));
@@ -435,11 +514,11 @@ mod tests {
         // Renaming a table that never had a sqlite_sequence row (or before
         // sqlite_sequence exists at all) must not error or create one.
         let mut db = Database::new();
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
         assert!(db.catalog.get_table(SQLITE_SEQUENCE_TABLE).is_none());
 
         bump_sequence_after_insert(&mut db, "unrelated", "main", 1).unwrap();
-        rename_sequence_entry(&mut db, "t1", "t2", "main");
+        rename_sequence_entry(&mut db, "t1", "t2", "main").unwrap();
         assert_eq!(lookup_in(&db, "main", "t2"), None);
         assert_eq!(lookup_in(&db, "main", "unrelated"), Some(Some(1)));
     }

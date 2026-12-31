@@ -82,7 +82,7 @@ impl ResultStorage {
 
 #### 5. Keep as Python (for now)
 - `query_test_results.py` - Complex SQL queries, prototyping
-- `test_generate_punchlist.py` - Markdown generation
+- `test_results_schema_bindings.py` - Python binding tests for the results schema and binary snapshots
 - `backup_test_results.sh` - Simple file operations
 
 **Rationale**:

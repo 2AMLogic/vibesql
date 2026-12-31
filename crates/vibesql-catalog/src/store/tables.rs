@@ -5,9 +5,57 @@
 
 use std::collections::HashSet;
 
-use crate::{errors::CatalogError, table::TableSchema, TableIdentifier};
+use crate::{errors::CatalogError, table::TableSchema, TableIdentifier, ViewDefinition};
+
+/// A table or view found in the schema that owns the relation.
+#[derive(Clone, Copy)]
+pub enum ResolvedRelation<'a> {
+    Table { schema: &'a str, table: &'a TableSchema },
+    View(&'a ViewDefinition),
+}
+
+impl<'a> ResolvedRelation<'a> {
+    /// Logical schema name, including `temp` for session-local objects.
+    pub fn schema(self) -> &'a str {
+        match self {
+            Self::Table { schema, .. } => schema,
+            Self::View(view) => view.schema.as_deref().unwrap_or(crate::DEFAULT_SCHEMA),
+        }
+    }
+}
 
 impl super::Catalog {
+    /// Resolve tables and views in the same namespace. An explicit qualifier
+    /// wins, then a supplied object-body scope. With neither, search temp,
+    /// the current schema, and attached databases in attachment order.
+    pub fn resolve_relation(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Option<ResolvedRelation<'_>> {
+        let (scope, bare) = name.split_once('.').map_or((scope, name), |(s, n)| (Some(s), n));
+        let in_schema = |schema: &str| {
+            let schema = self.get_schema_case_insensitive(schema)?;
+            let label = if schema.name == self.temp_schema_name {
+                crate::TEMP_SCHEMA
+            } else {
+                schema.name.as_str()
+            };
+            if let Some(view) = self.get_view_in_schema(bare, Some(label)) {
+                return Some(ResolvedRelation::View(view));
+            }
+            let table = schema.get_table(bare, self.case_sensitive_identifiers)?;
+            Some(ResolvedRelation::Table { schema: label, table })
+        };
+        if let Some(schema) = scope {
+            return in_schema(schema);
+        }
+        [crate::TEMP_SCHEMA, self.get_current_schema()]
+            .into_iter()
+            .chain(self.attached_databases.iter().map(|a| a.name.as_str()))
+            .find_map(in_schema)
+    }
+
     /// Check for circular foreign key dependencies that would be created by adding this table.
     ///
     /// Uses depth-first search to detect cycles in the foreign key dependency graph.
@@ -701,6 +749,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None), // None = no column list
             table_name: "T1".to_string(),      // Different case than table creation
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -776,6 +825,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t1".to_string(), // Exact match required in case-sensitive mode
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -810,6 +860,7 @@ mod tests {
                 timing: TriggerTiming::After,
                 event: TriggerEvent::Update(None),
                 table_name: "t1".to_string(),
+                target_schema: None,
                 granularity: TriggerGranularity::Row,
                 when_condition: None,
                 triggered_action: TriggerAction::RawSql("".to_string()),
@@ -853,6 +904,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t1".to_string(),
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),
@@ -865,6 +917,7 @@ mod tests {
             timing: TriggerTiming::After,
             event: TriggerEvent::Update(None),
             table_name: "t2".to_string(),
+            target_schema: None,
             granularity: TriggerGranularity::Row,
             when_condition: None,
             triggered_action: TriggerAction::RawSql("".to_string()),

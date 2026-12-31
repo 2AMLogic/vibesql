@@ -103,28 +103,6 @@ trends-last-export = ultima esportazione dati
 results-success-zero = Query eseguita con successo (0 righe)
 results-null = NULL
 
-# Help Modal
-help-title = Scorciatoie da Tastiera e Aiuto
-help-close = Chiudi
-help-editor-shortcuts = Scorciatoie Editor
-help-navigation = Navigazione
-help-results-actions = Azioni Risultati
-help-tips = Suggerimenti
-help-shortcut-execute = Esegui query corrente
-help-shortcut-comment = Attiva/disattiva commento riga
-help-shortcut-indent = Indenta selezione
-help-shortcut-show-help = Mostra questa finestra di aiuto
-help-shortcut-close-help = Chiudi finestra di aiuto
-help-action-copy = Copia negli appunti
-help-action-copy-desc = Copia i risultati come valori separati da tabulazione
-help-action-export = Esporta CSV
-help-action-export-desc = Scarica i risultati come file CSV
-help-tip-limit = I risultati sono limitati a 1.000 righe per prestazioni. Usa LIMIT per affinare le query.
-help-tip-time = Il tempo di esecuzione è mostrato con i risultati della query.
-help-tip-syntax = L'editor supporta l'evidenziazione della sintassi SQL e il completamento automatico.
-help-tip-theme = Passa tra tema chiaro/scuro usando il pulsante tema.
-help-got-it = Capito!
-
 # Showcase Navigation
 showcase-title = Showcase SQL:1999 Core
 showcase-description = Esplora interattivamente le funzionalità SQL:1999 Core implementate

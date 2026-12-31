@@ -229,58 +229,6 @@ class VibeSQL:
         except Exception as e:
             return (False, "", str(e))
 
-    def _should_skip_setup_sql(self, sql: str) -> bool:
-        """
-        Check if a setup SQL statement should be skipped.
-
-        Skips SQLite-specific statements that we don't support.
-        """
-        sql_upper = sql.upper().strip()
-
-        # Skip PRAGMA statements (SQLite configuration)
-        if sql_upper.startswith('PRAGMA'):
-            return True
-
-        # Skip ANALYZE statements (SQLite-specific)
-        if sql_upper.startswith('ANALYZE'):
-            return True
-
-        # Skip REINDEX statements (SQLite-specific)
-        if sql_upper.startswith('REINDEX'):
-            return True
-
-        # Skip EXPLAIN statements
-        if sql_upper.startswith('EXPLAIN'):
-            return True
-
-        # Skip SELECT statements (don't modify state)
-        if sql_upper.startswith('SELECT'):
-            return True
-
-        # Skip statements that reference sqlite_master
-        if 'SQLITE_MASTER' in sql_upper or 'SQLITE_SCHEMA' in sql_upper:
-            return True
-
-        # Skip standalone transaction control statements
-        # These are typically used with TCL control structures we can't parse
-        if sql_upper in ('BEGIN', 'BEGIN TRANSACTION', 'COMMIT', 'ROLLBACK',
-                         'BEGIN;', 'COMMIT;', 'ROLLBACK;'):
-            return True
-
-        return False
-
-    def execute_setup(self, sql_statements: list[str]) -> tuple[bool, str]:
-        """Execute setup SQL statements, skipping SQLite-specific ones."""
-        for sql in sql_statements:
-            # Skip SQLite-specific statements
-            if self._should_skip_setup_sql(sql):
-                continue
-
-            success, _, stderr = self.execute(sql)
-            if not success:
-                return (False, f"Setup failed: {stderr}")
-        return (True, "")
-
 
 def parse_tcl_list(tcl_list: str) -> list[str]:
     """
@@ -580,7 +528,6 @@ class TclTestRunner:
         """
         results = []
         setup_failed = False
-        setup_error_message = None
 
         # Parse the file
         parsed = self.parser.parse_file(file_path)
@@ -638,7 +585,6 @@ class TclTestRunner:
                 # Check if this was a setup failure
                 if result.status == "setup_failed":
                     setup_failed = True
-                    setup_error_message = result.error_message
                     # Track the missing table if applicable
                     table_name = self._extract_missing_table(result.error_message)
                     if table_name:
@@ -1067,7 +1013,6 @@ TCL_DETAIL_PREFIX = "##TCLTEST## "
 #   incomplete - the tclsh worker died early (killed by a signal, or the shim
 #                crashed before printing its "Tests run:" summary trailer)
 #   error      - the runner itself failed to launch/process the file
-MARKER_STATUSES = ("timeout", "incomplete", "error")
 
 
 def _parse_shim_output(output: str, test_file: str) -> tuple[int, int, int, list[str], list["TestResult"], str, bool]:
@@ -1157,15 +1102,17 @@ def _parse_shim_output(output: str, test_file: str) -> tuple[int, int, int, list
 
 
 def _counts_from_details(per_test_results: list["TestResult"]) -> tuple[int, int, int]:
-    """Derive (passed, failed, skipped) counts from per-test detail rows.
+    """Tally (passed, failed, skipped) from per-test detail rows in one pass.
 
-    Used when the shim's summary trailer is absent (worker killed/crashed),
-    so the trailer counts are missing or untrustworthy.
+    Rows with any other status are not counted. These are the file's totals when
+    the shim's summary trailer is absent (worker killed/crashed/timed out), and
+    the baseline for trailer reconciliation on a complete run.
     """
-    passed = sum(1 for r in per_test_results if r.status == "passed")
-    failed = sum(1 for r in per_test_results if r.status == "failed")
-    skipped = sum(1 for r in per_test_results if r.status == "skipped")
-    return passed, failed, skipped
+    counts = {"passed": 0, "failed": 0, "skipped": 0}
+    for r in per_test_results:
+        if r.status in counts:
+            counts[r.status] += 1
+    return counts["passed"], counts["failed"], counts["skipped"]
 
 
 def _reconcile_details_to_counts(
@@ -1196,12 +1143,13 @@ def _reconcile_details_to_counts(
     guarantees ``tcl_test_runs`` and ``tcl_test_results`` reconcile exactly for
     every future run.
     """
-    have = {"passed": 0, "failed": 0, "skipped": 0}
-    for r in per_test_results:
-        if r.status in have:
-            have[r.status] += 1
-    for status, target in (("passed", passed), ("failed", failed), ("skipped", skipped)):
-        deficit = target - have[status]
+    have_passed, have_failed, have_skipped = _counts_from_details(per_test_results)
+    for status, target, have in (
+        ("passed", passed, have_passed),
+        ("failed", failed, have_failed),
+        ("skipped", skipped, have_skipped),
+    ):
+        deficit = target - have
         for i in range(deficit):
             per_test_results.append(TestResult(
                 test_name=f"RECONCILE ({status} #{i + 1})",
@@ -1212,7 +1160,7 @@ def _reconcile_details_to_counts(
                 error_message=(
                     f"Synthetic reconciliation row: the shim summary trailer "
                     f"reported {target} {status} test(s) but emitted only "
-                    f"{have[status]} matching per-test detail line(s); this row "
+                    f"{have} matching per-test detail line(s); this row "
                     f"materialises the difference so tcl_test_results reconciles "
                     f"exactly with tcl_test_runs (never silently smaller)."
                 ),
@@ -1244,6 +1192,24 @@ def run_native_tcl(test_file: str, shim_path: str, verbose: bool = False, timeou
 
     Returns: (passed, failed, skipped, failed_test_names, per_test_results)
     """
+    try:
+        return _run_native_tcl_file(test_file, shim_path, verbose, timeout)
+    except Exception as e:
+        print(f"Error running {test_file}: {e}")
+        error_result = TestResult(
+            test_name="RUNNER ERROR",
+            file_path=test_file,
+            test_type="native-tcl",
+            status="error",
+            sql="",
+            error_message=str(e)[:500],
+        )
+        return 0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result]
+
+
+def _run_native_tcl_file(
+    test_file: str, shim_path: str, verbose: bool, timeout: float,
+) -> tuple[int, int, int, list[str], list[TestResult]]:
     # Isolate each file's worker in its own throwaway working directory. The
     # shim's sqlite3 command only pid-isolates the filenames ":memory:" and
     # "test.db"; every other DB filename the suite uses (test2.db, corrupt.db,
@@ -1361,22 +1327,6 @@ def run_native_tcl(test_file: str, shim_path: str, verbose: bool = False, timeou
         failed_tests.append("TIMEOUT")
         return passed, failed + 1, skipped, failed_tests, per_test_results
 
-    except Exception as e:
-        # Runner-level failure (tclsh missing, OS error, ...). Emit an explicit
-        # `error` marker row so the file stays in the universe instead of
-        # contributing zero rows, and count it as a failure so the run exits
-        # non-zero.
-        print(f"Error running {test_file}: {e}")
-        error_result = TestResult(
-            test_name="RUNNER ERROR",
-            file_path=test_file,
-            test_type="native-tcl",
-            status="error",
-            sql="",
-            error_message=str(e)[:500],
-        )
-        return 0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result]
-
     finally:
         # Always remove the per-file working directory, on every exit path
         # (success, timeout, incomplete, exception). ignore_errors keeps a
@@ -1452,7 +1402,6 @@ def main():
         total_failed = 0
         total_skipped = 0
         all_failed_tests = []
-        all_results: list[TestResult] = []
         # Run-universe accounting (issue #5821): every attempted file must be
         # visible in the summary, either via real results or a marker row.
         files_attempted = len(file_paths)
@@ -1551,8 +1500,8 @@ def main():
             total_failed += failed
             total_skipped += skipped
             all_failed_tests.extend(failed_tests)
-            all_results.extend(results)
-            results_pending_persist.extend(results)
+            if run_id is not None:
+                results_pending_persist.extend(results)
             files_processed += 1
 
             statuses = {r.status for r in results}
@@ -1627,24 +1576,8 @@ def main():
                     for file_path in file_paths
                 }
                 for future in as_completed(futures):
-                    file_path = futures[future]
-                    try:
-                        result_tuple = future.result()
-                    except Exception as e:
-                        # Runner-level failure that escaped run_native_tcl's own
-                        # guard: keep the file in the universe with an error
-                        # marker row so it never silently vanishes (#5821).
-                        print(f"Error running {file_path}: {e}")
-                        error_result = TestResult(
-                            test_name="RUNNER ERROR",
-                            file_path=file_path,
-                            test_type="native-tcl",
-                            status="error",
-                            sql="",
-                            error_message=str(e)[:500],
-                        )
-                        result_tuple = (0, 1, 0, [f"RUNNER ERROR: {e}"], [error_result])
-                    process_completed_file(file_path, result_tuple)
+                    file_path = futures.pop(future)
+                    process_completed_file(file_path, future.result())
 
         # Print summary
         total_tests = total_passed + total_failed + total_skipped

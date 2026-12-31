@@ -81,28 +81,6 @@ nav-home = الرئيسية
 results-success-zero = تم تنفيذ الاستعلام بنجاح (0 صفوف)
 results-null = فارغ
 
-# Help Modal
-help-title = اختصارات لوحة المفاتيح والمساعدة
-help-close = إغلاق
-help-editor-shortcuts = اختصارات المحرر
-help-navigation = التنقل
-help-results-actions = إجراءات النتائج
-help-tips = نصائح
-help-shortcut-execute = تنفيذ الاستعلام الحالي
-help-shortcut-comment = تبديل تعليق السطر
-help-shortcut-indent = مسافة بادئة للتحديد
-help-shortcut-show-help = إظهار نافذة المساعدة
-help-shortcut-close-help = إغلاق نافذة المساعدة
-help-action-copy = نسخ إلى الحافظة
-help-action-copy-desc = نسخ النتائج كقيم مفصولة بعلامات التبويب
-help-action-export = تصدير CSV
-help-action-export-desc = تنزيل النتائج كملف CSV
-help-tip-limit = النتائج محدودة بـ 1,000 صف للأداء. استخدم LIMIT لتحسين الاستعلامات.
-help-tip-time = يُعرض وقت التنفيذ مع نتائج الاستعلام.
-help-tip-syntax = يدعم المحرر تمييز بناء جملة SQL والإكمال التلقائي.
-help-tip-theme = بدّل بين الوضع الفاتح/الداكن باستخدام زر السمة.
-help-got-it = فهمت!
-
 # Showcase Navigation
 showcase-title = عرض SQL:1999 الأساسي
 showcase-description = استكشف ميزات SQL:1999 الأساسية المُنفذة بشكل تفاعلي

@@ -25,7 +25,7 @@
 
 pub(crate) mod constraints;
 mod executor;
-pub(crate) use executor::apply_conflict_update;
+pub(crate) use executor::{apply_conflict_update, update_sequence_column};
 mod fast_path;
 pub(crate) mod foreign_keys;
 mod from_clause;

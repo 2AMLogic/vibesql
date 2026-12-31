@@ -661,6 +661,31 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
     new_old_refer_to_renamed_table: bool,
     force_quote: bool,
 ) -> Result<String, String> {
+    let target = RenameTarget { table: renamed_table, bare: true, in_schema: &|_| false };
+    rewrite_column_refs_for_target(
+        sql,
+        &target,
+        old_column,
+        new_column,
+        table_has_column,
+        new_old_refer_to_renamed_table,
+        force_quote,
+    )
+}
+
+/// [`rewrite_column_refs_in_trigger_sql_with_quote`] for an object in which the
+/// renamed table may be written `<schema>.<table>`, or in which the bare name
+/// means a shadowing namesake instead (see [`RenameTarget`]).
+pub fn rewrite_column_refs_for_target(
+    sql: &str,
+    target: &RenameTarget,
+    old_column: &str,
+    new_column: &str,
+    table_has_column: &dyn Fn(&str, &str) -> bool,
+    new_old_refer_to_renamed_table: bool,
+    force_quote: bool,
+) -> Result<String, String> {
+    let renamed_table = target.table;
     let tokens = match Lexer::new(sql).tokenize_with_spans() {
         Ok(t) => t,
         Err(_) => return Ok(sql.to_string()),
@@ -671,7 +696,7 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
 
     // Compute, for each FROM/UPDATE/INTO scope, the table references in scope so
     // an unqualified column can be resolved to its owning table.
-    let scopes = collect_scope_tables(&tokens, &significant);
+    let scopes = collect_scope_tables(&tokens, &significant, target);
 
     // Names inside a discarded empty-`IN ()` operand are never resolved by
     // SQLite: they are neither renamed nor reported as ambiguous.
@@ -723,12 +748,19 @@ pub fn rewrite_column_refs_in_trigger_sql_with_quote(
                     if name.eq_ignore_ascii_case(old_column)
                         && (is_new_old_ref
                             || is_excluded_ref
-                            || qualifier_is_renamed_table(
-                                qualifier,
-                                renamed_table,
-                                paren_scope_at(&tokens, &significant, pos),
-                                &scopes,
-                            ))
+                            || match schema_of(&tokens, &significant, pos - 2) {
+                                // `<schema>.<table>.<column>`
+                                Some(schema) => {
+                                    qualifier.eq_ignore_ascii_case(renamed_table)
+                                        && (target.in_schema)(schema)
+                                }
+                                None => qualifier_is_renamed_table(
+                                    qualifier,
+                                    target,
+                                    paren_scope_at(&tokens, &significant, pos),
+                                    &scopes,
+                                ),
+                            })
                     {
                         edits.push(tokens[idx].1);
                     }
@@ -867,6 +899,7 @@ fn paren_scope_at(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -
 fn collect_scope_tables(
     tokens: &[(Token, Span)],
     significant: &[usize],
+    target: &RenameTarget,
 ) -> std::collections::HashMap<Option<usize>, Vec<TableRef>> {
     use std::collections::HashMap;
     let mut scopes: HashMap<Option<usize>, Vec<TableRef>> = HashMap::new();
@@ -919,7 +952,16 @@ fn collect_scope_tables(
                 let followed_by_dot = significant
                     .get(pos + 1)
                     .is_some_and(|&n| matches!(tokens[n].0, Token::Symbol('.')));
-                if !preceded_by_dot && !followed_by_dot {
+                // The renamed table is in scope when written bare where the
+                // bare name means it, or qualified by its own schema.
+                let is_target_name = name.eq_ignore_ascii_case(target.table);
+                let listed = if preceded_by_dot {
+                    is_target_name
+                        && schema_of(tokens, significant, pos).is_some_and(target.in_schema)
+                } else {
+                    !is_target_name || target.bare
+                };
+                if listed && !followed_by_dot {
                     let table = name.to_string();
                     // Look ahead for an optional alias: `AS x` or bare `x`.
                     let alias = parse_alias(tokens, significant, pos);
@@ -955,16 +997,40 @@ fn parse_alias(tokens: &[(Token, Span)], significant: &[usize], pos: usize) -> O
     None
 }
 
+/// The schema written before the name at `significant[pos]`, if any.
+fn schema_of<'t>(
+    tokens: &'t [(Token, Span)],
+    significant: &[usize],
+    pos: usize,
+) -> Option<&'t str> {
+    if pos < 2 || !is_dot_at(tokens, significant, pos - 1) {
+        return None;
+    }
+    match &tokens[significant[pos - 2]].0 {
+        // `temp` is a keyword.
+        Token::Keyword { keyword: Keyword::Temp, .. } => Some("temp"),
+        other => ident_name(other),
+    }
+}
+
 /// Does `qualifier` (a `table.col` prefix) refer to the renamed table, either by
 /// its real name or via an alias bound in the reference's scope (or top level)?
 fn qualifier_is_renamed_table(
     qualifier: &str,
-    renamed_table: &str,
+    target: &RenameTarget,
     scope_key: Option<usize>,
     scopes: &std::collections::HashMap<Option<usize>, Vec<TableRef>>,
 ) -> bool {
+    let renamed_table = target.table;
     if qualifier.eq_ignore_ascii_case(renamed_table) {
-        return true;
+        // Either the bare name means the table, or `FROM <schema>.<table>`
+        // brought it into scope.
+        return target.bare
+            || [scope_key, None]
+                .iter()
+                .filter_map(|key| scopes.get(key))
+                .flatten()
+                .any(|r| r.table.eq_ignore_ascii_case(renamed_table));
     }
     for key in [scope_key, None] {
         if let Some(refs) = scopes.get(&key) {

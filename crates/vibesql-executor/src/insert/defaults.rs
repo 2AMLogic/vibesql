@@ -1,23 +1,5 @@
 use crate::errors::ExecutorError;
 
-/// Evaluate an INSERT expression to SqlValue
-/// Supports literals, DEFAULT keyword, procedural variables, and trigger pseudo-variables (OLD/NEW)
-#[allow(dead_code)]
-pub fn evaluate_insert_expression(
-    expr: &vibesql_ast::Expression,
-    column: &vibesql_catalog::ColumnSchema,
-    procedural_context: Option<&crate::procedural::ExecutionContext>,
-) -> Result<vibesql_types::SqlValue, ExecutorError> {
-    evaluate_insert_expression_with_trigger_context(
-        expr,
-        column,
-        procedural_context,
-        None,
-        None,
-        None,
-    )
-}
-
 /// Evaluate an INSERT expression with trigger context support
 /// This is used when executing INSERT statements inside trigger bodies
 ///
@@ -300,53 +282,6 @@ pub fn evaluate_default_expression(
             "Only literals and functions are supported in DEFAULT expressions".to_string(),
         )),
     }
-}
-
-/// Apply DEFAULT values for unspecified columns
-/// Now accepts database parameter to handle sequence NextValue expressions
-///
-/// Returns the first auto-generated sequence value (for LAST_INSERT_ROWID support),
-/// or None if no sequence values were generated.
-#[allow(dead_code)]
-pub fn apply_default_values(
-    schema: &vibesql_catalog::TableSchema,
-    row_values: &mut [vibesql_types::SqlValue],
-    database: &mut vibesql_storage::Database,
-) -> Result<Option<i64>, ExecutorError> {
-    apply_default_values_with_table_name(schema, row_values, database, &schema.name)
-}
-
-/// Apply DEFAULT values for unspecified columns, with explicit table name for storage lookup
-///
-/// This variant is used when the storage table name differs from the schema name
-/// (e.g., for schema-qualified tables).
-///
-/// Returns the first auto-generated sequence value (for LAST_INSERT_ROWID support),
-/// or None if no sequence values were generated.
-pub fn apply_default_values_with_table_name(
-    schema: &vibesql_catalog::TableSchema,
-    row_values: &mut [vibesql_types::SqlValue],
-    database: &mut vibesql_storage::Database,
-    storage_table_name: &str,
-) -> Result<Option<i64>, ExecutorError> {
-    // Resolve the owning schema from the (possibly-qualified) storage table
-    // name, falling back to the current schema — this wrapper has no
-    // statement-level resolution to reuse (issue #6350).
-    let owning_schema = database
-        .catalog
-        .resolve_table_schema_name(storage_table_name)
-        .unwrap_or_else(|| database.catalog.get_current_schema().to_string());
-    // No column was explicitly assigned by the caller, so every NULL slot is an
-    // omitted column that should receive its default.
-    apply_default_values_with_batch_context(
-        schema,
-        row_values,
-        database,
-        storage_table_name,
-        &owning_schema,
-        None,
-        &std::collections::HashSet::new(),
-    )
 }
 
 /// Apply DEFAULT values for unspecified columns, with batch context for multi-row inserts

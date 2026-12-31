@@ -60,6 +60,16 @@ impl DropTableExecutor {
     /// assert!(result.is_ok());
     /// ```
     pub fn execute(stmt: &DropTableStmt, database: &mut Database) -> Result<String, ExecutorError> {
+        // Removing the AUTOINCREMENT counter can fail a foreign key on
+        // `sqlite_sequence`, which must also undo the drop.
+        if database.catalog.get_table(&stmt.table_name).is_some_and(|t| t.is_autoincrement) {
+            crate::alter::run_atomically(database, "DROP TABLE", |db| Self::apply(stmt, db))
+        } else {
+            Self::apply(stmt, database)
+        }
+    }
+
+    fn apply(stmt: &DropTableStmt, database: &mut Database) -> Result<String, ExecutorError> {
         // `sqlite_master`/`sqlite_schema` may never be dropped. SQLite errors
         // `table sqlite_master may not be dropped` (sqlite3 3.51.0, table-5.2),
         // echoing the canonical (lowercase) name regardless of the user's casing

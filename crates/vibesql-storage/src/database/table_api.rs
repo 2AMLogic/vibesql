@@ -969,40 +969,38 @@ impl Database {
     /// Delete the first LIVE row matching `predicate`, without requiring a
     /// primary key (direct API, no SQL parsing).
     ///
-    /// Same restriction and intended use as [`Database::update_row_matching`]:
-    /// internal system tables with no PK/indexes/triggers to maintain
-    /// (currently only `sqlite_sequence`). Returns `Ok(false)` when no row
+    /// Intended for internal system tables (currently only `sqlite_sequence`):
+    /// no triggers fire and no foreign key actions run. B-tree and spatial
+    /// indexes are maintained, since a saved `sqlite_sequence` definition can
+    /// declare constraints; expression and partial indexes need expression
+    /// evaluation and are the caller's job. Returns `Ok(false)` when no row
     /// matches.
     pub fn delete_row_matching<F>(
         &mut self,
         table_name: &str,
-        predicate: F,
+        mut predicate: F,
     ) -> Result<bool, StorageError>
     where
-        F: FnMut(&Row) -> bool + Clone,
+        F: FnMut(&Row) -> bool,
     {
-        // The physical `schema.table` key: a bare display name could resolve
-        // to a same-named table in another schema when logged.
+        // Resolve once so index maintenance, WAL and cache use the same physical table.
         let key = self
             .resolve_table_key_for_write(table_name)
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
-        let (row_index, old_values) = {
-            let table = self
-                .get_table(&key)
-                .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
-            let mut p = predicate.clone();
-            let Some((row_index, row)) = table.scan_live().find(|(_, row)| p(row)) else {
+        let (row_index, row) = {
+            let table = self.get_table(&key).unwrap();
+            let Some((row_index, row)) = table.scan_live().find(|(_, row)| predicate(row)) else {
                 return Ok(false);
             };
-            (row_index, row.values.to_vec())
+            (row_index, row.clone())
         };
 
-        // Skips session-scoped (temp / ATTACHed) tables itself.
-        self.emit_wal_delete(&key, row_index as u64, old_values);
-
-        let table_mut = self.get_table_mut(&key).unwrap();
-        table_mut.delete_where(predicate);
-
+        self.emit_wal_delete(&key, row_index as u64, row.values.to_vec());
+        self.batch_update_indexes_for_delete(&key, &[(row_index, &row)]);
+        // Compaction renumbers rows, so position-based indexes must be rebuilt.
+        if self.get_table_mut(&key).unwrap().delete_by_indices(&[row_index]).compacted {
+            self.rebuild_indexes(&key);
+        }
         self.columnar_cache.invalidate(&key);
 
         Ok(true)

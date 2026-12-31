@@ -15,7 +15,16 @@ pub fn parse_alter_table(parser: &mut crate::Parser) -> Result<AlterTableStmt, P
     // (used by DROP TABLE in drop.rs) already understands `schema.table`
     // syntax; previously the single-token `parse_identifier()` rejected any
     // qualified name outright (issue #6504).
-    let table_name = parser.parse_table_ref()?.full_name();
+    // Keep the spelling of keyword qualifiers such as temp in ALTER diagnostics.
+    let qualifier = match (parser.peek(), parser.peek_next()) {
+        (Token::Keyword { original, .. }, Token::Symbol('.')) => Some(original.clone()),
+        _ => None,
+    };
+    let mut table_ref = parser.parse_table_ref()?;
+    if let Some(qualifier) = qualifier {
+        table_ref.schema_name = Some(qualifier);
+    }
+    let table_name = table_ref.full_name();
 
     // Dispatch based on operation
     match parser.peek() {
