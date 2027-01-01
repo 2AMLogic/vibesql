@@ -5,7 +5,7 @@ The Loom Guide maintains this snapshot of GitHub backlog labels. See the [VibeSQ
 The generated timestamp dates the snapshot. Labels may change between updates.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-31T06:00:25Z (snapshot; compare against live labels)_
+_Generated: 2027-01-01T10:07:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -46,13 +46,12 @@ Issues currently being built (`loom:building`).
 
 - **#6798**: storage(search): preserve full-text definitions and rebuild postings during persistence recovery
 - **#6914**: WAL: CREATE TRIGGER (and triggers carried by RENAME TO) are not logged; triggers are lost on crash
-- **#7010**: TEMP trigger ON main.<table> binds to a same-named temp table
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#7015**: fix(executor): bind TEMP trigger ON main.<table> to main; repair main build
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -70,21 +69,16 @@ Issues carrying `loom:curated`.
 - **#6775**: Epic: ranked full-text search with maintained inverted indexes and tested hybrid queries *(curated)*
 - **#6798**: storage(search): preserve full-text definitions and rebuild postings during persistence recovery *(curated)*
 - **#6914**: WAL: CREATE TRIGGER (and triggers carried by RENAME TO) are not logged; triggers are lost on crash *(curated)*
-- **#7010**: TEMP trigger ON main.<table> binds to a same-named temp table *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#6950**: Remove unused format_time_with_precision helper from executor datetime functions *(hermit)* *(held)*
 - **#6997**: Remove the benchmarks/suite shell harness (broken loader, no SQLite side, timings include cargo) *(hermit)* *(held)*
-- **#7029**: Remove three broken one-off benchmark scripts that abort pytest collection (test_hash_join.py, test_profiling.py, test_expression_optimization.py) *(hermit)*
-- **#7034**: Remove unused parse_subquery and consume_until_semicolon_or_eof helpers from the SQL parser *(hermit)*
-- **#7036**: Remove the stale web-demo example generators batch_results_generator.rs and batch_query_runner.rs *(hermit)*
-- **#7040**: Remove unused ArenaParser::alloc_str and ArenaParser::arena wrappers *(hermit)*
-- **#7043**: Remove the unused basic WHERE filter and its private truthiness helper *(hermit)*
-- **#7044**: Reuse WAL schema trailer readers for the five CreateTable prefix fields *(hermit)*
-- **#7046**: Remove three unused INSERT wrappers that discard statement context *(hermit)*
-- **#7047**: Read TCL triage run metadata in one query *(hermit)*
-- **#7048**: Remove the unused output path copy from CLI CodegenConfig *(hermit)*
+- **#7034**: Remove unused parse_subquery and consume_until_semicolon_or_eof helpers from the SQL parser *(hermit)* *(held)*
+- **#7040**: Remove unused ArenaParser::alloc_str and ArenaParser::arena wrappers *(hermit)* *(held)*
+- **#7048**: Remove the unused output path copy from CLI CodegenConfig *(hermit)* *(held)*
+- **#7056**: Remove the test-only get_sql_mode helper from CLI config *(hermit)*
+- **#7057**: Remove obsolete static Tcl parser scaffolding *(hermit)*
 
 ## Epics
 
@@ -99,11 +93,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 5 |
-| Architect / Hermit proposals | 11 |
+| Curated | 4 |
+| Architect / Hermit proposals | 7 |
 | Active epics | 2 |
 <!-- guide:plan-body:end -->
