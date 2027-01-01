@@ -72,13 +72,18 @@ struct SourceColumn {
 enum Projection<'a> {
     Expression(&'a Expression, Option<&'a str>),
     Column(SourceColumn, Option<&'a str>),
+    /// A wildcard column whose position among its source's columns is unknown.
+    /// It still counts towards the positions of later projections.
+    UnorderedColumn(SourceColumn, Option<&'a str>),
     ValuesColumn(String),
 }
 
 impl Projection<'_> {
     fn alias(&self) -> Option<&str> {
         match self {
-            Self::Expression(_, alias) | Self::Column(_, alias) => *alias,
+            Self::Expression(_, alias)
+            | Self::Column(_, alias)
+            | Self::UnorderedColumn(_, alias) => *alias,
             Self::ValuesColumn(name) => Some(name),
         }
     }
@@ -136,17 +141,18 @@ impl<'a> Arm<'a> {
                         continue;
                     }
                 }
-                // Only a source that contributes columns needs a known order.
-                if !relation.wildcard_order_known {
-                    return None;
-                }
                 for (column, definition) in relation.columns.iter().enumerate() {
                     if definition.hidden_for_qualified_star
                         || (qualifier.is_none() && definition.hidden_for_star)
                     {
                         continue;
                     }
-                    projections.push(Projection::Column(
+                    let projection = if relation.wildcard_order_known {
+                        Projection::Column
+                    } else {
+                        Projection::UnorderedColumn
+                    };
+                    projections.push(projection(
                         SourceColumn { source, column },
                         aliases.next().map(String::as_str),
                     ));
@@ -188,6 +194,14 @@ impl<'a> Arm<'a> {
                         })
                 }
                 Projection::Column(column, _) => term_column == Some(*column),
+                // The term names this column, but not a known position. A term
+                // naming anything else can still bind in a later arm.
+                Projection::UnorderedColumn(column, _) => {
+                    if term_column == Some(*column) {
+                        return OrderByBinding::Unresolved;
+                    }
+                    false
+                }
                 Projection::ValuesColumn(_) => false,
             };
             if matched {

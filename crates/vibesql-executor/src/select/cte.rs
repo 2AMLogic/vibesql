@@ -1324,6 +1324,7 @@ pub(super) fn collect_from_sources(
             // (join columns are NOT hoisted to the front), then the right
             // columns minus the shared ones. This mirrors the runtime
             // expansion in `select/projection.rs` (issue #4916 ordering).
+            let mut reorders_wildcard = false;
             if *natural || using_columns.is_some() {
                 let shared: Vec<String> = if let Some(using) = using_columns {
                     using.clone()
@@ -1348,6 +1349,8 @@ pub(super) fn collect_from_sources(
                         .collect()
                 };
 
+                reorders_wildcard = !shared.is_empty();
+
                 // Hide the shared columns on the right side only; they remain
                 // resolvable through qualified wildcards (`b.*`).
                 for source in &mut right_sources {
@@ -1363,8 +1366,9 @@ pub(super) fn collect_from_sources(
             if let Some(alias) = alias {
                 for source in &mut sources {
                     source.join_aliases.push(alias.clone());
-                    // Aliased NATURAL/USING joins reorder wildcard output (#4916).
-                    source.wildcard_order_known &= !*natural && using_columns.is_none();
+                    // Aliased NATURAL/USING joins reorder wildcard output (#4916),
+                    // unless there are no shared columns to move.
+                    source.wildcard_order_known &= !reorders_wildcard;
                 }
             }
             Some(sources)

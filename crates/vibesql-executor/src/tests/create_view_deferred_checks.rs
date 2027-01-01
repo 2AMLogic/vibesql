@@ -264,3 +264,42 @@ fn compound_order_by_binds_qualified_wildcard_beside_aliased_using_join() {
     exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
     assert_eq!(values(exec(&mut db, "SELECT * FROM v").unwrap()), [["4", "5"], ["1", "2"]]);
 }
+
+#[test]
+fn compound_order_by_searches_later_arms_past_aliased_natural_join() {
+    let mut db = setup(&[
+        "CREATE TABLE a(x)",
+        "CREATE TABLE b(y)",
+        "CREATE TABLE c(x, z)",
+        "INSERT INTO a VALUES(1)",
+        "INSERT INTO b VALUES(2)",
+        "INSERT INTO c VALUES(1, 3)",
+        "CREATE TABLE t(c)",
+    ]);
+    let values = |rows: Vec<Row>| {
+        rows.iter()
+            .map(|row| row.values.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    // Without shared columns the wildcard order is known.
+    let disjoint = "SELECT * FROM (a NATURAL JOIN b) AS j \
+                    UNION ALL SELECT 4 AS sort_key, 5 ORDER BY sort_key DESC";
+    assert_eq!(values(exec(&mut db, disjoint).unwrap()), [["4", "5"], ["1", "2"]]);
+    let first_arm = "SELECT * FROM (a NATURAL JOIN b) AS j \
+                     UNION ALL SELECT 0, 5 ORDER BY y";
+    assert_eq!(values(exec(&mut db, first_arm).unwrap()), [["1", "2"], ["0", "5"]]);
+    // With shared columns the order is unknown, but a later arm's alias binds.
+    let shared = "SELECT a.x, c.* FROM (a NATURAL JOIN c) AS j \
+                  UNION ALL SELECT 4 AS sort_key, 5, 6 ORDER BY sort_key DESC";
+    assert_eq!(values(exec(&mut db, shared).unwrap()), [["4", "5", "6"], ["1", "1", "3"]]);
+
+    for (view, sql) in [("v", disjoint), ("w", shared)] {
+        exec(&mut db, &format!("CREATE VIEW {view} AS {sql}")).unwrap();
+    }
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    assert_eq!(values(exec(&mut db, "SELECT * FROM v").unwrap()), [["4", "5"], ["1", "2"]]);
+    assert_eq!(
+        values(exec(&mut db, "SELECT * FROM w").unwrap()),
+        [["4", "5", "6"], ["1", "1", "3"]]
+    );
+}
