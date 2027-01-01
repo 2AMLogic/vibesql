@@ -33,7 +33,10 @@ use vibesql_catalog::{
 };
 use vibesql_storage::Database;
 
-use crate::errors::ExecutorError;
+use crate::{
+    errors::ExecutorError,
+    select::compound_order::{strip_collate, CompoundOrderBy, OrderByBinding},
+};
 
 /// Pre-drop check: abort if any existing view or trigger *in the same schema
 /// as `table_name`* is already broken (references a column that does not
@@ -236,6 +239,16 @@ fn check_schema_objects(
                     return Err(ExecutorError::Other(format!(
                         "error in view {}{}: no such table: {}",
                         view.name, suffix, missing
+                    )));
+                }
+                // Reported after the FROM tables, as SQLite resolves every arm
+                // of a compound before matching its ORDER BY terms.
+                if let Some(term_position) = find_unmatched_order_by_term_in_view(view, database) {
+                    return Err(ExecutorError::Other(format!(
+                        "error in view {}{}: {}",
+                        view.name,
+                        suffix,
+                        ExecutorError::OrderByTermNotInResultSet { term_position }
                     )));
                 }
                 if let Some(missing) = find_missing_column_in_view(view, &sim) {
@@ -664,6 +677,27 @@ fn find_missing_column_in_view(view: &ViewDefinition, sim: &DropSimulation) -> O
     let reparsed = view.sql_definition.as_deref().and_then(reparse_view_query);
     let query = reparsed.as_ref().unwrap_or(&view.query);
     first_missing_in_select(query, sim).or_else(|| first_missing_in_fromless_view_windows(query))
+}
+
+/// Report only definite mismatches. The schema check has no materialized CTE
+/// sources, and it must not execute a view while validating an ALTER.
+fn find_unmatched_order_by_term_in_view(view: &ViewDefinition, db: &Database) -> Option<usize> {
+    let reparsed = view.sql_definition.as_deref().and_then(reparse_view_query);
+    let query = reparsed.as_ref().unwrap_or(&view.query);
+    query.set_operation.as_ref()?;
+    let order_by = query.order_by.as_ref()?;
+    if query.with_clause.is_some() {
+        return None;
+    }
+    let owner = (!view.is_temp()).then(|| {
+        view.schema.clone().unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string())
+    });
+    let _restriction = db.catalog.scoped_unqualified_resolution_restriction(owner);
+    let binder = CompoundOrderBy::new(query, db, &Default::default());
+    order_by
+        .iter()
+        .position(|item| matches!(binder.bind(&item.expr), OrderByBinding::Unmatched))
+        .map(|index| index + 1)
 }
 
 /// Window-frame CTE column check on the view's verbatim definition (see
@@ -1405,7 +1439,7 @@ fn find_trigger_resolution_error(
 
     // 3b) A compound SELECT (UNION / INTERSECT / EXCEPT) whose ORDER BY term is an expression
     //    matching no result column (altertab3.test 18.3).
-    if let Some(term_position) = find_unmatched_compound_order_by_term(&statements) {
+    if let Some(term_position) = find_unmatched_compound_order_by_term(&statements, sim.db) {
         return Some(ExecutorError::OrderByTermNotInResultSet { term_position }.to_string());
     }
 
@@ -1633,40 +1667,31 @@ fn unjoinable_using_in_from(from: &FromClause, sim: &DropSimulation) -> Option<S
 /// Deliberately conservative: bare column names and integer positions are
 /// never judged (they need schema resolution / range checks), so this only
 /// ever under-reports.
-fn find_unmatched_compound_order_by_term(statements: &[Statement]) -> Option<usize> {
-    fn check(select: &SelectStmt) -> Option<usize> {
+fn find_unmatched_compound_order_by_term(statements: &[Statement], db: &Database) -> Option<usize> {
+    statements.iter().find_map(|stmt| {
+        let select = match stmt {
+            Statement::Select(select) => select,
+            Statement::Insert(insert) => match &insert.source {
+                InsertSource::Select(select) => select,
+                _ => return None,
+            },
+            _ => return None,
+        };
         select.set_operation.as_ref()?;
         let order_by = select.order_by.as_ref()?;
-        // Result expressions of every arm of the compound.
-        let mut arm_exprs: Vec<&Expression> = Vec::new();
-        let mut arm = Some(select);
-        while let Some(current) = arm {
-            for item in &current.select_list {
-                if let SelectItem::Expression { expr, .. } = item {
-                    arm_exprs.push(expr);
-                }
-            }
-            arm = current.set_operation.as_ref().map(|op| op.right.as_ref());
+        if select.with_clause.is_some() {
+            return None;
         }
+        let binder = CompoundOrderBy::new(select, db, &Default::default());
         order_by
             .iter()
             .position(|item| {
-                let expr = match &item.expr {
-                    Expression::Collate { expr, .. } => expr.as_ref(),
-                    other => other,
-                };
-                !matches!(expr, Expression::ColumnRef(_) | Expression::Literal(_))
-                    && !arm_exprs.iter().any(|e| *e == expr)
+                !matches!(
+                    strip_collate(&item.expr),
+                    Expression::ColumnRef(_) | Expression::Literal(_)
+                ) && matches!(binder.bind(&item.expr), OrderByBinding::Unmatched)
             })
-            .map(|idx| idx + 1)
-    }
-    statements.iter().find_map(|stmt| match stmt {
-        Statement::Select(select) => check(select),
-        Statement::Insert(insert) => match &insert.source {
-            InsertSource::Select(select) => check(select),
-            _ => None,
-        },
-        _ => None,
+            .map(|index| index + 1)
     })
 }
 

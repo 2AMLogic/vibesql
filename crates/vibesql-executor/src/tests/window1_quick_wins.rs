@@ -4,7 +4,7 @@
 //! - 65.2/65.3: COLLATE propagating through an aggregate into an IN comparison
 //! - 15.0: exact SQLite error for window functions in recursive CTEs
 //! - 15.2: FROM-less SELECT whose WHERE references a select-list alias
-//! - 32.10: CREATE VIEW errors prefixed with "error in view <name>: "
+//! - 32.10: a broken view is reported as "error in view <name>: " on ALTER
 //! - 61.1: CAST to an unknown type name applies SQLite affinity rules
 
 use vibesql_ast::Statement;
@@ -31,6 +31,10 @@ fn execute_sql(
             Ok(vec![])
         }
         Statement::Select(select_stmt) => Ok(SelectExecutor::new(db).execute(&select_stmt)?),
+        Statement::AlterTable(alter_stmt) => {
+            crate::alter::AlterTableExecutor::execute(&alter_stmt, db)?;
+            Ok(vec![])
+        }
         other => {
             Err(ExecutorError::UnsupportedFeature(format!("Unsupported statement: {:?}", other)))
         }
@@ -132,14 +136,15 @@ fn test_fromless_select_where_unknown_column_still_errors() {
 // ------------------------------------------------------------------------
 
 #[test]
-fn test_create_view_error_is_prefixed_with_view_name() {
+fn test_alter_time_view_error_is_prefixed_with_view_name() {
     let mut db = vibesql_storage::Database::new();
-    // Invalid ORDER BY term in a compound view query (window1.test 32.10 shape)
-    let err = execute_sql(
-        &mut db,
-        "CREATE VIEW a AS SELECT NULL INTERSECT SELECT NULL ORDER BY s() OVER R",
-    )
-    .unwrap_err();
+    // Invalid ORDER BY term in a compound view query (window1.test 32.10 shape).
+    // As in SQLite, CREATE VIEW accepts it and the ALTER that re-parses the
+    // schema reports it.
+    execute_sql(&mut db, "CREATE VIEW a AS SELECT NULL INTERSECT SELECT NULL ORDER BY s() OVER R")
+        .unwrap();
+    execute_sql(&mut db, "CREATE TABLE a0(x INTEGER)").unwrap();
+    let err = execute_sql(&mut db, "ALTER TABLE a0 RENAME TO s").unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.starts_with("error in view a: "),

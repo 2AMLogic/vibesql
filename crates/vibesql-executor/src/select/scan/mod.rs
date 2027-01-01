@@ -28,6 +28,8 @@ mod table;
 pub(crate) mod table_function;
 pub(crate) mod values;
 
+pub(super) use derived::derive_column_name_from_expr;
+
 /// Execute a FROM clause (table, join, or subquery) and return combined schema and rows
 ///
 /// This function handles all types of FROM clauses:

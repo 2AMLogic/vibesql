@@ -2,10 +2,58 @@
 
 use std::collections::HashMap;
 
-use vibesql_ast::{Expression, SelectItem, WindowDefinition, WindowFunctionSpec, WindowSpec};
+use vibesql_ast::{
+    visitor::{walk_select_children, walk_window_spec, ExpressionVisitor, VisitResult},
+    Expression, SelectItem, SelectStmt, WindowDefinition, WindowFunctionSpec, WindowSpec,
+};
 
 use super::types::WindowFunctionInfo;
 use crate::errors::ExecutorError;
+
+/// Named window specifications used by this SELECT, including inherited bases.
+pub(in crate::select) fn referenced_window_specs(stmt: &SelectStmt) -> Vec<&WindowSpec> {
+    let Some(definitions) = &stmt.window_definitions else { return Vec::new() };
+
+    struct WindowReferences<'a> {
+        remaining: HashMap<String, &'a WindowSpec>,
+        referenced: Vec<&'a WindowSpec>,
+    }
+
+    impl ExpressionVisitor for WindowReferences<'_> {
+        // Nested queries and compound arms have separate WINDOW scopes.
+        fn visit_select(&mut self, _stmt: &SelectStmt) {}
+
+        fn should_visit_select_order_by(&self, stmt: &SelectStmt) -> bool {
+            stmt.set_operation.is_none()
+        }
+
+        fn visit_select_window_definitions(&mut self, _stmt: &SelectStmt) -> VisitResult {
+            VisitResult::Continue
+        }
+
+        fn pre_visit_expression(&mut self, expr: &Expression) -> VisitResult {
+            if let Expression::WindowFunction { over, .. } = expr {
+                let mut name = over.base_window_name.as_deref();
+                // Removing each visited definition also ends duplicate and cyclic walks.
+                while let Some(base) =
+                    name.and_then(|name| self.remaining.remove(&name.to_lowercase()))
+                {
+                    self.referenced.push(base);
+                    walk_window_spec(self, base);
+                    name = base.base_window_name.as_deref();
+                }
+            }
+            VisitResult::Continue
+        }
+    }
+
+    let mut windows = WindowReferences {
+        remaining: definitions.iter().map(|def| (def.name.to_lowercase(), &def.spec)).collect(),
+        referenced: Vec::new(),
+    };
+    walk_select_children(&mut windows, stmt);
+    windows.referenced
+}
 
 /// Build a map of window names to their RESOLVED definitions
 /// This handles window inheritance (e.g., WINDOW win AS (...), win2 AS (win ORDER BY x))

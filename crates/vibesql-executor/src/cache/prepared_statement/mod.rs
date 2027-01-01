@@ -34,6 +34,7 @@ use vibesql_ast::Statement;
 use vibesql_types::SqlValue;
 
 use super::{extract_tables_from_statement, QuerySignature};
+use crate::{errors::ExecutorError, select::validate_prepared_likelihood_calls};
 
 pub mod arena_prepared;
 mod bind;
@@ -136,8 +137,10 @@ impl PreparedStatement {
 pub enum PreparedStatementError {
     /// Wrong number of parameters provided
     ParameterCountMismatch { expected: usize, actual: usize },
-    /// Failed to parse bound SQL
+    /// Failed to parse SQL
     ParseError(String),
+    /// The parsed statement contains an invalid expression.
+    ValidationError(ExecutorError),
 }
 
 impl std::fmt::Display for PreparedStatementError {
@@ -147,6 +150,7 @@ impl std::fmt::Display for PreparedStatementError {
                 write!(f, "Parameter count mismatch: expected {}, got {}", expected, actual)
             }
             PreparedStatementError::ParseError(msg) => write!(f, "Parse error: {}", msg),
+            PreparedStatementError::ValidationError(err) => write!(f, "{}", err),
         }
     }
 }
@@ -238,6 +242,10 @@ impl PreparedStatementCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let statement = parse_with_arena_fallback(sql)
             .map_err(|e| PreparedStatementError::ParseError(e.to_string()))?;
+        // Check before binding parameters, which replaces placeholders
+        // with literals and could hide a nonliteral probability argument.
+        validate_prepared_likelihood_calls(&statement)
+            .map_err(PreparedStatementError::ValidationError)?;
 
         let prepared = Arc::new(PreparedStatement::new(sql.to_string(), statement));
 

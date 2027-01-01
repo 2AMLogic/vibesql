@@ -12,7 +12,10 @@ use super::builder::SelectExecutor;
 use crate::{
     errors::ExecutorError,
     select::{
-        cte::CteResult, grouping::compare_sql_values_with_collation, helpers::estimate_result_size,
+        compound_order::{CompoundOrderBy, OrderByBinding},
+        cte::CteResult,
+        grouping::compare_sql_values_with_collation,
+        helpers::estimate_result_size,
         set_operations::apply_set_operation,
     },
 };
@@ -312,154 +315,36 @@ impl SelectExecutor<'_> {
         Ok(left_results)
     }
 
-    /// Resolve a column name to an index in set operation ORDER BY
-    ///
-    /// Tries to match by:
-    /// 1. Numeric column reference (e.g., "1" -> column 0)
-    /// 2. Alias name from first branch's column info
-    /// 3. Alias name from any UNION branch (SQLite compatibility)
-    fn resolve_order_by_column(
-        column: &str,
-        column_info: &[(String, Option<String>)],
-        all_union_aliases: &[Vec<Option<String>>],
-    ) -> Option<usize> {
-        // Try to parse as numeric column reference first
-        if let Ok(n) = column.parse::<usize>() {
-            return Some(n.saturating_sub(1));
-        }
-
-        // Try to match by alias name first, then by original expression name
-        // Use case-insensitive matching for SQLite compatibility
-        let col_idx = column_info.iter().position(|(alias, orig)| {
-            alias.eq_ignore_ascii_case(column)
-                || orig.as_ref().is_some_and(|o| o.eq_ignore_ascii_case(column))
-        });
-
-        // If not found, check if any branch has this alias (SQLite compatibility)
-        // SQLite allows ORDER BY to reference aliases from any UNION branch
-        col_idx.or_else(|| {
-            // Check all positions in all branches
-            for branch_aliases in all_union_aliases {
-                for (idx, alias_opt) in branch_aliases.iter().enumerate() {
-                    if let Some(alias) = alias_opt {
-                        if alias.eq_ignore_ascii_case(column) {
-                            return Some(idx);
-                        }
-                    }
-                }
-            }
-            None
-        })
-    }
-
-    /// Sort set operation results by ORDER BY clause
-    ///
-    /// ORDER BY on a UNION/INTERSECT/EXCEPT can use:
-    /// 1. Column positions (e.g., ORDER BY 1, 2 DESC)
-    /// 2. Column names from the first SELECT (e.g., ORDER BY x)
-    /// 3. Original column names from expressions (e.g., ORDER BY a when SELECT a AS x)
-    ///
-    /// The all_union_aliases parameter provides expanded column names (with wildcards resolved)
-    /// from all UNION branches for name resolution.
-    ///
-    /// The column_collations parameter provides collations inherited from the first SELECT's
-    /// column definitions (e.g., columns defined with COLLATE NOCASE in CREATE TABLE).
+    /// Sort compound results by their resolved output columns.
     pub(super) fn sort_set_operation_results(
         &self,
         mut rows: Vec<vibesql_storage::Row>,
-        order_by: &[vibesql_ast::OrderByItem],
-        select_list: &[vibesql_ast::SelectItem],
-        all_union_aliases: &[Vec<Option<String>>], /* Aliases from all UNION branches (wildcards
-                                                    * expanded) */
-        column_collations: &[Option<String>], // Inherited collations from first SELECT columns
-        cte_results: &HashMap<String, CteResult>, // For name-resolution of ORDER BY subqueries
+        stmt: &vibesql_ast::SelectStmt,
+        column_count: usize,
+        inherited_collations: &[Option<String>],
+        cte_results: &HashMap<String, CteResult>,
     ) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
-        // Build column name map from the first branch's aliases (with wildcards already expanded)
-        // The all_union_aliases already contains expanded column names from collect_union_aliases
-        let column_info: Vec<(String, Option<String>)> =
-            if let Some(first_branch) = all_union_aliases.first() {
-                first_branch
-                    .iter()
-                    .map(|name_opt| {
-                        let name = name_opt.clone().unwrap_or_else(|| "?column?".to_string());
-                        (name, None) // Original name is the same as alias for expanded wildcards
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+        let binder = CompoundOrderBy::new(stmt, self.database, cte_results);
+        let mut sort_columns = Vec::new();
+        for (term_index, item) in stmt.order_by.iter().flatten().enumerate() {
+            let explicit_collation = match &item.expr {
+                vibesql_ast::Expression::Collate { collation, .. } => Some(collation.clone()),
+                _ => None,
             };
-
-        // Use the provided column_collations which were extracted with schema lookup
-        // This properly handles COLLATE NOCASE from column definitions
-        let inherited_collations = column_collations;
-
-        // Parse order_by items and resolve to column indices
-        // (column_index, is_desc, nulls_first, collation)
-        let mut sort_columns: Vec<(usize, bool, bool, Option<String>)> = Vec::new();
-        for (term_index, item) in order_by.iter().enumerate() {
-            // Extract column index and optional collation (explicit COLLATE in ORDER BY)
-            let (col_idx_opt, explicit_collation) = match &item.expr {
-                // Numeric literal: ORDER BY 1
-                vibesql_ast::Expression::Literal(vibesql_types::SqlValue::Integer(n)) => {
-                    (Some((*n as usize).saturating_sub(1)), None) // 1-based to 0-based
-                }
-                // Column reference: ORDER BY x or ORDER BY a
-                vibesql_ast::Expression::ColumnRef(col_id) => {
-                    let column = col_id.column_canonical();
-                    (Self::resolve_order_by_column(column, &column_info, all_union_aliases), None)
-                }
-                // COLLATE expression: ORDER BY x COLLATE nocase
-                // Extract the expression and resolve it
-                vibesql_ast::Expression::Collate { expr, collation } => {
-                    let col_idx = match expr.as_ref() {
-                        vibesql_ast::Expression::ColumnRef(col_id) => {
-                            let column = col_id.column_canonical();
-                            Self::resolve_order_by_column(column, &column_info, all_union_aliases)
-                        }
-                        vibesql_ast::Expression::Literal(vibesql_types::SqlValue::Integer(n)) => {
-                            Some((*n as usize).saturating_sub(1))
-                        }
-                        // For complex expressions inside COLLATE, match against select_list
-                        other_expr => select_list.iter().enumerate().find_map(|(idx, item)| {
-                            if let vibesql_ast::SelectItem::Expression {
-                                expr: select_expr, ..
-                            } = item
-                            {
-                                if select_expr == other_expr {
-                                    return Some(idx);
-                                }
-                            }
-                            None
-                        }),
-                    };
-                    (col_idx, Some(collation.clone()))
-                }
-                // Complex expressions (aggregates, arithmetic, etc.): match against first SELECT's
-                // select_list SQLite allows ORDER BY to reference expressions from
-                // the first SELECT e.g., SELECT count(*) FROM t UNION SELECT n FROM
-                // t2 ORDER BY count(*)
-                other_expr => {
-                    let col_idx = select_list.iter().enumerate().find_map(|(idx, item)| {
-                        if let vibesql_ast::SelectItem::Expression { expr, .. } = item {
-                            if expr == other_expr {
-                                return Some(idx);
-                            }
-                        }
-                        None
+            let col_idx_opt = match binder.bind(&item.expr) {
+                OrderByBinding::Ordinal(n) if n < 1 || n as u64 > column_count as u64 => {
+                    return Err(ExecutorError::OrderByOutOfRange {
+                        term_position: term_index + 1,
+                        column_number: n,
+                        select_list_len: column_count,
                     });
-                    (col_idx, None)
                 }
+                OrderByBinding::Ordinal(n) => Some(n as usize - 1),
+                OrderByBinding::Column(index) => Some(index),
+                OrderByBinding::Unmatched | OrderByBinding::Unresolved => None,
             };
 
             if let Some(col_idx) = col_idx_opt {
-                // Validate column index is within bounds
-                if col_idx >= column_info.len() {
-                    return Err(ExecutorError::OrderByOutOfRange {
-                        term_position: term_index + 1,
-                        column_number: (col_idx + 1) as i64,
-                        select_list_len: column_info.len(),
-                    });
-                }
                 let is_desc = item.direction == vibesql_ast::OrderDirection::Desc;
                 // Determine NULL ordering:
                 // - If explicitly specified via NULLS FIRST/LAST, use that
@@ -770,149 +655,4 @@ impl SelectExecutor<'_> {
             vibesql_ast::FromClause::TableFunction { .. } => None,
         }
     }
-}
-
-/// Extract column names from a FROM clause for wildcard expansion
-/// Returns column names from all tables in the FROM clause in order
-pub(super) fn extract_column_names_from_from(
-    database: &vibesql_storage::Database,
-    from_clause: Option<&vibesql_ast::FromClause>,
-) -> Vec<String> {
-    fn extract_from_clause(
-        database: &vibesql_storage::Database,
-        from: &vibesql_ast::FromClause,
-        columns: &mut Vec<String>,
-    ) {
-        match from {
-            vibesql_ast::FromClause::Table { name, .. } => {
-                // Look up the table in the database and get its column names
-                if let Some(table) = database.get_table(name) {
-                    for col in &table.schema.columns {
-                        columns.push(col.name.clone());
-                    }
-                }
-            }
-            vibesql_ast::FromClause::Join { left, right, .. } => {
-                // For joins, collect columns from both sides
-                extract_from_clause(database, left, columns);
-                extract_from_clause(database, right, columns);
-            }
-            vibesql_ast::FromClause::Subquery { .. } => {
-                // Subqueries are complex - we'd need to analyze the subquery
-                // For now, leave as unknown
-            }
-            vibesql_ast::FromClause::Values { .. } => {
-                // VALUES clause doesn't have named columns
-            }
-            vibesql_ast::FromClause::TableFunction { .. } => {
-                // Table functions have no statically known named columns here
-            }
-        }
-    }
-
-    let mut columns = Vec::new();
-    if let Some(from) = from_clause {
-        extract_from_clause(database, from, &mut columns);
-    }
-    columns
-}
-
-/// Collect aliases and column names from a SELECT's select_list
-/// Expands wildcards using the database schema when possible
-pub(super) fn collect_select_aliases(
-    database: &vibesql_storage::Database,
-    stmt: &vibesql_ast::SelectStmt,
-) -> Vec<Option<String>> {
-    let mut aliases = Vec::new();
-
-    // A VALUES clause (e.g. `VALUES(1,2),(3,4)`) carries no select_list; its
-    // columns are auto-named `column1`, `column2`, ... by SQLite. When such a
-    // clause is the left arm of a compound (`VALUES(...) UNION ALL SELECT ...`),
-    // ORDER BY resolution needs the correct column count/names from this branch
-    // (otherwise the branch reports zero columns and every ORDER BY term is
-    // rejected as out of range — see values.test 2.3 / 9.1).
-    if let Some(rows) = &stmt.values {
-        let width = rows.first().map(|r| r.len()).unwrap_or(0);
-        for i in 0..width {
-            aliases.push(Some(format!("column{}", i + 1)));
-        }
-        return aliases;
-    }
-
-    // Pre-compute column names from FROM clause for wildcard expansion
-    let from_columns = extract_column_names_from_from(database, stmt.from.as_ref());
-    let mut from_col_idx = 0;
-
-    for item in &stmt.select_list {
-        match item {
-            vibesql_ast::SelectItem::Expression { expr, alias, .. } => {
-                // Use explicit alias if present, otherwise derive from expression
-                let name = if let Some(a) = alias {
-                    Some(a.clone())
-                } else {
-                    // Derive from expression - use column name for ColumnRef
-                    match expr {
-                        vibesql_ast::Expression::ColumnRef(col_id) => {
-                            Some(col_id.column_canonical().to_string())
-                        }
-                        _ => None,
-                    }
-                };
-                aliases.push(name);
-            }
-            vibesql_ast::SelectItem::Wildcard { .. } => {
-                // Expand wildcard to actual column names from FROM clause
-                if from_col_idx < from_columns.len() {
-                    // Push all remaining columns from FROM clause
-                    for col_name in &from_columns[from_col_idx..] {
-                        aliases.push(Some(col_name.to_string()));
-                    }
-                    from_col_idx = from_columns.len();
-                } else {
-                    // Fallback: no FROM clause info available
-                    aliases.push(None);
-                }
-            }
-            vibesql_ast::SelectItem::QualifiedWildcard { qualifier, .. } => {
-                // Expand qualified wildcard (e.g., t.*) to columns from that table
-                if let Some(table) = database.get_table(qualifier) {
-                    for col in &table.schema.columns {
-                        aliases.push(Some(col.name.clone()));
-                    }
-                } else {
-                    // Table not found - might be an alias, fallback to unknown
-                    aliases.push(None);
-                }
-            }
-        }
-    }
-
-    aliases
-}
-
-/// Collect aliases and column names from all SELECT statements in a UNION chain
-/// Returns a vec where each element is a vec of aliases/column names for that SELECT's columns
-///
-/// For each SELECT item, this returns:
-/// - The explicit alias if present (e.g., "x" in SELECT col AS x)
-/// - The column name if it's a ColumnRef without an alias (e.g., "col" in SELECT col)
-/// - For wildcards: The actual column names from the table schema
-/// - None for complex expressions without aliases
-pub(super) fn collect_union_aliases(
-    database: &vibesql_storage::Database,
-    stmt: &vibesql_ast::SelectStmt,
-) -> Vec<Vec<Option<String>>> {
-    let mut all_aliases = Vec::new();
-
-    // Collect from the main SELECT (with wildcard expansion)
-    all_aliases.push(collect_select_aliases(database, stmt));
-
-    // Recursively collect from set operations
-    let mut current_set_op = stmt.set_operation.as_ref();
-    while let Some(set_op) = current_set_op {
-        all_aliases.push(collect_select_aliases(database, &set_op.right));
-        current_set_op = set_op.right.set_operation.as_ref();
-    }
-
-    all_aliases
 }

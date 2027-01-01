@@ -114,6 +114,46 @@ pub trait ExpressionVisitor {
     /// Visit a named FROM source, including sources in nested SELECTs.
     fn visit_from_table(&mut self, _name: &str) {}
 
+    /// Visit a SELECT, including nested queries with their own scope.
+    fn visit_select(&mut self, stmt: &SelectStmt)
+    where
+        Self: Sized,
+    {
+        walk_select_children(self, stmt);
+    }
+
+    /// Visit the WITH definitions of a SELECT. A resolver can restrict this
+    /// walk to the definitions reachable from the SELECT.
+    fn visit_select_ctes(&mut self, stmt: &SelectStmt)
+    where
+        Self: Sized,
+    {
+        for cte in stmt.with_clause.iter().flatten() {
+            walk_select(self, &cte.query);
+        }
+    }
+
+    /// Visit SELECT ORDER BY expressions. Compound SELECT resolvers can
+    /// skip these because they bind them as result columns instead.
+    fn should_visit_select_order_by(&self, _stmt: &SelectStmt) -> bool {
+        true
+    }
+
+    /// Visit the WINDOW definitions of a SELECT. A resolver can restrict this
+    /// walk to the definitions referenced by window functions in the SELECT.
+    fn visit_select_window_definitions(&mut self, stmt: &SelectStmt) -> VisitResult
+    where
+        Self: Sized,
+    {
+        for def in stmt.window_definitions.iter().flatten() {
+            let result = walk_window_spec(self, &def.spec);
+            if result.should_stop() {
+                return result;
+            }
+        }
+        VisitResult::Continue
+    }
+
     /// Called before visiting an expression's children (pre-order)
     fn pre_visit_expression(&mut self, _expr: &Expression) -> VisitResult {
         VisitResult::Continue
@@ -526,7 +566,7 @@ fn walk_window_function<V: ExpressionVisitor>(
 }
 
 /// Walk a window specification
-fn walk_window_spec<V: ExpressionVisitor>(visitor: &mut V, spec: &WindowSpec) -> VisitResult {
+pub fn walk_window_spec<V: ExpressionVisitor>(visitor: &mut V, spec: &WindowSpec) -> VisitResult {
     if let Some(partition_by) = &spec.partition_by {
         for expr in partition_by {
             let result = walk_expression(visitor, expr);
@@ -961,12 +1001,12 @@ pub fn walk_statement<V: StatementVisitor>(visitor: &mut V, stmt: &Statement) {
 
 /// Walk a SELECT statement
 pub fn walk_select<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
-    // Visit CTEs
-    if let Some(ctes) = &stmt.with_clause {
-        for cte in ctes {
-            walk_select(visitor, &cte.query);
-        }
-    }
+    visitor.visit_select(stmt);
+}
+
+/// Walk the contents of a SELECT after any SELECT-specific setup by the visitor.
+pub fn walk_select_children<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
+    visitor.visit_select_ctes(stmt);
 
     // Visit select items
     for item in &stmt.select_list {
@@ -1004,19 +1044,12 @@ pub fn walk_select<V: ExpressionVisitor>(visitor: &mut V, stmt: &SelectStmt) {
         }
     }
 
-    // Visit named window definitions (WINDOW w AS (...))
-    if let Some(defs) = &stmt.window_definitions {
-        for def in defs {
-            let result = walk_window_spec(visitor, &def.spec);
-            if result.should_stop() {
-                return;
-            }
-        }
+    if visitor.visit_select_window_definitions(stmt).should_stop() {
+        return;
     }
 
-    // Visit ORDER BY
-    if let Some(order_by) = &stmt.order_by {
-        for item in order_by {
+    if visitor.should_visit_select_order_by(stmt) {
+        for item in stmt.order_by.iter().flatten() {
             let result = walk_expression(visitor, &item.expr);
             if result.should_stop() {
                 return;

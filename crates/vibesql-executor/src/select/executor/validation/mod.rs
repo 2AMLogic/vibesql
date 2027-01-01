@@ -18,6 +18,7 @@ mod column_refs;
 mod in_subquery_columns;
 mod index_hints;
 mod join_limits;
+mod likelihood;
 mod row_values;
 mod scalar_subquery_arity;
 mod schema;
@@ -38,6 +39,7 @@ pub use in_subquery_columns::validate_in_subquery_column_counts;
 pub(crate) use index_hints::indexed_by_reference;
 pub use index_hints::validate_index_hints;
 pub use join_limits::validate_join_table_limit;
+pub(crate) use likelihood::{validate_likelihood_calls, validate_prepared_likelihood_calls};
 pub use row_values::validate_row_value_usage;
 pub use scalar_subquery_arity::{
     validate_predicate_expr as validate_predicate_subquery_arity,

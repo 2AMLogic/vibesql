@@ -5,7 +5,20 @@ use std::{
     sync::Arc,
 };
 
-use crate::errors::ExecutorError;
+use vibesql_ast::visitor::{walk_expression, walk_window_spec, ExpressionVisitor, VisitResult};
+
+use crate::{
+    errors::ExecutorError,
+    information_schema::{get_information_schema_table_schema, parse_qualified_name},
+    pragma_compile_options::{
+        get_pragma_compile_options_table_schema, is_pragma_compile_options_table,
+    },
+    sqlite_schema::{
+        get_sqlite_schema_table_schema, is_sqlite_temp_schema_table,
+        resolve_sqlite_schema_query_scope,
+    },
+    sqlite_stat::{get_sqlite_stat1_table_schema, is_sqlite_stat_table},
+};
 
 /// CTE result: (schema, shared rows)
 ///
@@ -269,7 +282,7 @@ where
     }
 
     let needed = match root {
-        Some(stmt) => compute_needed_ctes(ctes, stmt),
+        Some(stmt) => compute_needed_ctes(ctes, stmt, true),
         None => vec![true; ctes.len()],
     };
 
@@ -679,21 +692,20 @@ where
 ///
 /// SQLite expands CTEs lazily, so a `WITH` entry the statement never uses is
 /// never evaluated (and errors inside it are never reported). The computation
-/// starts from the names the root statement references (ignoring the WITH
-/// clause itself) and follows references from the bodies of needed CTEs to a
-/// fixpoint. Shadowing by deeper WITH clauses is respected by the collector,
-/// so a reference to a name redefined in a nested scope does not mark the
-/// outer CTE as needed.
-fn compute_needed_ctes(
+/// starts from the names the root statement references and follows references
+/// from the bodies of needed CTEs to a fixpoint. A reference to a name redefined
+/// in a nested WITH scope does not mark the outer CTE as needed.
+pub(super) fn compute_needed_ctes(
     ctes: &[vibesql_ast::CommonTableExpr],
     root: &vibesql_ast::SelectStmt,
+    skip_root_with: bool,
 ) -> Vec<bool> {
     let names: Vec<String> = ctes.iter().map(|c| c.name.to_ascii_lowercase()).collect();
 
-    // Seed: names referenced by the root statement itself. `skip_with` is set
-    // because the root's WITH clause is the very list being filtered.
+    // Skip the root's WITH clause when it is the list being filtered. For an
+    // enclosing INSERT's WITH, the SELECT can have a separate list of its own.
     let mut refs = HashSet::new();
-    collect_stmt_table_refs(root, &HashSet::new(), true, false, &mut refs);
+    collect_stmt_table_refs(root, &HashSet::new(), skip_root_with, false, &mut refs);
 
     let mut needed = vec![false; ctes.len()];
     loop {
@@ -765,19 +777,8 @@ fn collect_stmt_table_refs(
     if let Some(having) = &stmt.having {
         collect_expr_table_refs(having, shadow, out);
     }
-    if let Some(windows) = &stmt.window_definitions {
-        for window in windows {
-            if let Some(partition_by) = &window.spec.partition_by {
-                for expr in partition_by {
-                    collect_expr_table_refs(expr, shadow, out);
-                }
-            }
-            if let Some(order_by) = &window.spec.order_by {
-                for item in order_by {
-                    collect_expr_table_refs(&item.expr, shadow, out);
-                }
-            }
-        }
+    for window in super::window::referenced_window_specs(stmt) {
+        walk_window_spec(&mut SubqueryTableRefs { shadowed: shadow, out }, window);
     }
     if let Some(order_by) = &stmt.order_by {
         for item in order_by {
@@ -851,38 +852,33 @@ fn collect_expr_table_refs(
     shadowed: &HashSet<String>,
     out: &mut HashSet<String>,
 ) {
-    use vibesql_ast::visitor::{walk_expression, ExpressionVisitor, VisitResult};
+    walk_expression(&mut SubqueryTableRefs { shadowed, out }, expr);
+}
 
-    struct Collector<'a> {
-        shadowed: &'a HashSet<String>,
-        out: &'a mut HashSet<String>,
-    }
+struct SubqueryTableRefs<'a> {
+    shadowed: &'a HashSet<String>,
+    out: &'a mut HashSet<String>,
+}
 
-    impl ExpressionVisitor for Collector<'_> {
-        fn pre_visit_expression(&mut self, expr: &vibesql_ast::Expression) -> VisitResult {
-            match expr {
-                vibesql_ast::Expression::ScalarSubquery(query)
-                | vibesql_ast::Expression::Exists { subquery: query, .. } => {
-                    collect_stmt_table_refs(query, self.shadowed, false, false, self.out);
-                    // Skip so the generic walker does not descend into the
-                    // subquery with a stale shadow set.
-                    VisitResult::Skip
-                }
-                vibesql_ast::Expression::In { expr: operand, subquery, .. }
-                | vibesql_ast::Expression::QuantifiedComparison {
-                    expr: operand, subquery, ..
-                } => {
-                    walk_expression(self, operand);
-                    collect_stmt_table_refs(subquery, self.shadowed, false, false, self.out);
-                    VisitResult::Skip
-                }
-                _ => VisitResult::Continue,
+impl ExpressionVisitor for SubqueryTableRefs<'_> {
+    fn pre_visit_expression(&mut self, expr: &vibesql_ast::Expression) -> VisitResult {
+        match expr {
+            vibesql_ast::Expression::ScalarSubquery(query)
+            | vibesql_ast::Expression::Exists { subquery: query, .. } => {
+                collect_stmt_table_refs(query, self.shadowed, false, false, self.out);
+                // Skip so the generic walker does not descend into the
+                // subquery with a stale shadow set.
+                VisitResult::Skip
             }
+            vibesql_ast::Expression::In { expr: operand, subquery, .. }
+            | vibesql_ast::Expression::QuantifiedComparison { expr: operand, subquery, .. } => {
+                walk_expression(self, operand);
+                collect_stmt_table_refs(subquery, self.shadowed, false, false, self.out);
+                VisitResult::Skip
+            }
+            _ => VisitResult::Continue,
         }
     }
-
-    let mut collector = Collector { shadowed, out };
-    walk_expression(&mut collector, expr);
 }
 
 /// Derive the schema for a CTE from its query and results
@@ -1093,21 +1089,49 @@ fn legacy_cte_schema(
 /// deduplicated out of plain-`*` expansion. Qualified wildcards (`t.*`) keep
 /// ALL of the source's columns, including hidden ones, matching SQLite
 /// (`SELECT b.* FROM a NATURAL JOIN b` returns the join column too).
-struct WildcardColumn {
-    name: String,
-    hidden_for_star: bool,
+pub(super) struct WildcardColumn {
+    pub(super) name: String,
+    pub(super) hidden_for_star: bool,
+    /// An explicit reference can still name a virtual table's hidden column.
+    pub(super) hidden_for_qualified_star: bool,
 }
 
 /// A FROM-clause source resolved for wildcard expansion: the effective
 /// qualifier (alias if present, else table name) and its column names.
-struct WildcardSource {
-    qualifier: String,
-    columns: Vec<WildcardColumn>,
+pub(super) struct WildcardSource {
+    pub(super) qualifier: String,
+    pub(super) columns: Vec<WildcardColumn>,
+    /// Owning schema of a catalog table or view.
+    pub(super) owner: Option<String>,
+    /// Column index for ROWID if exposed, or columns.len() for an implicit rowid.
+    pub(super) rowid_index: Option<usize>,
+    pub(super) join_aliases: Vec<String>,
+    pub(super) wildcard_order_known: bool,
+}
+
+impl WildcardSource {
+    fn new(qualifier: String, columns: Vec<WildcardColumn>) -> Self {
+        Self {
+            qualifier,
+            columns,
+            owner: None,
+            rowid_index: None,
+            join_aliases: Vec::new(),
+            wildcard_order_known: true,
+        }
+    }
 }
 
 /// Wrap plain column names as star-visible wildcard columns.
 fn visible_columns(names: Vec<String>) -> Vec<WildcardColumn> {
-    names.into_iter().map(|name| WildcardColumn { name, hidden_for_star: false }).collect()
+    names
+        .into_iter()
+        .map(|name| WildcardColumn {
+            name,
+            hidden_for_star: false,
+            hidden_for_qualified_star: false,
+        })
+        .collect()
 }
 
 /// Resolve a catalog view's output column names *statically*, without executing
@@ -1116,9 +1140,11 @@ fn visible_columns(names: Vec<String>) -> Vec<WildcardColumn> {
 /// Prefers the view's stored column list (populated at CREATE VIEW time). When
 /// that is absent, derives the names from the view's defining query's SELECT
 /// list (recursively expanding wildcards over its own sources). Returns `None`
-/// when `name` is not a view or its columns cannot be determined statically.
-fn view_column_names(name: &str, database: &vibesql_storage::Database) -> Option<Vec<String>> {
-    let view = database.catalog.get_view(name)?;
+/// when its columns cannot be determined statically.
+fn view_column_names(
+    view: &vibesql_catalog::ViewDefinition,
+    database: &vibesql_storage::Database,
+) -> Option<Vec<String>> {
     if let Some(cols) = &view.columns {
         return Some(cols.clone());
     }
@@ -1145,11 +1171,14 @@ fn expand_wildcard_names(
                 return Some(alias_names.clone());
             }
             let sources = collect_from_sources(stmt.from.as_ref()?, database, prior_ctes)?;
+            if sources.iter().any(|source| !source.wildcard_order_known) {
+                return None;
+            }
             Some(
                 sources
                     .into_iter()
                     .flat_map(|s| s.columns)
-                    .filter(|c| !c.hidden_for_star)
+                    .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                     .map(|c| c.name)
                     .collect(),
             )
@@ -1162,12 +1191,49 @@ fn expand_wildcard_names(
             sources
                 .into_iter()
                 .find(|s| s.qualifier.eq_ignore_ascii_case(qualifier))
-                // Qualified wildcards keep ALL of the source's columns,
-                // including NATURAL/USING join columns hidden from plain `*`
-                .map(|s| s.columns.into_iter().map(|c| c.name).collect())
+                // Qualified wildcards keep the source's NATURAL/USING columns.
+                .filter(|s| s.wildcard_order_known)
+                .map(|s| {
+                    s.columns
+                        .into_iter()
+                        .filter(|c| !c.hidden_for_qualified_star)
+                        .map(|c| c.name)
+                        .collect()
+                })
         }
         vibesql_ast::SelectItem::Expression { .. } => None,
     }
+}
+
+/// The column shape and owning schema of a system table that is synthesized at
+/// scan time and so has no catalog entry. Mirrors the precedence in
+/// `scan::table::execute_table_scan`.
+fn virtual_table_source(
+    name: &str,
+    database: &vibesql_storage::Database,
+) -> Option<(vibesql_catalog::TableSchema, String)> {
+    let main = || vibesql_catalog::DEFAULT_SCHEMA.to_string();
+    if let Some(owner) = resolve_sqlite_schema_query_scope(&database.catalog, name) {
+        return Some((get_sqlite_schema_table_schema(), owner));
+    }
+    if is_sqlite_temp_schema_table(name) {
+        return Some((get_sqlite_schema_table_schema(), "temp".to_string()));
+    }
+    if is_pragma_compile_options_table(name)
+        && database.get_table(name).is_none()
+        && database.catalog.get_view(name).is_none()
+    {
+        return Some((get_pragma_compile_options_table_schema(), main()));
+    }
+    if is_sqlite_stat_table(name) {
+        return Some((get_sqlite_stat1_table_schema(), main()));
+    }
+    let (schema, table) = parse_qualified_name(name);
+    if schema.eq_ignore_ascii_case("information_schema") {
+        return get_information_schema_table_schema(table)
+            .map(|columns| (columns, schema.to_string()));
+    }
+    None
 }
 
 /// Resolve the sources of a FROM clause to their column names for wildcard
@@ -1177,7 +1243,7 @@ fn expand_wildcard_names(
 ///
 /// Returns `None` when a source cannot be resolved statically; callers fall
 /// back to legacy naming rather than erroring.
-fn collect_from_sources(
+pub(super) fn collect_from_sources(
     from: &vibesql_ast::FromClause,
     database: &vibesql_storage::Database,
     prior_ctes: &HashMap<String, CteResult>,
@@ -1186,21 +1252,35 @@ fn collect_from_sources(
         vibesql_ast::FromClause::Table { name, alias, column_aliases, .. } => {
             // Check prior CTEs first (case-insensitive, matching the
             // resolution convention used elsewhere), then database tables
-            let base_columns: Vec<String> = if let Some((schema, _)) =
+            let (base_columns, owner, rowid_index): (Vec<String>, _, _) = if let Some((schema, _)) =
                 prior_ctes.get(name).or_else(|| {
                     prior_ctes.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
                 }) {
-                schema.columns.iter().map(|c| c.name.clone()).collect()
+                (schema.columns.iter().map(|c| c.name.clone()).collect(), None, None)
+            } else if let Some((schema, owner)) = virtual_table_source(name, database) {
+                let rowid_index = Some(schema.columns.len());
+                (schema.columns.into_iter().map(|c| c.name).collect(), Some(owner), rowid_index)
             } else if let Some(table) = database.get_table(name) {
-                table.schema.columns.iter().map(|c| c.name.clone()).collect()
-            } else if let Some(cols) = view_column_names(name, database) {
+                let schema = &table.schema;
+                let rowid_index = (!schema.without_rowid && !schema.is_view)
+                    .then(|| schema.rowid_alias_column.unwrap_or(schema.columns.len()));
+                (
+                    schema.columns.iter().map(|c| c.name.clone()).collect(),
+                    database.catalog.resolve_table_schema_name(name),
+                    rowid_index,
+                )
+            } else if let Some(view) = database.catalog.get_view(name) {
                 // A catalog view whose output columns are known statically.
                 // Resolving views from their stored column list (rather than
                 // executing their bodies) is essential to keep deeply nested
                 // views cheap: it lets CREATE VIEW derive columns without the
                 // exponential re-materialization of doubling view nests
                 // (#5394, view3.test).
-                cols
+                let owner = view
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| vibesql_catalog::DEFAULT_SCHEMA.to_string());
+                (view_column_names(view, database)?, Some(owner), None)
             } else {
                 // Unknown source we cannot resolve statically.
                 return None;
@@ -1214,17 +1294,13 @@ fn collect_from_sources(
             };
 
             let qualifier = alias.clone().unwrap_or_else(|| name.clone());
-            Some(vec![WildcardSource { qualifier, columns: visible_columns(columns) }])
+            Some(vec![WildcardSource {
+                owner,
+                rowid_index,
+                ..WildcardSource::new(qualifier, visible_columns(columns))
+            }])
         }
         vibesql_ast::FromClause::Join { left, right, natural, using_columns, alias, .. } => {
-            // Non-goal: aliased parenthesized NATURAL/USING joins
-            // (`(a JOIN b USING(k)) AS j`) hoist the USING columns to the
-            // front under SQLite semantics (#4916). Static expansion does not
-            // model that reordering, so fall back to legacy naming.
-            if alias.is_some() && (*natural || using_columns.is_some()) {
-                return None;
-            }
-
             let mut sources = collect_from_sources(left, database, prior_ctes)?;
             let mut right_sources = collect_from_sources(right, database, prior_ctes)?;
 
@@ -1233,6 +1309,7 @@ fn collect_from_sources(
             // (join columns are NOT hoisted to the front), then the right
             // columns minus the shared ones. This mirrors the runtime
             // expansion in `select/projection.rs` (issue #4916 ordering).
+            let mut reorders_wildcard = false;
             if *natural || using_columns.is_some() {
                 let shared: Vec<String> = if let Some(using) = using_columns {
                     using.clone()
@@ -1245,17 +1322,19 @@ fn collect_from_sources(
                     let left_visible: Vec<&str> = sources
                         .iter()
                         .flat_map(|s| s.columns.iter())
-                        .filter(|c| !c.hidden_for_star)
+                        .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                         .map(|c| c.name.as_str())
                         .collect();
                     right_sources
                         .iter()
                         .flat_map(|s| s.columns.iter())
-                        .filter(|c| !c.hidden_for_star)
+                        .filter(|c| !c.hidden_for_star && !c.hidden_for_qualified_star)
                         .filter(|c| left_visible.iter().any(|l| l.eq_ignore_ascii_case(&c.name)))
                         .map(|c| c.name.clone())
                         .collect()
                 };
+
+                reorders_wildcard = !shared.is_empty();
 
                 // Hide the shared columns on the right side only; they remain
                 // resolvable through qualified wildcards (`b.*`).
@@ -1269,6 +1348,14 @@ fn collect_from_sources(
             }
 
             sources.extend(right_sources);
+            if let Some(alias) = alias {
+                for source in &mut sources {
+                    source.join_aliases.push(alias.clone());
+                    // Aliased NATURAL/USING joins reorder wildcard output (#4916),
+                    // unless there are no shared columns to move.
+                    source.wildcard_order_known &= !reorders_wildcard;
+                }
+            }
             Some(sources)
         }
         vibesql_ast::FromClause::Subquery { query, alias, column_aliases } => {
@@ -1277,34 +1364,43 @@ fn collect_from_sources(
             } else {
                 collect_select_list_columns(query, database, prior_ctes)?
             };
-            Some(vec![WildcardSource {
-                qualifier: alias.clone(),
-                columns: visible_columns(columns),
-            }])
+            Some(vec![WildcardSource::new(alias.clone(), visible_columns(columns))])
         }
         vibesql_ast::FromClause::Values { rows, alias, column_aliases } => {
             let columns = if let Some(aliases) = column_aliases {
                 aliases.clone()
             } else {
                 let first_row = rows.first()?;
-                (0..first_row.len()).map(|i| format!("col{}", i)).collect()
+                (1..=first_row.len()).map(|i| format!("column{i}")).collect()
             };
-            Some(vec![WildcardSource {
-                qualifier: alias.clone(),
-                columns: visible_columns(columns),
-            }])
+            Some(vec![WildcardSource::new(alias.clone(), visible_columns(columns))])
         }
-        vibesql_ast::FromClause::TableFunction { alias, column_aliases, .. } => {
-            // Only statically resolvable when both an alias and an explicit
-            // column-alias list are present; otherwise fall back to legacy
-            // naming (the function is not yet executable to derive columns).
-            match (alias, column_aliases) {
-                (Some(qualifier), Some(aliases)) => Some(vec![WildcardSource {
-                    qualifier: qualifier.clone(),
-                    columns: visible_columns(aliases.clone()),
-                }]),
-                _ => None,
+        vibesql_ast::FromClause::TableFunction { name, alias, column_aliases, .. } => {
+            if !matches!(name.as_str(), "json_each" | "json_tree") {
+                return None;
             }
+            let schema = super::scan::table_function::build_schema(
+                name,
+                alias.as_ref(),
+                column_aliases.as_ref(),
+            )
+            .ok()?;
+            let qualifier = alias.as_ref().unwrap_or(name);
+            let (_, table) = schema.get_table(qualifier)?;
+            let columns = table
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| WildcardColumn {
+                    name: column.name.clone(),
+                    hidden_for_star: false,
+                    hidden_for_qualified_star: schema.is_column_always_hidden(index),
+                })
+                .collect();
+            Some(vec![WildcardSource {
+                rowid_index: Some(table.columns.len()),
+                ..WildcardSource::new(qualifier.clone(), columns)
+            }])
         }
     }
 }
@@ -1339,27 +1435,22 @@ fn collect_select_list_columns(
     // VALUES statement: names come from the first row's width
     if let Some(values_rows) = &stmt.values {
         let first_row = values_rows.first()?;
-        return Some((0..first_row.len()).map(|i| format!("col{}", i)).collect());
+        return Some((1..=first_row.len()).map(|i| format!("column{i}")).collect());
     }
 
     let mut names = Vec::new();
-    for (i, item) in stmt.select_list.iter().enumerate() {
+    for item in &stmt.select_list {
         match item {
             vibesql_ast::SelectItem::Wildcard { .. }
             | vibesql_ast::SelectItem::QualifiedWildcard { .. } => {
                 names.extend(expand_wildcard_names(item, stmt, database, prior_ctes)?);
             }
             vibesql_ast::SelectItem::Expression { expr, alias, .. } => {
-                names.push(if let Some(a) = alias {
-                    a.clone()
-                } else {
-                    match expr {
-                        vibesql_ast::Expression::ColumnRef(col_id) => {
-                            col_id.column_canonical().to_string()
-                        }
-                        _ => format!("col{}", i),
-                    }
-                });
+                names.push(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| super::scan::derive_column_name_from_expr(expr)),
+                );
             }
         }
     }

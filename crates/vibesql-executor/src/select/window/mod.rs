@@ -11,6 +11,7 @@ mod types;
 
 use std::collections::HashMap;
 
+pub(super) use collection::referenced_window_specs;
 // Re-export detection helpers for use by the select module and the
 // subquery-to-join optimizer (issue #5231)
 pub(crate) use detection::expression_has_window_function;

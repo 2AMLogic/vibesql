@@ -43,6 +43,7 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<Vec<vibesql_storage::Row>, ExecutorError> {
+        super::validation::validate_likelihood_calls(stmt)?;
         let stmt = self.bind_qualified_tables(stmt)?;
         self.execute_bound(&stmt)
     }
@@ -224,8 +225,12 @@ impl SelectExecutor<'_> {
                 super::validation::validate_collation_names(cond)
             })?;
         }
-        if let Some(order_by) = stmt.order_by.as_deref() {
-            for item in order_by {
+        // A compound SELECT's ORDER BY terms are matched against the result
+        // columns, never resolved as expressions, so SQLite reports an
+        // unmatched term (`1st ORDER BY term does not match ...`) rather than
+        // anything wrong inside it (altertab.test 21.2).
+        if stmt.set_operation.is_none() {
+            for item in stmt.order_by.iter().flatten() {
                 super::validation::validate_row_value_usage(&item.expr)?;
             }
         }
@@ -688,6 +693,7 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<SelectResult, ExecutorError> {
+        super::validation::validate_likelihood_calls(stmt)?;
         let bound = self.bind_qualified_tables(stmt)?;
         let stmt = bound.as_ref();
         // Guard exponentially self-referential view nests before executing the
@@ -805,6 +811,7 @@ impl SelectExecutor<'_> {
         &self,
         stmt: &vibesql_ast::SelectStmt,
     ) -> Result<SelectResult, ExecutorError> {
+        super::validation::validate_likelihood_calls(stmt)?;
         let bound = self.bind_qualified_tables(stmt)?;
         let stmt = bound.as_ref();
         // Guard exponentially self-referential view nests before executing the
@@ -1084,27 +1091,21 @@ impl SelectExecutor<'_> {
                 self.database,
                 Some(cte_results),
             )?;
-            let left_col_count = Some(left_col_count);
             results = self.execute_set_operations(
                 results,
                 set_op,
                 cte_results,
                 &collations,
-                left_col_count,
+                Some(left_col_count),
             )?;
 
             // Apply ORDER BY after set operations (if specified)
             // The UNION's default sort is overridden by explicit ORDER BY
-            if let Some(order_by) = &stmt.order_by {
-                // Collect aliases from all UNION branches for ORDER BY resolution
-                // Pass database to enable wildcard expansion using table schemas
-                let all_aliases = super::set_operations::collect_union_aliases(self.database, stmt);
-                // Pass column collations from the first SELECT for collation-aware sorting
+            if stmt.order_by.is_some() {
                 results = self.sort_set_operation_results(
                     results,
-                    order_by,
-                    &stmt.select_list,
-                    &all_aliases,
+                    stmt,
+                    left_col_count,
                     &collations,
                     cte_results,
                 )?;

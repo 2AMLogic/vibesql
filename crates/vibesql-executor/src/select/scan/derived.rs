@@ -50,7 +50,7 @@ pub(super) fn compound_column_data_type(
 }
 
 /// Derive a column name from an expression (simplified version from columns.rs)
-fn derive_column_name_from_expr(expr: &vibesql_ast::Expression) -> String {
+pub(in crate::select) fn derive_column_name_from_expr(expr: &vibesql_ast::Expression) -> String {
     match expr {
         vibesql_ast::Expression::ColumnRef(col_id) => col_id.column_canonical().to_string(),
         vibesql_ast::Expression::Function { name, args, character_unit: _ } => {
