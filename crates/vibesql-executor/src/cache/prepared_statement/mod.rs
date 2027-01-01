@@ -34,7 +34,7 @@ use vibesql_ast::Statement;
 use vibesql_types::SqlValue;
 
 use super::{extract_tables_from_statement, QuerySignature};
-use crate::{errors::ExecutorError, select::validate_likelihood_calls};
+use crate::{errors::ExecutorError, select::validate_prepared_likelihood_calls};
 
 pub mod arena_prepared;
 mod bind;
@@ -242,11 +242,10 @@ impl PreparedStatementCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let statement = parse_with_arena_fallback(sql)
             .map_err(|e| PreparedStatementError::ParseError(e.to_string()))?;
-        if let Statement::Select(select) = &statement {
-            // Check before binding parameters, which replaces placeholders
-            // with literals and could hide a nonliteral probability argument.
-            validate_likelihood_calls(select).map_err(PreparedStatementError::ValidationError)?;
-        }
+        // Check before binding parameters, which replaces placeholders
+        // with literals and could hide a nonliteral probability argument.
+        validate_prepared_likelihood_calls(&statement)
+            .map_err(PreparedStatementError::ValidationError)?;
 
         let prepared = Arc::new(PreparedStatement::new(sql.to_string(), statement));
 

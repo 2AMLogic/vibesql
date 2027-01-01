@@ -9,6 +9,7 @@
 
 use vibesql_ast::Statement;
 use vibesql_storage::{Database, Row};
+use vibesql_types::SqlValue;
 
 use crate::errors::ExecutorError;
 
@@ -99,6 +100,64 @@ fn likelihood_is_validated_in_every_select_arm_and_clause() {
 }
 
 #[test]
+fn prepared_insert_validates_likelihood_before_binding() {
+    let mut db = setup(&["CREATE TABLE t(x)"]);
+    let mut session = crate::SessionMut::new(&mut db);
+    for sql in [
+        "INSERT INTO t SELECT likelihood(7, ?)",
+        "WITH c AS (SELECT likelihood(7, ?)) INSERT INTO t SELECT * FROM c",
+        "INSERT INTO t WITH c AS (SELECT likelihood(7, ?)) SELECT * FROM c",
+    ] {
+        assert!(
+            matches!(
+                session.prepare(sql),
+                Err(crate::SessionError::PreparedStatement(
+                    crate::cache::PreparedStatementError::ValidationError(
+                        ExecutorError::LikelihoodProbability
+                    )
+                ))
+            ),
+            "{sql}"
+        );
+    }
+
+    let stmt = session.prepare("INSERT INTO t SELECT likelihood(?, 0.5)").unwrap();
+    session.execute_prepared_mut(&stmt, &[SqlValue::Integer(7)]).unwrap();
+    assert_eq!(
+        exec(&mut db, "SELECT x FROM t").unwrap()[0].values.as_slice(),
+        &[SqlValue::Integer(7)]
+    );
+}
+
+#[test]
+fn likelihood_validates_only_referenced_named_windows() {
+    let mut db = Database::new();
+    for sql in [
+        "SELECT 1 WINDOW w AS (ORDER BY likelihood(7,2))",
+        "WITH c AS (SELECT likelihood(7,2)) \
+         SELECT 1 WINDOW w AS (ORDER BY (SELECT * FROM c))",
+        "SELECT (SELECT row_number() OVER w WINDOW w AS (ORDER BY 1)) \
+         WINDOW w AS (ORDER BY likelihood(7,2))",
+    ] {
+        assert_eq!(
+            exec(&mut db, sql).unwrap()[0].values.as_slice(),
+            &[SqlValue::Integer(1)],
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT row_number() OVER w WINDOW w AS (ORDER BY likelihood(7,2))",
+        "WITH c AS (SELECT likelihood(7,2)) \
+         SELECT row_number() OVER w WINDOW w AS (ORDER BY (SELECT * FROM c))",
+        "SELECT row_number() OVER chained \
+         WINDOW base AS (ORDER BY likelihood(7,2)), chained AS (BASE)",
+        "SELECT (SELECT row_number() OVER w WINDOW w AS (ORDER BY likelihood(7,2)))",
+    ] {
+        assert_eq!(error_of(&mut db, sql), BAD_PROBABILITY, "{sql}");
+    }
+}
+
+#[test]
 fn create_view_defers_compile_time_checks_to_query_time() {
     // altertab.test 21.0 / 21.2
     let mut db = setup(&[
@@ -180,6 +239,66 @@ fn qualified_compound_order_by_sorts_by_the_bound_source_before_limit() {
         let rows = exec(&mut db, sql).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].values.iter().map(ToString::to_string).collect::<Vec<_>>(), ["z", "a"], "{sql}");
+    }
+}
+
+#[test]
+fn compound_order_by_matches_wildcard_output_names_in_projection_order() {
+    let mut db = setup(&[
+        "CREATE TABLE a(x)",
+        "CREATE TABLE b(x)",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO b VALUES (9)",
+        "CREATE TABLE t(x)",
+    ]);
+    for (sql, expected) in [
+        ("SELECT * FROM a CROSS JOIN b UNION ALL SELECT 4, 2 AS x ORDER BY x LIMIT 1", [1, 9]),
+        ("SELECT * FROM a CROSS JOIN b UNION ALL SELECT 4, 2 ORDER BY b.x LIMIT 1", [4, 2]),
+        (
+            "SELECT a.*, b.x AS x FROM a CROSS JOIN b UNION ALL SELECT 4, 2 ORDER BY x LIMIT 1",
+            [1, 9],
+        ),
+    ] {
+        let rows = exec(&mut db, sql).unwrap();
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!(rows[0].values.as_slice(), &expected.map(SqlValue::Integer), "{sql}");
+    }
+
+    exec(&mut db, "CREATE VIEW v AS SELECT * FROM a CROSS JOIN b UNION ALL SELECT 4, 2 ORDER BY x")
+        .unwrap();
+    exec(&mut db, "ALTER TABLE t RENAME TO renamed").unwrap();
+    let rows = exec(&mut db, "SELECT * FROM v").unwrap();
+    assert_eq!(rows[0].values.as_slice(), &[SqlValue::Integer(1), SqlValue::Integer(9)]);
+}
+
+#[test]
+fn compound_order_by_uses_the_derived_tables_real_column_names() {
+    let mut db = Database::new();
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (SELECT 1 AS x, 9+0) AS s \
+             UNION ALL SELECT 4 AS col1, 2 ORDER BY col1 LIMIT 1",
+            [1, 9],
+        ),
+        (
+            "SELECT * FROM (SELECT 1 AS x, 9+0 AS col1) AS s \
+             UNION ALL SELECT 4 AS col1, 2 ORDER BY col1 LIMIT 1",
+            [4, 2],
+        ),
+        (
+            "SELECT * FROM (VALUES (1, 9)) AS s \
+             UNION ALL SELECT 4 AS col1, 2 ORDER BY col1 LIMIT 1",
+            [1, 9],
+        ),
+        (
+            "SELECT * FROM (VALUES (1, 9)) AS s \
+             UNION ALL SELECT 4, 2 ORDER BY s.column2 LIMIT 1",
+            [4, 2],
+        ),
+    ] {
+        let rows = exec(&mut db, sql).unwrap();
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!(rows[0].values.as_slice(), &expected.map(SqlValue::Integer), "{sql}");
     }
 }
 

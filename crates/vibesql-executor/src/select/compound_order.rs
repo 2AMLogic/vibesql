@@ -44,8 +44,8 @@ impl<'a> CompoundOrderBy<'a> {
             return OrderByBinding::Ordinal(*ordinal);
         }
 
-        // SQLite searches each arm in order, trying that arm's explicit
-        // aliases first and then comparisons to its bound result expressions.
+        // SQLite searches each arm in order, trying result names before
+        // comparisons to that arm's bound result expressions.
         for arm in &self.arms {
             match arm.bind(term) {
                 OrderByBinding::Unmatched => (),
@@ -79,8 +79,11 @@ enum Projection<'a> {
 }
 
 impl Projection<'_> {
-    fn alias(&self) -> Option<&str> {
+    fn projected_name<'a>(&'a self, sources: &'a [WildcardSource]) -> Option<&'a str> {
         match self {
+            Self::Column(column, None) | Self::UnorderedColumn(column, None) => {
+                Some(sources[column.source].columns[column.column].name.as_str())
+            }
             Self::Expression(_, alias)
             | Self::Column(_, alias)
             | Self::UnorderedColumn(_, alias) => *alias,
@@ -169,11 +172,20 @@ impl<'a> Arm<'a> {
             _ => None,
         };
         if let Some(column) = column_ref.filter(|column| column.table_canonical().is_none()) {
-            if let Some(position) = projections.iter().position(|projection| {
-                projection
-                    .alias()
-                    .is_some_and(|alias| alias.eq_ignore_ascii_case(column.column_canonical()))
-            }) {
+            // Expanded wildcard names participate in the same left-to-right
+            // lookup as explicit aliases. A duplicate name in the FROM
+            // sources does not make the preceding output name ambiguous.
+            let sources = self.sources.as_deref().unwrap_or_default();
+            if let Some((position, projection)) =
+                projections.iter().enumerate().find(|(_, projection)| {
+                    projection
+                        .projected_name(sources)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(column.column_canonical()))
+                })
+            {
+                if matches!(projection, Projection::UnorderedColumn(_, None)) {
+                    return OrderByBinding::Unresolved;
+                }
                 return OrderByBinding::Column(position);
             }
         }

@@ -1,10 +1,13 @@
 use vibesql_ast::{
-    visitor::{walk_select, ExpressionVisitor, VisitResult},
-    Expression, SelectStmt,
+    visitor::{walk_select, walk_window_spec, ExpressionVisitor, VisitResult},
+    Expression, InsertSource, SelectStmt, Statement,
 };
 use vibesql_types::SqlValue;
 
-use crate::{errors::ExecutorError, select::cte::compute_needed_ctes};
+use crate::{
+    errors::ExecutorError,
+    select::{cte::compute_needed_ctes, window::referenced_window_specs},
+};
 
 /// Check the probability before execution, including expressions on paths
 /// that can produce no rows or never be evaluated.
@@ -17,6 +20,24 @@ pub(crate) fn validate_likelihood_calls(stmt: &SelectStmt) -> Result<(), Executo
     Ok(())
 }
 
+pub(crate) fn validate_prepared_likelihood_calls(stmt: &Statement) -> Result<(), ExecutorError> {
+    match stmt {
+        Statement::Select(select) => validate_likelihood_calls(select),
+        Statement::Insert(insert) => {
+            let InsertSource::Select(select) = &insert.source else { return Ok(()) };
+            if let Some(ctes) = &insert.with_clause {
+                for (cte, needed) in ctes.iter().zip(compute_needed_ctes(ctes, select, false)) {
+                    if needed {
+                        validate_likelihood_calls(&cte.query)?;
+                    }
+                }
+            }
+            validate_likelihood_calls(select)
+        }
+        _ => Ok(()),
+    }
+}
+
 struct ProbabilityCheck {
     invalid: bool,
 }
@@ -24,7 +45,7 @@ struct ProbabilityCheck {
 impl ExpressionVisitor for ProbabilityCheck {
     fn visit_select_ctes(&mut self, stmt: &SelectStmt) {
         if let Some(ctes) = &stmt.with_clause {
-            for (cte, needed) in ctes.iter().zip(compute_needed_ctes(ctes, stmt)) {
+            for (cte, needed) in ctes.iter().zip(compute_needed_ctes(ctes, stmt, true)) {
                 if needed && !self.invalid {
                     walk_select(self, &cte.query);
                 }
@@ -34,6 +55,15 @@ impl ExpressionVisitor for ProbabilityCheck {
 
     fn should_visit_select_order_by(&self, stmt: &SelectStmt) -> bool {
         stmt.set_operation.is_none()
+    }
+
+    fn visit_select_window_definitions(&mut self, stmt: &SelectStmt) -> VisitResult {
+        for spec in referenced_window_specs(stmt) {
+            if walk_window_spec(self, spec).should_stop() {
+                return VisitResult::Stop;
+            }
+        }
+        VisitResult::Continue
     }
 
     fn pre_visit_expression(&mut self, expr: &Expression) -> VisitResult {

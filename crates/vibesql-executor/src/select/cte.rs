@@ -5,6 +5,8 @@ use std::{
     sync::Arc,
 };
 
+use vibesql_ast::visitor::{walk_expression, walk_window_spec, ExpressionVisitor, VisitResult};
+
 use crate::{
     errors::ExecutorError,
     information_schema::{get_information_schema_table_schema, parse_qualified_name},
@@ -280,7 +282,7 @@ where
     }
 
     let needed = match root {
-        Some(stmt) => compute_needed_ctes(ctes, stmt),
+        Some(stmt) => compute_needed_ctes(ctes, stmt, true),
         None => vec![true; ctes.len()],
     };
 
@@ -690,21 +692,20 @@ where
 ///
 /// SQLite expands CTEs lazily, so a `WITH` entry the statement never uses is
 /// never evaluated (and errors inside it are never reported). The computation
-/// starts from the names the root statement references (ignoring the WITH
-/// clause itself) and follows references from the bodies of needed CTEs to a
-/// fixpoint. Shadowing by deeper WITH clauses is respected by the collector,
-/// so a reference to a name redefined in a nested scope does not mark the
-/// outer CTE as needed.
+/// starts from the names the root statement references and follows references
+/// from the bodies of needed CTEs to a fixpoint. A reference to a name redefined
+/// in a nested WITH scope does not mark the outer CTE as needed.
 pub(super) fn compute_needed_ctes(
     ctes: &[vibesql_ast::CommonTableExpr],
     root: &vibesql_ast::SelectStmt,
+    skip_root_with: bool,
 ) -> Vec<bool> {
     let names: Vec<String> = ctes.iter().map(|c| c.name.to_ascii_lowercase()).collect();
 
-    // Seed: names referenced by the root statement itself. `skip_with` is set
-    // because the root's WITH clause is the very list being filtered.
+    // Skip the root's WITH clause when it is the list being filtered. For an
+    // enclosing INSERT's WITH, the SELECT can have a separate list of its own.
     let mut refs = HashSet::new();
-    collect_stmt_table_refs(root, &HashSet::new(), true, false, &mut refs);
+    collect_stmt_table_refs(root, &HashSet::new(), skip_root_with, false, &mut refs);
 
     let mut needed = vec![false; ctes.len()];
     loop {
@@ -776,19 +777,8 @@ fn collect_stmt_table_refs(
     if let Some(having) = &stmt.having {
         collect_expr_table_refs(having, shadow, out);
     }
-    if let Some(windows) = &stmt.window_definitions {
-        for window in windows {
-            if let Some(partition_by) = &window.spec.partition_by {
-                for expr in partition_by {
-                    collect_expr_table_refs(expr, shadow, out);
-                }
-            }
-            if let Some(order_by) = &window.spec.order_by {
-                for item in order_by {
-                    collect_expr_table_refs(&item.expr, shadow, out);
-                }
-            }
-        }
+    for window in super::window::referenced_window_specs(stmt) {
+        walk_window_spec(&mut SubqueryTableRefs { shadowed: shadow, out }, window);
     }
     if let Some(order_by) = &stmt.order_by {
         for item in order_by {
@@ -862,38 +852,33 @@ fn collect_expr_table_refs(
     shadowed: &HashSet<String>,
     out: &mut HashSet<String>,
 ) {
-    use vibesql_ast::visitor::{walk_expression, ExpressionVisitor, VisitResult};
+    walk_expression(&mut SubqueryTableRefs { shadowed, out }, expr);
+}
 
-    struct Collector<'a> {
-        shadowed: &'a HashSet<String>,
-        out: &'a mut HashSet<String>,
-    }
+struct SubqueryTableRefs<'a> {
+    shadowed: &'a HashSet<String>,
+    out: &'a mut HashSet<String>,
+}
 
-    impl ExpressionVisitor for Collector<'_> {
-        fn pre_visit_expression(&mut self, expr: &vibesql_ast::Expression) -> VisitResult {
-            match expr {
-                vibesql_ast::Expression::ScalarSubquery(query)
-                | vibesql_ast::Expression::Exists { subquery: query, .. } => {
-                    collect_stmt_table_refs(query, self.shadowed, false, false, self.out);
-                    // Skip so the generic walker does not descend into the
-                    // subquery with a stale shadow set.
-                    VisitResult::Skip
-                }
-                vibesql_ast::Expression::In { expr: operand, subquery, .. }
-                | vibesql_ast::Expression::QuantifiedComparison {
-                    expr: operand, subquery, ..
-                } => {
-                    walk_expression(self, operand);
-                    collect_stmt_table_refs(subquery, self.shadowed, false, false, self.out);
-                    VisitResult::Skip
-                }
-                _ => VisitResult::Continue,
+impl ExpressionVisitor for SubqueryTableRefs<'_> {
+    fn pre_visit_expression(&mut self, expr: &vibesql_ast::Expression) -> VisitResult {
+        match expr {
+            vibesql_ast::Expression::ScalarSubquery(query)
+            | vibesql_ast::Expression::Exists { subquery: query, .. } => {
+                collect_stmt_table_refs(query, self.shadowed, false, false, self.out);
+                // Skip so the generic walker does not descend into the
+                // subquery with a stale shadow set.
+                VisitResult::Skip
             }
+            vibesql_ast::Expression::In { expr: operand, subquery, .. }
+            | vibesql_ast::Expression::QuantifiedComparison { expr: operand, subquery, .. } => {
+                walk_expression(self, operand);
+                collect_stmt_table_refs(subquery, self.shadowed, false, false, self.out);
+                VisitResult::Skip
+            }
+            _ => VisitResult::Continue,
         }
     }
-
-    let mut collector = Collector { shadowed, out };
-    walk_expression(&mut collector, expr);
 }
 
 /// Derive the schema for a CTE from its query and results
@@ -1386,7 +1371,7 @@ pub(super) fn collect_from_sources(
                 aliases.clone()
             } else {
                 let first_row = rows.first()?;
-                (0..first_row.len()).map(|i| format!("col{}", i)).collect()
+                (1..=first_row.len()).map(|i| format!("column{i}")).collect()
             };
             Some(vec![WildcardSource::new(alias.clone(), visible_columns(columns))])
         }
@@ -1450,27 +1435,22 @@ fn collect_select_list_columns(
     // VALUES statement: names come from the first row's width
     if let Some(values_rows) = &stmt.values {
         let first_row = values_rows.first()?;
-        return Some((0..first_row.len()).map(|i| format!("col{}", i)).collect());
+        return Some((1..=first_row.len()).map(|i| format!("column{i}")).collect());
     }
 
     let mut names = Vec::new();
-    for (i, item) in stmt.select_list.iter().enumerate() {
+    for item in &stmt.select_list {
         match item {
             vibesql_ast::SelectItem::Wildcard { .. }
             | vibesql_ast::SelectItem::QualifiedWildcard { .. } => {
                 names.extend(expand_wildcard_names(item, stmt, database, prior_ctes)?);
             }
             vibesql_ast::SelectItem::Expression { expr, alias, .. } => {
-                names.push(if let Some(a) = alias {
-                    a.clone()
-                } else {
-                    match expr {
-                        vibesql_ast::Expression::ColumnRef(col_id) => {
-                            col_id.column_canonical().to_string()
-                        }
-                        _ => format!("col{}", i),
-                    }
-                });
+                names.push(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| super::scan::derive_column_name_from_expr(expr)),
+                );
             }
         }
     }
