@@ -8,6 +8,20 @@ The Loom Guide records merged pull requests and closed issues by date, newest fi
 
 ### 2026-12-31
 
+- **PR #7054**: refactor(executor): remove unused INSERT wrappers that discard statement context
+- **PR #7052**: refactor(storage): reuse schema blob readers for CreateTable prefix fields
+- **PR #7055**: refactor(scripts): read TCL triage run metadata in one query
+- **PR #7053**: Remove the obsolete web-demo batch examples
+- **PR #7051**: Remove the unused basic WHERE filter
+- **PR #7050**: chore(benchmarks): remove three broken one-off benchmark scripts
+- **PR #7015**: fix(executor): bind TEMP trigger ON main.<table> to main; repair main build
+- **Issue #7046** (closed): Remove three unused INSERT wrappers that discard statement context
+- **Issue #7044** (closed): Reuse WAL schema trailer readers for the five CreateTable prefix fields
+- **Issue #7047** (closed): Read TCL triage run metadata in one query
+- **Issue #7036** (closed): Remove the stale web-demo example generators batch_results_generator.rs and batch_query_runner.rs
+- **Issue #7043** (closed): Remove the unused basic WHERE filter and its private truthiness helper
+- **Issue #7029** (closed): Remove three broken one-off benchmark scripts that abort pytest collection (test_hash_join.py, test_profiling.py, test_expression_optimization.py)
+- **Issue #7010** (closed): TEMP trigger ON main.<table> binds to a same-named temp table
 - **PR #7042**: Preserve AUTOINCREMENT counters when reopening SQL snapshots
 - **Issue #7038** (closed): WAL-disabled SQL snapshots fail to reopen a fresh AUTOINCREMENT table
 
