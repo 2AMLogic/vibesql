@@ -2557,24 +2557,32 @@ fn downgrade_refuses_an_active_predicate_the_old_writer_would_break() {
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
 }
 
-/// Set VIBESQL_V8_BINARY to exercise the reader/writer built before #6914.
 #[cfg(unix)]
 #[test]
+#[ignore = "requires VIBESQL_V8_BINARY built before #6914 (run by the wal-downgrade CI job)"]
 fn downgrade_compacts_a_v9_tail_and_disabled_checkpoint_for_v8() {
+    let old = std::env::var("VIBESQL_V8_BINARY").expect("set VIBESQL_V8_BINARY to the v8 CLI");
     let home = tempfile::tempdir().unwrap();
     let db = home.path().join("source.vbsql");
     let bin = vibesql_binary();
-    let old = std::env::var("VIBESQL_V8_BINARY").unwrap_or_else(|_| bin.to_owned());
     let setup =
         format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\nALTER TRIGGER tr DISABLE;\n");
     let tail =
         "CREATE TRIGGER live AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.a+100); END;\n\
                 INSERT INTO t VALUES(2);\nBEGIN;\nINSERT INTO t VALUES(99);\n";
-    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else { return };
+    crash_after(bin, &db, home.path(), &setup, tail)
+        .expect("run as an unprivileged user so the checkpoint failure can be injected");
     let wal = wal_paths(&db).0;
     let v9 = fs::read(&wal).unwrap();
     assert_eq!(v9[4..8], 9u32.to_le_bytes());
     assert!(v9.len() > 32);
+
+    // Establish that the supplied reader really needs the downgrade.
+    let before = run_script_output(&old, &db, home.path(), "");
+    let stderr = String::from_utf8_lossy(&before.stderr);
+    assert!(!before.status.success(), "the v8 CLI unexpectedly opened the source");
+    assert!(stderr.contains("format v22; this binary supports up to v21"), "{stderr}");
+
     let destination = home.path().join("copies");
     fs::create_dir(&destination).unwrap();
     let mut cmd = Command::new(bin);
