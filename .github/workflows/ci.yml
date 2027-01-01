@@ -294,6 +294,34 @@ jobs:
         run: cargo test --release --no-default-features --features parallel,spatial --test '*' -- --skip run_sqllogictest_suite
         continue-on-error: false
 
+  wal-downgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check out the WAL v8 / snapshot v21 CLI
+        uses: actions/checkout@v7
+        with:
+          ref: 2a20c0d2cf0258ea42db042c702acf973e582790
+          path: wal-v8
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key-suffix: wal-downgrade
+
+      - name: Build the v8 CLI
+        working-directory: wal-v8
+        run: cargo build --locked -p vibesql-cli --bin vibesql --target-dir target
+
+      - name: Test downgrade with the v8 CLI
+        env:
+          VIBESQL_V8_BINARY: ${{ github.workspace }}/wal-v8/target/debug/vibesql
+        run: cargo test --locked -p vibesql-cli --test wal_recovery_test -- --include-ignored
+
   # ============================================================================
   # Root `vibesql` package's own integration tests (#6480).
   #

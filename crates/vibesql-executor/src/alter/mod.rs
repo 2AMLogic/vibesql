@@ -139,6 +139,10 @@ impl AlterTableExecutor {
         table_name: &str,
         alter_sql: Option<&str>,
     ) -> Result<String, ExecutorError> {
+        // RENAME TO / RENAME COLUMN rewrite triggers in the catalog directly;
+        // the changes are logged below by comparing against this (#6914).
+        let triggers_before = database.wal_trigger_snapshot();
+
         let result = match stmt {
             AlterTableStmt::AddColumn(add_column) => {
                 columns::execute_add_column(add_column, database)
@@ -164,7 +168,8 @@ impl AlterTableExecutor {
                 // matching sqlite3) and keeps the catalog + storage copies in
                 // sync via its drop+create, so no further bookkeeping is needed
                 // here (issue #5634).
-                let result = table_options::execute_rename_table(rename_table, database);
+                let result =
+                    table_options::execute_rename_table(rename_table, database, triggers_before);
                 if result.is_ok() {
                     // Invalidate the database-level columnar cache for both table names
                     // since the cache key is based on table name
@@ -207,6 +212,7 @@ impl AlterTableExecutor {
             database
                 .emit_wal_replace_table(table_name)
                 .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+            database.emit_wal_trigger_changes(&triggers_before)?;
         }
 
         result

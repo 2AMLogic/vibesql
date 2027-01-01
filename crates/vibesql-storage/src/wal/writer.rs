@@ -4,13 +4,13 @@
 //
 // Append-only writer for WAL entries with CRC32 checksums.
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 #[cfg(test)]
 use super::format::WAL_HEADER_SIZE;
 use super::{
     entry::{Lsn, WalEntry},
-    format::{WAL_MAGIC, WAL_VERSION},
+    format::{WalHeader, WAL_BASE_WRITE_VERSION, WAL_MAGIC, WAL_VERSION},
 };
 use crate::{
     persistence::binary::io::{write_u32, write_u64},
@@ -127,6 +127,7 @@ impl<W: WalSink + ?Sized> WalSink for Box<W> {
 /// WAL writer for appending entries to a WAL file
 pub struct WalWriter<W: Write + Seek> {
     writer: W,
+    version: u32,
     /// Current log sequence number (next to be assigned)
     next_lsn: Lsn,
     /// Number of entries written
@@ -165,26 +166,68 @@ impl Write for ByteCounter {
 }
 
 impl<W: Write + Seek> WalWriter<W> {
-    /// Create a new WAL file with header
-    pub fn create(mut writer: W) -> Result<Self, StorageError> {
-        // Write header
-        write_header(&mut writer)?;
+    /// Create a new WAL with a header at the latest supported version.
+    pub fn create(writer: W) -> Result<Self, StorageError> {
+        Self::create_with_version(writer, WAL_VERSION)
+    }
 
-        Ok(Self { writer, next_lsn: 1, entry_count: 0 })
+    /// Create a WAL at a version that supports appending current records.
+    pub fn create_with_version(mut writer: W, version: u32) -> Result<Self, StorageError> {
+        if !(WAL_BASE_WRITE_VERSION..=WAL_VERSION).contains(&version) {
+            return Err(StorageError::IoError(format!("Unsupported WAL write version: {version}")));
+        }
+        if writer.seek(SeekFrom::End(0)).map_err(|e| StorageError::IoError(e.to_string()))? != 0 {
+            return Err(StorageError::IoError(
+                "Cannot create a WAL in a nonempty sink".to_string(),
+            ));
+        }
+        write_header(&mut writer, version)?;
+
+        Ok(Self { writer, version, next_lsn: 1, entry_count: 0 })
     }
 
     /// Open an existing WAL file for appending
     /// Returns the writer positioned at the end, ready to append
-    pub fn open(mut writer: W, next_lsn: Lsn) -> Result<Self, StorageError> {
-        // Seek to end to append
+    pub fn open(mut writer: W, next_lsn: Lsn) -> Result<Self, StorageError>
+    where
+        W: Read,
+    {
+        writer.rewind().map_err(|e| StorageError::IoError(e.to_string()))?;
+        let header = WalHeader::read(&mut writer)?;
+        Self::open_with_version(writer, next_lsn, header.version)
+    }
+
+    // File-backed engines have already read the header before wrapping the
+    // file in a write-only BufWriter.
+    pub(super) fn open_with_version(
+        mut writer: W,
+        next_lsn: Lsn,
+        version: u32,
+    ) -> Result<Self, StorageError> {
+        if version < WAL_BASE_WRITE_VERSION {
+            return Err(StorageError::IoError(format!(
+                "WAL v{version} must be upgraded before appending"
+            )));
+        }
         writer.seek(SeekFrom::End(0)).map_err(|e| StorageError::IoError(e.to_string()))?;
 
-        Ok(Self { writer, next_lsn, entry_count: 0 })
+        Ok(Self { writer, version, next_lsn, entry_count: 0 })
+    }
+
+    pub(super) fn version(&self) -> u32 {
+        self.version
     }
 
     /// Append an entry to the WAL
     /// Returns the LSN assigned to the entry
     pub fn append(&mut self, entry: &WalEntry) -> Result<Lsn, StorageError> {
+        let required = entry.op.write_version();
+        if self.version < required {
+            return Err(StorageError::IoError(format!(
+                "WAL operation requires format v{required}, found v{}",
+                self.version
+            )));
+        }
         // Serialize the entry to a buffer first to calculate length and checksum
         let mut entry_buf = Vec::new();
         entry.serialize(&mut entry_buf)?;
@@ -263,12 +306,12 @@ impl<W: WalSink> WalWriter<W> {
 }
 
 /// Write the WAL file header
-fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
+fn write_header<W: Write>(writer: &mut W, version: u32) -> Result<(), StorageError> {
     // Magic number (4 bytes)
     writer.write_all(WAL_MAGIC).map_err(|e| StorageError::IoError(e.to_string()))?;
 
     // Version (4 bytes)
-    write_u32(writer, WAL_VERSION)?;
+    write_u32(writer, version)?;
 
     // Created timestamp (8 bytes)
     write_u64(writer, current_timestamp_ms())?;
@@ -314,6 +357,27 @@ mod tests {
         assert!(checked_entry_len(MAX_WAL_ENTRY_SIZE, usize::MAX).is_ok());
         #[cfg(target_pointer_width = "64")]
         assert!(checked_entry_len(MAX_WAL_ENTRY_SIZE + 1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn direct_append_checks_the_existing_wal_version_before_writing() {
+        let mut file = tempfile::tempfile().unwrap();
+        WalWriter::create_with_version(&mut file, WAL_BASE_WRITE_VERSION).unwrap();
+        let original_len = file.metadata().unwrap().len();
+        assert!(WalWriter::create(&mut file).is_err());
+        let mut writer = WalWriter::open(file, 12).unwrap();
+        for op in [
+            WalOp::DropTrigger { schema: None, name: "tr".to_string() },
+            WalOp::PutTrigger { definition_data: vec![] },
+        ] {
+            let err = writer.append_op(op).unwrap_err();
+            assert!(err.to_string().contains("requires format v9"), "{err}");
+        }
+        writer.flush().unwrap();
+        assert_eq!(writer.get_ref().metadata().unwrap().len(), original_len);
+        assert_eq!(writer.next_lsn(), 12);
+        assert_eq!(writer.entry_count(), 0);
+        assert_eq!(writer.append_op(WalOp::TxnBegin { txn_id: 1 }).unwrap(), 12);
     }
 
     #[test]

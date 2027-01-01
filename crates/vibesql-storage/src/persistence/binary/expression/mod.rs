@@ -49,7 +49,8 @@ enum ExprTag {
     IsNull = 0x06,
     Wildcard = 0x07,
     Case = 0x08,
-    ScalarSubquery = 0x09,
+    // Readers (including v21) parse a complete SQL expression for this tag.
+    SqlExpression = 0x09,
     In = 0x0A,
     InList = 0x0B,
     Between = 0x0C,
@@ -93,7 +94,7 @@ impl ExprTag {
             0x06 => Ok(ExprTag::IsNull),
             0x07 => Ok(ExprTag::Wildcard),
             0x08 => Ok(ExprTag::Case),
-            0x09 => Ok(ExprTag::ScalarSubquery),
+            0x09 => Ok(ExprTag::SqlExpression),
             0x0A => Ok(ExprTag::In),
             0x0B => Ok(ExprTag::InList),
             0x0C => Ok(ExprTag::Between),
@@ -270,8 +271,7 @@ pub fn write_expression<W: Write>(writer: &mut W, expr: &Expression) -> Result<(
         // ever errored on write, so no pre-existing on-disk file contains them —
         // adding a working text encoding is backward-compatible (no version bump).
         Expression::ScalarSubquery(_) => {
-            write_tag!(writer, ExprTag::ScalarSubquery);
-            write_string(writer, &expr.to_sql())?;
+            write_sql_expression(writer, &expr.to_sql())?;
         }
         Expression::In { .. } => {
             write_tag!(writer, ExprTag::In);
@@ -484,7 +484,28 @@ pub fn write_expression<W: Write>(writer: &mut W, expr: &Expression) -> Result<(
     Ok(())
 }
 
+type ReadChild<'a, R> = dyn FnMut(&mut R) -> Result<Expression, StorageError> + 'a;
+
 pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageError> {
+    read_expression_record(reader)?
+}
+
+/// Decode the complete record even if SQL text inside it cannot be parsed.
+/// Only a trigger record has a second source (its CREATE statement) to consult
+/// for that error. Framing, I/O and invalid binary tags always fail immediately.
+pub(super) fn read_expression_record<R: Read>(
+    reader: &mut R,
+) -> Result<Result<Expression, StorageError>, StorageError> {
+    let mut sql_error = None;
+    let expr = read_expression_inner(reader, &mut sql_error)?;
+    Ok(sql_error.map_or(Ok(expr), Err))
+}
+
+fn read_expression_inner<R: Read>(
+    reader: &mut R,
+    sql_error: &mut Option<StorageError>,
+) -> Result<Expression, StorageError> {
+    let mut read_expression = |r: &mut R| read_expression_inner(r, sql_error);
     let tag = read_u8(reader)?;
     let expr_tag = ExprTag::from_u8(tag)?;
 
@@ -601,7 +622,7 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
             let when_count = read_u32(reader)?;
             let mut when_clauses = Vec::new();
             for _ in 0..when_count {
-                when_clauses.push(read_case_when(reader)?);
+                when_clauses.push(read_case_when(reader, &mut read_expression)?);
             }
             let has_else = read_bool(reader)?;
             let else_result =
@@ -612,7 +633,7 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
         // (see the write path) and reconstructed by re-parsing. The parser
         // returns the exact variant (ScalarSubquery / In / Exists / quantified),
         // so the tag is only used to route here.
-        ExprTag::ScalarSubquery | ExprTag::In => read_subquery_expr(reader),
+        ExprTag::SqlExpression | ExprTag::In => read_subquery_expr(reader, sql_error),
         ExprTag::InList => {
             let expr = Box::new(read_expression(reader)?);
             let value_count = read_u32(reader)?;
@@ -669,7 +690,7 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
             let escape = if has_escape { Some(Box::new(read_expression(reader)?)) } else { None };
             Ok(Expression::Glob { expr, pattern, negated, escape })
         }
-        ExprTag::Exists | ExprTag::QuantifiedComparison => read_subquery_expr(reader),
+        ExprTag::Exists | ExprTag::QuantifiedComparison => read_subquery_expr(reader, sql_error),
         ExprTag::CurrentDate => Ok(Expression::CurrentDate),
         ExprTag::CurrentTime => {
             let has_precision = read_bool(reader)?;
@@ -698,8 +719,8 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
             Ok(Expression::DuplicateKeyValue { column })
         }
         ExprTag::WindowFunction => {
-            let function = read_window_function_spec(reader)?;
-            let over = read_window_spec(reader)?;
+            let function = read_window_function_spec(reader, &mut read_expression)?;
+            let over = read_window_spec(reader, &mut read_expression)?;
             Ok(Expression::WindowFunction { function, over })
         }
         ExprTag::NextValue => {
@@ -780,6 +801,15 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
     }
 }
 
+/// Write the text encoding shared with the original scalar-subquery tag.
+pub(super) fn write_sql_expression<W: Write>(
+    writer: &mut W,
+    sql: &str,
+) -> Result<(), StorageError> {
+    write_tag!(writer, ExprTag::SqlExpression);
+    write_string(writer, sql)
+}
+
 /// Reconstruct a subquery-bearing expression from its canonical SQL text.
 ///
 /// The write path (see [`write_expression`]) stores `ScalarSubquery`, `In`
@@ -789,13 +819,18 @@ pub fn read_expression<R: Read>(reader: &mut R) -> Result<Expression, StorageErr
 /// read that text back and re-parse it with the main parser's expression
 /// grammar, which returns the exact original variant. The `ExprTag` is only
 /// used to route here; the parser determines the concrete variant.
-fn read_subquery_expr<R: Read>(reader: &mut R) -> Result<Expression, StorageError> {
+fn read_subquery_expr<R: Read>(
+    reader: &mut R,
+    sql_error: &mut Option<StorageError>,
+) -> Result<Expression, StorageError> {
     let sql = read_string(reader)?;
-    vibesql_parser::Parser::parse_expression_sql(&sql).map_err(|e| {
-        StorageError::NotImplemented(format!(
+    Ok(vibesql_parser::Parser::parse_expression_sql(&sql).unwrap_or_else(|e| {
+        *sql_error = Some(StorageError::NotImplemented(format!(
             "Failed to parse persisted subquery expression '{sql}': {e}"
-        ))
-    })
+        )));
+        // read_expression_record discards this tree after consuming all its bytes.
+        Expression::Literal(vibesql_types::SqlValue::Null)
+    }))
 }
 
 #[cfg(test)]

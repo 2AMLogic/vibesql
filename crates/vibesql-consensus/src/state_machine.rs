@@ -131,7 +131,7 @@ use serde::{Deserialize, Serialize};
 use vibesql_ast::Statement;
 use vibesql_storage::{
     persistence::binary::{
-        read_catalog_v, read_data, read_header, write_catalog, write_data, write_header,
+        read_catalog_v, read_data, read_header, write_catalog, write_data, write_database_header,
     },
     Database,
 };
@@ -966,7 +966,7 @@ impl SnapshotHorizonPin for MvccHorizonPin {
 fn serialize_database(db: &Database) -> Result<Vec<u8>> {
     let codec = |e: vibesql_storage::StorageError| ConsensusError::SnapshotCodec(e.to_string());
     let mut buf = Vec::new();
-    write_header(&mut buf).map_err(codec)?;
+    write_database_header(&mut buf, db).map_err(codec)?;
     write_catalog(&mut buf, db).map_err(codec)?;
     write_data(&mut buf, db).map_err(codec)?;
     Ok(buf)

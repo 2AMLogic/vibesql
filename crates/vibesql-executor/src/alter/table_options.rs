@@ -155,6 +155,7 @@ impl RenameScope {
 pub(super) fn execute_rename_table(
     stmt: &RenameTableStmt,
     database: &mut Database,
+    mut triggers_before: Vec<TriggerDefinition>,
 ) -> Result<String, ExecutorError> {
     // A view is not a table: SQLite rejects `ALTER TABLE <view> RENAME TO ...`
     // with a view-specific message (`view <name> may not be altered`), before
@@ -314,6 +315,10 @@ pub(super) fn execute_rename_table(
     // `<name>` reference binds to `main.<name>` even when a same-named temp
     // table shadows it (altertab.test 5.0/5.1: `temp.t9` alongside `main.t9`).
     let scope = RenameScope::new(database, &rename_seq_schema, rename_seq_old_bare_name);
+    // Replay drops this exact table and its triggers before restoring the
+    // renamed image. Exclude them from the comparison so even an unchanged
+    // definition is restored, without matching namesakes in another schema.
+    triggers_before.retain(|trigger| !scope.is_trigger_target(&database.catalog, trigger));
 
     // SQLite re-parses the schema again *after* the rename ("after rename"
     // pass of `renameTestSchema`), so a dependent view whose rewritten body
@@ -719,6 +724,7 @@ pub(super) fn execute_rename_table(
     database
         .emit_wal_replace_table(logged_name.canonical())
         .map_err(|e| ExecutorError::StorageError(e.to_string()))?;
+    database.emit_wal_trigger_changes(&triggers_before)?;
 
     Ok(format!("Table '{}' renamed to '{}'", stmt.table_name, stmt.new_table_name))
 }

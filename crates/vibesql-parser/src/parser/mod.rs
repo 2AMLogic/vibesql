@@ -94,6 +94,8 @@ pub struct Parser {
     /// spelling — e.g. `X'abcdef'`, `'abcde'`, `-1` — rather than a lossy
     /// `ToSql` re-render (which uppercases blob hex and drops operator spacing).
     column_default_sources: Vec<(String, String)>,
+    /// Token range of the predicate parsed by CREATE TRIGGER.
+    trigger_when_tokens: Option<std::ops::Range<usize>>,
     /// Set by [`Parser::parse_table_constraint`] when it parses a table-level
     /// `PRIMARY KEY (col-name [, ...] AUTOINCREMENT)` constraint whose column
     /// list has exactly one column — SQLite's alternate syntax for declaring
@@ -144,6 +146,7 @@ impl Parser {
             source: String::new(),
             spans: Vec::new(),
             column_default_sources: Vec::new(),
+            trigger_when_tokens: None,
             pending_table_pk_autoincrement_column: None,
             fold_empty_in_lists: true,
             discarded_empty_in_operands: Vec::new(),
@@ -166,6 +169,7 @@ impl Parser {
             source,
             spans,
             column_default_sources: Vec::new(),
+            trigger_when_tokens: None,
             pending_table_pk_autoincrement_column: None,
             fold_empty_in_lists: true,
             discarded_empty_in_operands: Vec::new(),

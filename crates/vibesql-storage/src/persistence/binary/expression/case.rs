@@ -23,12 +23,15 @@ pub(super) fn write_case_when<W: Write>(
     Ok(())
 }
 
-pub(super) fn read_case_when<R: Read>(reader: &mut R) -> Result<CaseWhen, StorageError> {
+pub(super) fn read_case_when<R: Read>(
+    reader: &mut R,
+    read_expression: &mut super::ReadChild<'_, R>,
+) -> Result<CaseWhen, StorageError> {
     let condition_count = read_u32(reader)?;
     let mut conditions = Vec::new();
     for _ in 0..condition_count {
-        conditions.push(super::read_expression(reader)?);
+        conditions.push(read_expression(reader)?);
     }
-    let result = super::read_expression(reader)?;
+    let result = read_expression(reader)?;
     Ok(CaseWhen { conditions, result })
 }

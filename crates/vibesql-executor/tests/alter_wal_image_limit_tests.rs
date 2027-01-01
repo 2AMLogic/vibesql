@@ -49,6 +49,9 @@ fn try_exec(db: &mut Database, sql: &str) -> Result<(), ExecutorError> {
         Statement::CreateTable(s) => {
             CreateTableExecutor::execute_with_source(&s, db, Some(sql))?;
         }
+        Statement::CreateTrigger(s) => {
+            vibesql_executor::TriggerExecutor::create_trigger_with_sql(db, &s, Some(sql))?;
+        }
         Statement::Insert(s) => {
             InsertExecutor::execute(db, &s)?;
         }
@@ -226,6 +229,27 @@ fn rows_and_columns(db: &Database, table: &str) -> (Vec<String>, Vec<(u64, Vec<S
     let s = state(db, table).expect("table exists");
     assert_eq!(s.columns, s.catalog_columns);
     (s.columns, s.rows)
+}
+
+#[test]
+fn oversized_trigger_rewrite_rolls_back_the_entire_rename() {
+    let large_body = format!(
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.a, '{}'; END",
+        "x".repeat(LIMIT)
+    );
+    for rename in ["ALTER TABLE t RENAME TO u", "ALTER TABLE t RENAME COLUMN a TO c"] {
+        let mut setup = SETUP.to_vec();
+        setup.push(&large_body);
+        let mut f = Fixture::new(&setup);
+        let before = f.db.catalog.get_trigger("tr").unwrap().clone();
+        let rows = rows_and_columns(&f.db, "t");
+        assert_too_large(&mut f.db, rename);
+        assert_eq!(rows_and_columns(&f.db, "t"), rows);
+        assert_eq!(f.db.catalog.get_trigger("tr"), Some(&before));
+        let recovered = f.crash_and_recover();
+        assert_eq!(rows_and_columns(&recovered, "t"), rows);
+        assert_eq!(recovered.catalog.get_trigger("tr"), Some(&before));
+    }
 }
 
 #[test]

@@ -119,11 +119,22 @@ impl WalPaths {
     /// its snapshot must be loaded as the recovery base instead of being
     /// silently ignored.
     pub fn has_checkpoint_files(&self) -> bool {
-        std::fs::read_dir(&self.checkpoint_dir)
-            .map(|entries| {
-                entries.flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "vchk"))
-            })
-            .unwrap_or(false)
+        self.try_has_checkpoint_files().unwrap_or(false)
+    }
+
+    /// Probe for an archive without treating an unreadable directory as empty.
+    pub fn try_has_checkpoint_files(&self) -> std::io::Result<bool> {
+        let entries = match std::fs::read_dir(&self.checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            if entry?.path().extension().is_some_and(|ext| ext == "vchk") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

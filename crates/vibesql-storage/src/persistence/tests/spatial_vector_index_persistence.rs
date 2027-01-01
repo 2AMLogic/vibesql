@@ -24,7 +24,10 @@ use vibesql_catalog::{
 use vibesql_types::{DataType, SqlValue};
 
 use crate::{
-    persistence::binary::{format::VERSION, write_catalog, write_data, write_header},
+    persistence::binary::{
+        format::{BASE_VERSION, VERSION},
+        write_catalog, write_data, write_header,
+    },
     wal::{CheckpointWriter, RecoveryManager, WalEntry, WalOp, WalWriter},
     Database, Row, StorageError,
 };
@@ -301,7 +304,7 @@ fn test_v19_file_still_loads_with_prior_index_behavior() {
 fn test_newer_format_version_is_hard_error() {
     let db = docs_db_with_spatial_and_vector_indexes();
     let mut bytes = db.to_uncompressed_bytes().unwrap();
-    assert_eq!(bytes[5], VERSION);
+    assert_eq!(bytes[5], BASE_VERSION);
     bytes[5] = VERSION + 1;
     let temp_dir = TempDir::new().unwrap();
     let path = temp_dir.path().join("future.vbsql");

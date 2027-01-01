@@ -306,53 +306,28 @@ fn load_database_file(db_path: &str) -> anyhow::Result<Database> {
     }
 }
 
-/// True when `path` carries WAL durability siblings — a checkpoint archive
-/// holding at least one `.vchk`, or a non-empty WAL file (#6531).
-///
-/// Either one means the raw file at `path` is NOT the freshest state of that
-/// database: a WAL-active session writes its state into the checkpoint
-/// archive and leaves the snapshot file untouched. `ATTACH` must therefore
-/// consult the siblings exactly like a direct `main` open does, rather than
-/// deserializing the (possibly arbitrarily stale) snapshot.
-fn has_wal_siblings(paths: &wal::WalPaths) -> bool {
-    paths.has_checkpoint_files()
-        || std::fs::metadata(&paths.wal_path).map(|m| m.len() > 0).unwrap_or(false)
+fn nonempty_file(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// Load an attached database file the way a direct `main` open of that same
-/// path would (#6531).
-///
-/// When the path has WAL durability siblings (see [`has_wal_siblings`]) this
-/// runs the same checkpoint-load + WAL-replay recovery
-/// `SqlExecutor::new_with_options`'s WAL-active branch runs
-/// (`RecoveryManager::recover_with_base`), including the legacy
-/// snapshot-as-base rule from #5807: a raw snapshot is used as the recovery
-/// base only while no checkpoint exists yet, since checkpoints are the newer
-/// truth once any exists. Without siblings it falls back to the plain
-/// snapshot/dump load ([`load_database_file`]).
-///
-/// This is unconditional — it does not depend on whether *this* session is
-/// WAL-active. The freshest state of the attached file is a property of that
-/// file, not of the attaching session, so a snapshot-only session must not
-/// read a stale view of a WAL-active database either.
-///
-/// Recovery strictness matches a `main` open's default: an unreadable newest
-/// checkpoint is a hard error rather than a silent fall back to older state
-/// (`--recover-fallback` is a `main`-open opt-in and deliberately does not
-/// extend to attachments).
-///
-/// Returns the loaded database plus the highest LSN recovery observed (0 when
-/// no recovery ran); the caller records it so the attachment's own checkpoint
-/// can be stamped past it.
-fn load_attached_database_file(path: &str) -> anyhow::Result<(Database, u64)> {
+/// Read the latest committed state for ATTACH or an offline copy under the
+/// caller's lock. A checkpoint supersedes the raw snapshot; without one, WAL
+/// replay starts from the snapshot if present. Recovery uses the strict
+/// checkpoint policy and reports any damaged WAL tail in its statistics.
+pub(crate) fn load_recovered_database_file(
+    path: &str,
+) -> anyhow::Result<(Database, vibesql_storage::wal::RecoveryStats)> {
     let paths = wal::WalPaths::derive(path);
-    if !has_wal_siblings(&paths) {
-        return Ok((load_database_file(path)?, 0));
+    let has_checkpoints = paths.try_has_checkpoint_files()?;
+    if !has_checkpoints && !nonempty_file(&paths.wal_path)? {
+        return Ok((load_database_file(path)?, Default::default()));
     }
 
-    let has_checkpoints = paths.has_checkpoint_files();
-    let base = if !has_checkpoints && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
-    {
+    let base = if !has_checkpoints && nonempty_file(std::path::Path::new(path))? {
         Some(load_database_file(path)?)
     } else {
         None
@@ -360,9 +335,9 @@ fn load_attached_database_file(path: &str) -> anyhow::Result<(Database, u64)> {
 
     let manager =
         vibesql_storage::wal::RecoveryManager::new(&paths.checkpoint_dir).with_wal(&paths.wal_path);
-    let (mut db, stats) = manager.recover_with_base(base).map_err(|e| {
-        anyhow::anyhow!("Failed to recover attached WAL-backed database at {}: {}", path, e)
-    })?;
+    let (mut db, stats) = manager
+        .recover_with_base(base)
+        .map_err(|e| anyhow::anyhow!("Failed to recover WAL-backed database at {}: {}", path, e))?;
 
     // Same post-load repair a `main` open performs: the snapshot/checkpoint
     // loader cannot evaluate index expressions, so expression-index bodies
@@ -373,7 +348,7 @@ fn load_attached_database_file(path: &str) -> anyhow::Result<(Database, u64)> {
     })?;
     print_expression_index_rebuild_warnings(&warnings);
 
-    Ok((db, stats.last_lsn))
+    Ok((db, stats))
 }
 
 /// Restore each attached table's verbatim `CREATE TABLE` source text
@@ -1739,9 +1714,10 @@ impl SqlExecutor {
         // siblings as existing state too, exactly as a direct `main` open does.
         let existing_nonempty = stmt.filename != ":memory:" && !stmt.filename.is_empty() && {
             let path = std::path::Path::new(&stmt.filename);
-            let snapshot_nonempty =
-                path.exists() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
-            snapshot_nonempty || has_wal_siblings(&wal::WalPaths::derive(&stmt.filename))
+            let paths = wal::WalPaths::derive(path);
+            nonempty_file(path)?
+                || paths.try_has_checkpoint_files()?
+                || nonempty_file(&paths.wal_path)?
         };
 
         self.db.catalog.attach_database(&stmt.schema_name, &stmt.filename).map_err(
@@ -1838,7 +1814,8 @@ impl SqlExecutor {
         schema_name: &str,
         path: &str,
     ) -> anyhow::Result<u64> {
-        let (mut loaded, recovered_lsn) = load_attached_database_file(path)?;
+        let (mut loaded, stats) = load_recovered_database_file(path)?;
+        let recovered_lsn = stats.last_lsn;
 
         let table_names = loaded
             .catalog
@@ -2095,10 +2072,11 @@ impl SqlExecutor {
                 when_condition: trigger_def.when_condition.clone(),
                 triggered_action: trigger_def.triggered_action.clone(),
             };
-            vibesql_executor::TriggerExecutor::create_trigger_with_sql(
+            vibesql_executor::TriggerExecutor::create_trigger_with_state(
                 &mut self.db,
                 &create_stmt,
                 trigger_def.sql_definition.as_deref(),
+                trigger_def.enabled,
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         }

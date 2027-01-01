@@ -2132,6 +2132,547 @@ fn test_autocommit_write_after_crash_inside_transaction_survives_second_crash() 
 }
 
 // ----------------------------------------------------------------------------
+// Trigger DDL in the WAL tail (issue #6914)
+// ----------------------------------------------------------------------------
+
+/// Tables + logging trigger shared by the trigger recovery tests.
+#[cfg(unix)]
+const TRIGGER_TABLES: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY);\nCREATE TABLE lg(x INT);\n";
+#[cfg(unix)]
+const CREATE_TR: &str =
+    "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.a); END;\n";
+
+/// Values of the single-column query `sql`, one string per row.
+#[cfg(unix)]
+fn query_column(binary: &str, db: &Path, home: &Path, sql: &str) -> Vec<String> {
+    // Raw mode separates records with an ASCII record separator.
+    query_raw(binary, db, home, sql)
+        .split(['\u{1e}', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `name|tbl_name|sql` of every trigger in `sqlite_master`, by name.
+#[cfg(unix)]
+const TRIGGER_ROWS: &str = "SELECT name || '|' || tbl_name || '|' || sql FROM sqlite_master \
+                            WHERE type = 'trigger' ORDER BY name";
+
+#[cfg(unix)]
+fn run_statement(binary: &str, db: &Path, home: &Path, sql: &str) {
+    let (ok, out) = run_raw_script(binary, db, home, sql);
+    assert!(ok, "`{sql}` failed:\n{out}");
+}
+
+/// `CREATE TRIGGER` that exists only in the WAL tail is recovered, including a
+/// `WHEN` subquery, `UPDATE OF` columns and an `INSTEAD OF` view trigger.
+#[cfg(unix)]
+#[test]
+fn test_create_trigger_survives_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_create.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let session2 = format!(
+        "{CREATE_TR}\
+         CREATE TRIGGER tru AFTER UPDATE OF a ON t WHEN (SELECT count(*) FROM lg) > 0 \
+         BEGIN INSERT INTO lg VALUES(new.a); END;\n\
+         CREATE TRIGGER trv INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(new.a + 100); END;\n"
+    );
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, &session2) else {
+        return;
+    };
+
+    let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+    assert_eq!(triggers.len(), 3, "got: {triggers:?}");
+    assert!(triggers[0].starts_with("tr|t|CREATE TRIGGER tr AFTER INSERT ON t"), "{triggers:?}");
+
+    let lg = "SELECT x FROM lg ORDER BY rowid";
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(7);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7"], "fires exactly once");
+    run_statement(bin, &db_path, home.path(), "UPDATE t SET a = 8 WHERE a = 7;\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7", "8"]);
+    run_statement(bin, &db_path, home.path(), "INSERT INTO v VALUES(1);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), lg), ["7", "8", "101"]);
+}
+
+/// `DROP TRIGGER` that exists only in the WAL tail stays dropped.
+#[cfg(unix)]
+#[test]
+fn test_drop_trigger_survives_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_drop.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\n");
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, "DROP TRIGGER tr;\n") else {
+        return;
+    };
+
+    assert!(query_column(bin, &db_path, home.path(), TRIGGER_ROWS).is_empty());
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(2);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), "SELECT x FROM lg"), ["1"]);
+}
+
+/// A committed `ALTER TABLE ... RENAME TO` in the WAL tail keeps the renamed
+/// table's triggers (in firing order) and the rewritten bodies of triggers on
+/// other tables. Row writes made by triggers before the crash appear once.
+#[cfg(unix)]
+#[test]
+fn test_rename_table_keeps_triggers_across_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    let session1 = format!(
+        "{TRIGGER_TABLES}CREATE TABLE src(x INT);\n{CREATE_TR}\
+         CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(-new.a); END;\n\
+         CREATE TRIGGER fwd AFTER INSERT ON src BEGIN INSERT INTO t VALUES(new.x); END;\n\
+         INSERT INTO t VALUES(1);\nINSERT INTO src VALUES(2);\n"
+    );
+    let rename = "ALTER TABLE t RENAME TO u;\nINSERT INTO u VALUES(3);\n";
+
+    for (name, session2) in
+        [("auto", rename.to_string()), ("txn", format!("BEGIN;\n{rename}COMMIT;\n"))]
+    {
+        let db_path = home.path().join(format!("trg_rename_{name}.vbsql"));
+        // The live definitions, as printed by the crashing session itself.
+        let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+        run_script(bin, &db_path, home.path(), &session1);
+        let Some(orig_perms) = inject_checkpoint_failure(&checkpoint_dir) else {
+            return;
+        };
+        let live =
+            run_script_output(bin, &db_path, home.path(), &format!("{session2}{TRIGGER_ROWS};\n"));
+        fs::set_permissions(&checkpoint_dir, orig_perms).unwrap();
+        assert!(!live.status.success(), "session 2 must fail its checkpoint");
+        assert!(wal_path.exists());
+        let live = String::from_utf8_lossy(&live.stdout).to_string();
+
+        let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+        assert_eq!(triggers.len(), 3, "{name}: {triggers:?}");
+        assert!(triggers[0].starts_with("fwd|src|") && triggers[0].contains("INTO \"u\""));
+        assert!(triggers[1].starts_with("tr|u|"), "{name}: {triggers:?}");
+        assert!(triggers[2].starts_with("tr2|u|"), "{name}: {triggers:?}");
+        for row in &triggers {
+            let sql = row.splitn(3, '|').nth(2).unwrap();
+            assert!(live.contains(sql), "{name}: live definition differs from `{sql}`:\n{live}");
+        }
+
+        let lg = "SELECT x FROM lg ORDER BY rowid";
+        let mut before = query_column(bin, &db_path, home.path(), lg);
+        assert_eq!(before.len(), 6, "{name}: committed side effects appear once: {before:?}");
+        // Same firing order as before the crash.
+        let pair = before[4..].to_vec();
+        run_statement(bin, &db_path, home.path(), "INSERT INTO src VALUES(4);\n");
+        before.extend(pair.iter().map(|v| v.replace('3', "4")));
+        assert_eq!(query_column(bin, &db_path, home.path(), lg), before, "{name}");
+        let ids = query_column(bin, &db_path, home.path(), "SELECT a FROM u ORDER BY a");
+        assert_eq!(ids, ["1", "2", "3", "4"], "{name}");
+    }
+}
+
+/// The table image and its triggers must both refer to main.u when a TEMP u
+/// shadows the destination during a schema-qualified rename.
+#[cfg(unix)]
+#[test]
+fn test_rename_with_temp_shadow_recovers_main_rows_and_trigger() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("trg_rename_shadowed.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\n");
+    let rename = "CREATE TEMP TABLE u(x INT);\nINSERT INTO u VALUES(99);\n\
+                  ALTER TABLE main.t RENAME TO u;\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, rename) else {
+        return;
+    };
+
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT a FROM main.u"), ["1"]);
+    run_statement(bin, &db, home.path(), "INSERT INTO main.u VALUES(2);\n");
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT x FROM lg ORDER BY x"), ["1", "2"]);
+}
+
+/// `ALTER TABLE ... RENAME COLUMN` rewrites trigger bodies; that rewrite must
+/// survive too.
+#[cfg(unix)]
+#[test]
+fn test_rename_column_rewrites_triggers_across_crash_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_rename_column.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}");
+    let session2 = "ALTER TABLE t RENAME COLUMN a TO b;\n";
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, session2) else {
+        return;
+    };
+
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(5);\n");
+    assert_eq!(query_column(bin, &db_path, home.path(), "SELECT x FROM lg"), ["5"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn renamed_quoted_column_in_trigger_subquery_survives_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    let setup = "CREATE TABLE t(a INT);\nCREATE TABLE lg(x INT);\n\
+        CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new.a)=7 \
+        BEGIN INSERT INTO lg VALUES(new.a); END;\n";
+    let rename = "ALTER TABLE t RENAME COLUMN a TO \"rate(%)\";\nINSERT INTO t VALUES(7);\n";
+    for name in ["checkpoint", "wal"] {
+        let db = home.path().join(format!("{name}.vbsql"));
+        if name == "wal" {
+            if crash_after(bin, &db, home.path(), setup, rename).is_none() {
+                return;
+            }
+        } else {
+            run_statement(bin, &db, home.path(), &format!("{setup}{rename}"));
+        }
+        run_statement(bin, &db, home.path(), "INSERT INTO t VALUES(0),(7);\n");
+        assert_eq!(query_column(bin, &db, home.path(), "SELECT x FROM lg"), ["7", "7"], "{name}");
+    }
+}
+
+/// Trigger DDL undone by ROLLBACK / ROLLBACK TO stays undone after recovery,
+/// and TEMP triggers stay session-local.
+#[cfg(unix)]
+#[test]
+fn test_rolled_back_and_temp_trigger_changes_are_not_replayed() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("trg_rollback.vbsql");
+    let bin = vibesql_binary();
+
+    let session1 = format!("{TRIGGER_TABLES}{CREATE_TR}");
+    let session2 = "BEGIN;\nDROP TRIGGER tr;\n\
+                    CREATE TRIGGER gone AFTER INSERT ON t BEGIN SELECT 1; END;\nROLLBACK;\n\
+                    BEGIN;\nSAVEPOINT s;\nDROP TRIGGER tr;\n\
+                    CREATE TRIGGER gone2 AFTER INSERT ON t BEGIN SELECT 1; END;\n\
+                    ALTER TABLE t RENAME TO u;\nROLLBACK TO s;\nCOMMIT;\n\
+                    CREATE TEMP TRIGGER tmp AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(0); END;\n\
+                    INSERT INTO t VALUES(1);\n";
+    let Some(()) = crash_after(bin, &db_path, home.path(), &session1, session2) else {
+        return;
+    };
+
+    let triggers = query_column(bin, &db_path, home.path(), TRIGGER_ROWS);
+    assert_eq!(triggers.len(), 1, "got: {triggers:?}");
+    assert!(triggers[0].starts_with("tr|t|"), "got: {triggers:?}");
+    let temp = "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'";
+    assert!(query_column(bin, &db_path, home.path(), temp).is_empty());
+
+    run_statement(bin, &db_path, home.path(), "INSERT INTO t VALUES(2);\n");
+    let lg = query_column(bin, &db_path, home.path(), "SELECT x FROM lg ORDER BY x");
+    // 0 and 1 are the crashed session's writes; the temp trigger fires no more.
+    assert_eq!(lg, ["0", "1", "2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_temp_rename_does_not_upgrade_main_trigger_wal() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("temp_rename.vbsql");
+    let bin = vibesql_binary();
+    // Checkpoint the trigger, then start a fresh v8 WAL as an older binary would.
+    run_statement(bin, &db, home.path(), &format!("{TRIGGER_TABLES}{CREATE_TR}"));
+    let (wal, _) = wal_paths(&db);
+    fs::remove_file(&wal).unwrap();
+    run_statement(
+        bin,
+        &db,
+        home.path(),
+        "CREATE TEMP TABLE tmp(a INTEGER);\nALTER TABLE temp.tmp RENAME TO t;\n",
+    );
+    assert_eq!(fs::read(wal).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(query_column(bin, &db, home.path(), TRIGGER_ROWS).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_session_target_triggers_stay_out_of_main_wal() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("session_targets.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let tail = "CREATE TEMP VIEW v AS SELECT a FROM t;\n\
+                CREATE TRIGGER tv INSTEAD OF INSERT ON v BEGIN INSERT INTO lg VALUES(42); END;\n\
+                ATTACH ':memory:' AS aux;\nCREATE TABLE aux.q(a INT);\n\
+                CREATE TRIGGER tq AFTER INSERT ON aux.q BEGIN SELECT 1; END;\n\
+                INSERT INTO lg SELECT count(*) FROM aux.sqlite_master \
+                WHERE type = 'trigger' AND name = 'tq';\n\
+                INSERT INTO v VALUES(7);\n\
+                INSERT INTO t VALUES(7);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    assert_eq!(fs::read(wal_paths(&db).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT a FROM t"), ["7"]);
+    // Verify the attached trigger existed in its own schema and the TEMP
+    // trigger actually fired before the crash. Neither should become main.
+    assert_eq!(query_column(bin, &db, home.path(), "SELECT x FROM lg ORDER BY x"), ["1", "42"]);
+    assert!(query_column(bin, &db, home.path(), TRIGGER_ROWS).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_alter_trigger_state_survives_replay_and_checkpoint() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = vibesql_binary();
+    for (name, change, table) in [
+        ("disable", "ALTER TRIGGER tr DISABLE;", "t"),
+        ("rename", "ALTER TRIGGER tr DISABLE;\nALTER TABLE t RENAME TO u;", "u"),
+    ] {
+        let db = home.path().join(format!("{name}.vbsql"));
+        let setup = format!("{TRIGGER_TABLES}{CREATE_TR}");
+        let Some(()) = crash_after(bin, &db, home.path(), &setup, &format!("{change}\n")) else {
+            return;
+        };
+        let lg = "SELECT x FROM lg ORDER BY x";
+        // First reopen replays the WAL, second reads the resulting checkpoint.
+        for value in [1, 2] {
+            run_statement(
+                bin,
+                &db,
+                home.path(),
+                &format!("INSERT INTO {table} VALUES({value});\n"),
+            );
+        }
+        assert!(query_column(bin, &db, home.path(), lg).is_empty(), "{name}");
+        let Some(()) =
+            crash_after(bin, &db, home.path(), "SELECT 1;\n", "ALTER TRIGGER tr ENABLE;\n")
+        else {
+            return;
+        };
+        run_statement(bin, &db, home.path(), &format!("INSERT INTO {table} VALUES(3);\n"));
+        assert_eq!(query_column(bin, &db, home.path(), lg), ["3"]);
+    }
+}
+
+/// A `WHEN` subquery whose meaning depends on text the SQL formatter drops
+/// (`NULLS LAST`, parentheses) still fires after WAL replay and checkpoint.
+#[cfg(unix)]
+#[test]
+fn test_trigger_when_subquery_fires_identically_after_recovery() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("when.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE TABLE r(x);\nINSERT INTO r VALUES(NULL),(7);\n");
+    let tail = "CREATE TRIGGER nl AFTER INSERT ON t \
+                WHEN (SELECT x FROM r ORDER BY x NULLS LAST LIMIT 1)=7 \
+                BEGIN INSERT INTO lg VALUES(new.a); END;\n\
+                CREATE TRIGGER pa AFTER INSERT ON t WHEN (SELECT 1 | (2 & 0))=1 \
+                BEGIN INSERT INTO lg VALUES(new.a + 100); END;\n\
+                INSERT INTO t VALUES(1);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    // The first reopen replays the WAL, the second reads its checkpoint.
+    for value in [2, 3] {
+        run_statement(bin, &db, home.path(), &format!("INSERT INTO t VALUES({value});\n"));
+    }
+    assert_eq!(
+        query_column(bin, &db, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "2", "3", "101", "102", "103"]
+    );
+}
+
+/// A TEMP table shadows a main view for an unqualified `ON`: the DDL is
+/// refused and nothing reaches the main catalog or the WAL.
+#[cfg(unix)]
+#[test]
+fn test_temp_table_shadowing_main_view_rejects_instead_of_trigger() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("shadow.vbsql");
+    let bin = vibesql_binary();
+    let setup = format!("{TRIGGER_TABLES}CREATE VIEW v AS SELECT a FROM t;\n");
+    let tail = "CREATE TEMP TABLE v(a INTEGER);\n\
+                CREATE TRIGGER tv INSTEAD OF INSERT ON v BEGIN INSERT INTO lg VALUES(42); END;\n\
+                INSERT INTO t VALUES(7);\n";
+    let Some(()) = crash_after(bin, &db, home.path(), &setup, tail) else {
+        return;
+    };
+    assert_eq!(fs::read(wal_paths(&db).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert!(query_column(bin, &db, home.path(), TRIGGER_ROWS).is_empty());
+}
+
+/// Only a database holding a disabled trigger is stamped with the newer binary
+/// format, so older binaries report a forward version rather than corruption.
+#[test]
+fn test_binary_format_version_depends_on_disabled_triggers() {
+    use vibesql_storage::persistence::binary::format::{BASE_VERSION, VERSION};
+
+    let mut db = Database::new();
+    db.create_table(simple_schema("t")).unwrap();
+    let mut trigger = vibesql_catalog::TriggerDefinition::new(
+        "tr".to_string(),
+        vibesql_ast::TriggerTiming::After,
+        vibesql_ast::TriggerEvent::Insert,
+        "t".to_string(),
+        vibesql_ast::TriggerGranularity::Row,
+        None,
+        vibesql_ast::TriggerAction::RawSql("BEGIN SELECT 1; END".to_string()),
+    );
+    db.catalog.create_trigger(trigger.clone()).unwrap();
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], BASE_VERSION);
+    trigger.disable();
+    db.catalog.update_trigger(trigger).unwrap();
+    assert_eq!(db.to_uncompressed_bytes().unwrap()[5], VERSION);
+
+    use vibesql_storage::persistence::binary::{
+        read_catalog_v, read_header, write_catalog, write_data, write_header,
+    };
+    let mut bytes = Vec::new();
+    write_header(&mut bytes).unwrap();
+    write_catalog(&mut bytes, &db).unwrap();
+    write_data(&mut bytes, &db).unwrap();
+    let mut reader = &bytes[..];
+    let version = read_header(&mut reader).unwrap();
+    assert_eq!(version, VERSION);
+    assert!(
+        !read_catalog_v(&mut reader, version).unwrap().catalog.get_trigger("tr").unwrap().enabled
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn downgrade_refuses_an_active_predicate_the_old_writer_would_break() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("source.vbsql");
+    let bin = vibesql_binary();
+    run_statement(
+        bin,
+        &db,
+        home.path(),
+        "CREATE TABLE t(\"rate(%)\" INT);\n\
+        CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new.\"rate(%)\")=7 BEGIN SELECT 1; END;\n",
+    );
+    let destination = home.path().join("copies");
+    fs::create_dir(&destination).unwrap();
+    let result =
+        Command::new(bin).arg("downgrade-wal").arg(&db).arg(&destination).output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("v21 checkpoint writer cannot preserve")
+    );
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires VIBESQL_V8_BINARY built before #6914 (run by the wal-downgrade CI job)"]
+fn downgrade_compacts_a_v9_tail_and_disabled_checkpoint_for_v8() {
+    let old = std::env::var("VIBESQL_V8_BINARY").expect("set VIBESQL_V8_BINARY to the v8 CLI");
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("source.vbsql");
+    let bin = vibesql_binary();
+    let setup =
+        format!("{TRIGGER_TABLES}{CREATE_TR}INSERT INTO t VALUES(1);\nALTER TRIGGER tr DISABLE;\n");
+    let tail =
+        "CREATE TRIGGER live AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(new.a+100); END;\n\
+                INSERT INTO t VALUES(2);\nBEGIN;\nINSERT INTO t VALUES(99);\n";
+    crash_after(bin, &db, home.path(), &setup, tail)
+        .expect("run as an unprivileged user so the checkpoint failure can be injected");
+    let wal = wal_paths(&db).0;
+    let v9 = fs::read(&wal).unwrap();
+    assert_eq!(v9[4..8], 9u32.to_le_bytes());
+    assert!(v9.len() > 32);
+
+    // Establish that the supplied reader really needs the downgrade.
+    let before = run_script_output(&old, &db, home.path(), "");
+    let stderr = String::from_utf8_lossy(&before.stderr);
+    assert!(!before.status.success(), "the v8 CLI unexpectedly opened the source");
+    assert!(stderr.contains("format v22; this binary supports up to v21"), "{stderr}");
+
+    let destination = home.path().join("copies");
+    fs::create_dir(&destination).unwrap();
+    let mut cmd = Command::new(bin);
+    cmd.arg("downgrade-wal").arg(&db).arg(&destination).env("HOME", home.path());
+    let refusal = cmd.output().unwrap();
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("cannot persist disabled triggers"));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+
+    let success = cmd.arg("--archive-disabled-triggers").output().unwrap();
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let path = String::from_utf8(success.stdout).unwrap();
+    let copy = Path::new(path.trim());
+    assert_eq!(fs::read(copy).unwrap()[5], 21);
+    assert_eq!(fs::read(wal_paths(copy).0).unwrap()[4..8], 8u32.to_le_bytes());
+    assert_eq!(fs::read(&wal).unwrap(), v9);
+    assert_eq!(query_column(&old, copy, home.path(), "SELECT a FROM t ORDER BY a"), ["1", "2"]);
+    run_statement(&old, copy, home.path(), "INSERT INTO t VALUES(3);\n");
+    assert_eq!(
+        query_column(bin, copy, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "102", "103"]
+    );
+    let archive = fs::read_to_string(copy.with_file_name("disabled-triggers.sql")).unwrap();
+    run_statement(bin, copy, home.path(), &archive);
+    run_statement(bin, copy, home.path(), "INSERT INTO t VALUES(4);\n");
+    run_statement(bin, copy, home.path(), "ALTER TRIGGER tr ENABLE;\nINSERT INTO t VALUES(5);\n");
+    assert_eq!(
+        query_column(bin, copy, home.path(), "SELECT x FROM lg ORDER BY x"),
+        ["1", "5", "102", "103", "104", "105"]
+    );
+}
+
+/// Opening an existing v8 WAL and appending ordinary writes keeps it readable
+/// by the v8 binary. The first trigger batch promotes it to v9 without losing
+/// the old tail, and later appends reach the replacement WAL.
+#[test]
+fn test_v8_wal_replays_and_accepts_trigger_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v8.vbsql");
+    let (wal_path, checkpoint_dir) = wal_paths(&db_path);
+    {
+        let mut db = Database::new();
+        let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+        db.enable_persistence(engine);
+        db.create_table(simple_schema("old")).unwrap();
+        db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(1)])).unwrap();
+        db.sync_persistence().unwrap();
+    }
+    let original = fs::read(&wal_path).unwrap();
+    assert_eq!(original[4..8], 8u32.to_le_bytes(), "new WALs start at v8");
+
+    let manager = RecoveryManager::new(&checkpoint_dir).with_wal(&wal_path);
+    let (mut db, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&db, "old"), [1]);
+
+    let engine = PersistenceEngine::new(&wal_path, PersistenceConfig::default()).unwrap();
+    db.enable_persistence(engine);
+    db.sync_persistence().unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap(), original, "opening a v8 WAL leaves it untouched");
+
+    db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(2)])).unwrap();
+    db.sync_persistence().unwrap();
+    let v8_tail = fs::read(&wal_path).unwrap();
+    assert!(v8_tail.starts_with(&original), "ordinary appends leave the v8 header intact");
+    let (ordinary_recovery, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&ordinary_recovery, "old"), [1, 2]);
+
+    let trigger = vibesql_catalog::TriggerDefinition::new(
+        "tr".to_string(),
+        vibesql_ast::TriggerTiming::After,
+        vibesql_ast::TriggerEvent::Insert,
+        "old".to_string(),
+        vibesql_ast::TriggerGranularity::Row,
+        None,
+        vibesql_ast::TriggerAction::RawSql("BEGIN SELECT 1; END".to_string()),
+    );
+    db.put_trigger(trigger.clone()).unwrap();
+    db.sync_persistence().unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap()[4..8], 9u32.to_le_bytes());
+
+    db.insert_row("old", Row::from_vec(vec![SqlValue::Integer(3)])).unwrap();
+    db.sync_persistence().unwrap();
+    drop(db);
+
+    let (recovered, _) = manager.recover().unwrap();
+    assert_eq!(recovered_ids(&recovered, "old"), [1, 2, 3]);
+    assert_eq!(recovered.catalog.get_trigger("tr"), Some(&trigger));
+}
+
+// ----------------------------------------------------------------------------
 // Partial indexes on plain columns across a clean checkpoint reopen (#6915)
 // ----------------------------------------------------------------------------
 

@@ -38,6 +38,16 @@ impl TriggerExecutor {
         stmt: &CreateTriggerStmt,
         original_sql: Option<&str>,
     ) -> Result<String, ExecutorError> {
+        Self::create_trigger_with_state(db, stmt, original_sql, true)
+    }
+
+    /// Import a stored trigger with its recovered firing state.
+    pub fn create_trigger_with_state(
+        db: &mut Database,
+        stmt: &CreateTriggerStmt,
+        original_sql: Option<&str>,
+        enabled: bool,
+    ) -> Result<String, ExecutorError> {
         // A schema qualifier must name `main`, `temp`, or an existing
         // (e.g. ATTACHed — #6310) schema. The parser defers this check to
         // execution because only the catalog knows the attached databases;
@@ -75,9 +85,11 @@ impl TriggerExecutor {
         // Look up the target as written, before normalizing ON main.t or
         // ON temp.t for the catalog's bare tbl_name and DML lookups.
         let target = db.catalog.resolve_relation(&stmt.table_name, scope);
+        // With no qualifier on the trigger, it belongs to the schema of the
+        // target it resolves to, including TEMP views and ATTACHed tables.
         let effective_schema = owner.or_else(|| {
             let schema = target?.schema();
-            (on_main || schema.eq_ignore_ascii_case(TEMP_SCHEMA)).then_some(schema)
+            (on_main || !schema.eq_ignore_ascii_case(DEFAULT_SCHEMA)).then_some(schema)
         });
 
         // `CREATE TRIGGER IF NOT EXISTS <name>` is a no-op success when a
@@ -134,8 +146,13 @@ impl TriggerExecutor {
         let temp_trigger = effective_schema.is_some_and(|s| s.eq_ignore_ascii_case(TEMP_SCHEMA));
         let view_target = matches!(target, ResolvedRelation::View(_));
         // A TEMP view trigger keeps the resolved schema separately from its
-        // bare tbl_name. Attached table triggers retain their qualified name.
-        let table_name = if on_main || (temp_trigger && (view_target || on_temp)) {
+        // bare tbl_name. A qualifier naming the trigger's own schema is
+        // redundant (firing and renames match bare names within it); only a
+        // trigger targeting a different schema retains the qualified name.
+        let own_qualifier = qualifier
+            .zip(effective_schema)
+            .is_some_and(|(q, schema)| q.eq_ignore_ascii_case(schema));
+        let table_name = if on_main || own_qualifier || (temp_trigger && (view_target || on_temp)) {
             bare
         } else {
             &stmt.table_name
@@ -155,9 +172,17 @@ impl TriggerExecutor {
             _ => {}
         }
 
+        if scope.is_some_and(|schema| !schema.eq_ignore_ascii_case(target.schema())) {
+            return Err(ExecutorError::Other(format!(
+                "trigger {} cannot reference objects in database {}",
+                stmt.trigger_name,
+                target.schema()
+            )));
+        }
+
         let target_schema =
             (temp_trigger && (view_target || on_main)).then(|| target.schema().to_owned());
-        let trigger = TriggerDefinition::new(
+        let mut trigger = TriggerDefinition::new(
             stmt.trigger_name.clone(),
             stmt.timing.clone(),
             stmt.event.clone(),
@@ -170,8 +195,10 @@ impl TriggerExecutor {
         .with_target_schema(target_schema)
         .with_sql_definition(original_sql.map(str::to_string));
 
-        // Store in catalog
-        db.catalog.create_trigger(trigger)?;
+        trigger.enabled = enabled;
+
+        // Store in catalog, and log it for crash recovery (#6914).
+        db.put_trigger(trigger)?;
 
         Ok(format!("Trigger '{}' created successfully", stmt.trigger_name))
     }
@@ -188,19 +215,18 @@ impl TriggerExecutor {
             .ok_or_else(|| ExecutorError::TriggerNotFound(stmt.trigger_name.clone()))?
             .clone();
 
-        // Apply the action
-        match stmt.action {
+        let state = match stmt.action {
             AlterTriggerAction::Enable => {
                 trigger.enable();
-                db.catalog.update_trigger(trigger)?;
-                Ok(format!("Trigger '{}' enabled successfully", stmt.trigger_name))
+                "enabled"
             }
             AlterTriggerAction::Disable => {
                 trigger.disable();
-                db.catalog.update_trigger(trigger)?;
-                Ok(format!("Trigger '{}' disabled successfully", stmt.trigger_name))
+                "disabled"
             }
-        }
+        };
+        db.put_trigger(trigger)?;
+        Ok(format!("Trigger '{}' {state} successfully", stmt.trigger_name))
     }
 
     /// Execute a DROP TRIGGER statement
@@ -232,21 +258,26 @@ impl TriggerExecutor {
                 return Err(ExecutorError::TriggerNotFound(qualified_display));
             }
             db.catalog.drop_trigger_in_schema(&stmt.trigger_name, Some(schema))?;
+            db.emit_wal_drop_trigger(Some(schema), &stmt.trigger_name);
             return Ok(format!("Trigger '{}' dropped successfully", qualified_display));
         }
 
-        // Check if trigger exists
-        if db.catalog.get_trigger(&stmt.trigger_name).is_none() {
+        // Resolve which schema's trigger the unqualified name denotes (temp,
+        // then main, then attached), so exactly that one is dropped and logged.
+        let Some((name, schema)) =
+            db.catalog.get_trigger(&stmt.trigger_name).map(|t| (t.name.clone(), t.schema.clone()))
+        else {
             // `DROP TRIGGER IF EXISTS` on a missing trigger is a no-op
             // (SQLite / SQL:2008 semantics); a bare DROP TRIGGER still errors.
             if stmt.if_exists {
                 return Ok(format!("Trigger '{}' does not exist, skipping", stmt.trigger_name));
             }
             return Err(ExecutorError::TriggerNotFound(stmt.trigger_name.clone()));
-        }
+        };
 
-        // Remove from catalog
-        db.catalog.drop_trigger(&stmt.trigger_name)?;
+        // Remove from catalog, and log the drop for crash recovery (#6914).
+        db.catalog.drop_trigger_in_schema(&name, schema.as_deref())?;
+        db.emit_wal_drop_trigger(schema.as_deref(), &name);
 
         // Note: CASCADE is not yet implemented
         // When CASCADE is implemented, we would need to also drop any

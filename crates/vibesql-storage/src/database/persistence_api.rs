@@ -5,11 +5,14 @@
 // This module provides WAL (Write-Ahead Log) persistence methods for the
 // Database struct. Enables durable storage through async persistence.
 
+use vibesql_catalog::TriggerDefinition;
+
 use super::{
     indexes::{IndexData, IndexMetadata},
     Database,
 };
 use crate::{
+    persistence::binary::catalog::encode_trigger_image,
     wal::{PersistenceEngine, WalIndexDefinition, WalIndexOwner, WalOp},
     StorageError,
 };
@@ -224,7 +227,7 @@ impl Database {
         self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
     }
 
-    /// Lower the size limit on ALTER table images, so tests can reach the
+    /// Lower the size limit on table and trigger images, so tests can reach the
     /// "image too large to log" paths without a 4 GiB table.
     #[doc(hidden)]
     pub fn set_wal_image_size_limit_for_testing(&mut self, bytes: usize) {
@@ -399,6 +402,94 @@ impl Database {
             });
         }
         images
+    }
+
+    /// Whether triggers in `schema` are session-scoped (temp, or an ATTACHed
+    /// database, #6310) and so never written to a checkpoint or the WAL.
+    pub(crate) fn is_session_trigger_schema(&self, schema: Option<&str>) -> bool {
+        schema.is_some_and(|s| {
+            s.eq_ignore_ascii_case(vibesql_catalog::TEMP_SCHEMA)
+                || self.catalog.is_attached_schema(s)
+        })
+    }
+
+    /// The `PutTrigger` op for `trigger`, or `None` when it is not logged.
+    /// Errors when the definition could not be read back by recovery.
+    fn build_wal_put_trigger(
+        &self,
+        trigger: &TriggerDefinition,
+    ) -> Result<Option<WalOp>, StorageError> {
+        if !self.persistence_enabled() || self.is_session_trigger_schema(trigger.schema.as_deref())
+        {
+            return Ok(None);
+        }
+        let definition_data = encode_trigger_image(trigger)?;
+        let op = WalOp::PutTrigger { definition_data };
+        wal_op_fits(&op, self.wal_image_size_limit)?;
+        Ok(Some(op))
+    }
+
+    /// Store a new or changed trigger and emit its validated image. Updating
+    /// in place preserves the firing order of existing triggers.
+    pub fn put_trigger(&mut self, trigger: TriggerDefinition) -> Result<(), StorageError> {
+        let op = self.build_wal_put_trigger(&trigger)?;
+        if self.catalog.trigger_exists_in_schema(&trigger.name, trigger.schema.as_deref()) {
+            self.catalog.update_trigger(trigger)
+        } else {
+            self.catalog.create_trigger(trigger)
+        }
+        .map_err(|e| StorageError::CatalogError(e.to_string()))?;
+        if let Some(op) = op {
+            self.emit_wal_op(op);
+        }
+        Ok(())
+    }
+
+    /// Log the drop of a trigger (WAL format v9, #6914).
+    pub fn emit_wal_drop_trigger(&self, schema: Option<&str>, name: &str) {
+        if !self.is_session_trigger_schema(schema) {
+            self.emit_wal_op(WalOp::DropTrigger {
+                schema: schema.map(str::to_string),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    /// The persistent trigger definitions in creation order, to hand to
+    /// [`Database::emit_wal_trigger_changes`] after an `ALTER TABLE`. Empty
+    /// without persistence.
+    pub fn wal_trigger_snapshot(&self) -> Vec<TriggerDefinition> {
+        if !self.persistence_enabled() {
+            return Vec::new();
+        }
+        let mut triggers: Vec<TriggerDefinition> = self
+            .catalog
+            .iter_triggers()
+            .filter(|t| !self.is_session_trigger_schema(t.schema.as_deref()))
+            .cloned()
+            .collect();
+        triggers.sort_by_key(|t| {
+            let schema = t.schema.as_deref().unwrap_or(vibesql_catalog::DEFAULT_SCHEMA);
+            self.catalog.creation_seq(schema, &t.name).unwrap_or(u64::MAX)
+        });
+        triggers
+    }
+
+    /// Log every persistent trigger that differs from the `before` snapshot.
+    ///
+    /// Preserve creation order so replay keeps the relative firing order.
+    pub fn emit_wal_trigger_changes(
+        &self,
+        before: &[TriggerDefinition],
+    ) -> Result<(), StorageError> {
+        for trigger in self.wal_trigger_snapshot() {
+            if !before.contains(&trigger) {
+                if let Some(op) = self.build_wal_put_trigger(&trigger)? {
+                    self.emit_wal_op(op);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Emit a WAL create index entry for persistence

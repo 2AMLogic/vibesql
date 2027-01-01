@@ -26,11 +26,12 @@
 // - Count-based: flush every M entries (default 1000)
 // - Whichever threshold is reached first triggers a flush
 //
-// A batch flush hands bytes to the OS only (no fsync): it survives a process
-// crash but not a power loss / kernel crash. Storage-level sync
-// (`File::sync_data`) happens only at durability barriers — an explicit
+// An ordinary batch flush hands bytes to the OS only (no fsync): it survives
+// a process crash but not a power loss / kernel crash. Storage-level sync
+// (`File::sync_data`) normally happens at durability barriers — an explicit
 // `PersistenceEngine::sync` (used by checkpoints and by sync-on-commit
-// transactions) and shutdown — so Lazy batching never pays for fsync (#6774).
+// transactions) and shutdown. The first v9 batch is synced along with its
+// replacement WAL header before publication.
 //
 // ## WASM Compatibility
 //
@@ -171,7 +172,7 @@ pub enum WalMessage {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::{
-        fs::{self, File, OpenOptions},
+        fs::{File, OpenOptions},
         io::{self, BufWriter},
         path::{Path, PathBuf},
         sync::{
@@ -187,7 +188,7 @@ mod native {
     use super::*;
     use crate::wal::{
         durable_fs::{self, FailPoint},
-        format::WAL_HEADER_SIZE,
+        format::{WAL_BASE_WRITE_VERSION, WAL_TRIGGER_VERSION, WAL_VERSION},
         truncate::{self, TruncateResult, WalReplacement},
         writer::{WalSink, WalWriter},
     };
@@ -434,20 +435,12 @@ mod native {
             let start_lsn =
                 start_lsn.max(tail_repair.last_lsn.map_or(1, |lsn| lsn.saturating_add(1)));
 
-            // Does a valid (header-bearing) WAL already exist? If so we must NOT
-            // write a fresh header on top of it.
-            let has_header =
-                fs::metadata(&path).map(|m| m.len() >= WAL_HEADER_SIZE as u64).unwrap_or(false);
-
-            // An existing WAL written by an older binary must be rewritten at
-            // the current format version before we append to it: the reader
-            // decodes every entry with the file header's version, so a
-            // current-layout entry appended under an old header would lose any
-            // version-gated trailer (e.g. a v6 `CreateIndex` definition, issue
-            // #6741). Atomic (temp + rename); a no-op for a current-version WAL.
-            if has_header {
-                crate::wal::truncate::upgrade_wal_to_current_version(&path)?;
-            }
+            // Upgrade pre-v8 layouts before appending current DML and index
+            // entries: readers use the header version to decode their fields.
+            // v8 and v9 encode those entries identically, so the first trigger
+            // batch is the only one that needs to promote a v8 WAL.
+            let existing_version = truncate::upgrade_wal_to_version(&path, WAL_BASE_WRITE_VERSION)?
+                .map(|(_, version)| version);
 
             let file = OpenOptions::new()
                 .create(true)
@@ -461,7 +454,7 @@ mod native {
             // 0-byte (or header-less) WAL left behind by an earlier open that
             // crashed before its first barrier may never have had its
             // directory entry synced.
-            if !has_header {
+            if existing_version.is_none() {
                 durable_fs::sync_dir(&durable_fs::parent_dir(&path))?;
             }
 
@@ -475,7 +468,7 @@ mod native {
                 BufWriter::new(file),
                 config,
                 start_lsn,
-                !has_header,
+                existing_version,
                 Some(FileTarget { path, reopen }),
             )?;
             if tail_repair.repaired() {
@@ -486,9 +479,9 @@ mod native {
 
         /// Create a new persistence engine with a custom writer.
         ///
-        /// Writes a fresh WAL header and starts LSN numbering at 1. The sink's
-        /// [`WalSink`] implementation defines what [`PersistenceEngine::sync`]
-        /// guarantees; in-memory sinks report
+        /// Writes a fresh WAL header at the latest version and starts LSN
+        /// numbering at 1. The sink's [`WalSink`] implementation defines what
+        /// [`PersistenceEngine::sync`] guarantees. In-memory sinks report
         /// [`PersistenceEngine::provides_durable_sync`] as `false`. A custom
         /// writer has no pathname, so [`PersistenceEngine::truncate_wal`] is
         /// unsupported.
@@ -496,30 +489,31 @@ mod native {
             writer: W,
             config: PersistenceConfig,
         ) -> Result<Self, StorageError> {
-            Self::spawn(writer, config, 1, true, None)
+            Self::spawn(writer, config, 1, None, None)
         }
 
         /// Initialize the WAL writer (synchronously, so a failure reaches the
         /// caller) and start the background writer thread.
         ///
         /// * `start_lsn` — the first LSN this engine will assign.
-        /// * `write_header` — when `true`, write a fresh WAL header (new file); when `false`,
-        ///   append to an existing header-bearing WAL.
+        /// * `existing_version` — the format of an existing WAL, or `None` for a fresh WAL.
         fn spawn<W: WalSink + Send + 'static>(
             writer: W,
             config: PersistenceConfig,
             start_lsn: Lsn,
-            write_header: bool,
+            existing_version: Option<u32>,
             target: Option<FileTarget<W>>,
         ) -> Result<Self, StorageError> {
             let resume_lsn = start_lsn.max(1);
 
-            // For a brand-new WAL we write a header (`create`); for an existing
-            // header-bearing WAL we append without a second header (`open`).
-            let wal_writer = if write_header {
-                WalWriter::create(writer)?
+            // Custom sinks have no path to atomically replace, so they start
+            // at the latest version. File-backed WALs can start at v8.
+            let fresh_version = if target.is_some() { WAL_BASE_WRITE_VERSION } else { WAL_VERSION };
+            let wal_version = existing_version.unwrap_or(fresh_version);
+            let wal_writer = if existing_version.is_some() {
+                WalWriter::open_with_version(writer, resume_lsn, wal_version)?
             } else {
-                WalWriter::open(writer, resume_lsn)?
+                WalWriter::create_with_version(writer, wal_version)?
             };
             let durable_sync = wal_writer.provides_durable_sync();
 
@@ -667,12 +661,13 @@ mod native {
         }
 
         /// Write and flush every entry sent before this call to the OS and wait
-        /// for it, **without** a storage sync.
+        /// for it. An ordinary flush skips the storage sync. A format upgrade
+        /// syncs the replacement WAL before publishing it.
         ///
-        /// After `Ok(())` the entries are readable from the WAL file (and survive
-        /// a process crash) but are not power-loss durable. Used by checkpoints,
-        /// whose own fsynced checkpoint file makes the WAL sync redundant
-        /// (see [`PersistenceEngine::truncate_wal`]). Errors are reported like
+        /// After `Ok(())` the entries are readable from the WAL file and survive
+        /// a process crash. Checkpoints use this call because their own fsynced
+        /// checkpoint file makes the WAL sync redundant (see
+        /// [`PersistenceEngine::truncate_wal`]). Errors are reported like
         /// [`PersistenceEngine::sync`], including sticky earlier failures.
         pub fn flush_wait(&self) -> Result<(), StorageError> {
             let (notifier, waiter) = FlushNotifier::channel();
@@ -957,8 +952,8 @@ mod native {
             error
         }
 
-        /// Append and flush the queued batch (hand bytes to the OS). Does not
-        /// sync to stable storage.
+        /// Append and flush the queued batch. The first v9 batch is synced
+        /// as part of publishing the replacement WAL.
         fn write_batch(&mut self, kind: FlushKind) -> Result<(), StorageError> {
             if let Some(e) = &self.failed {
                 return Err(e.clone());
@@ -970,21 +965,12 @@ mod native {
             let entries_count = self.batch.len() as u64;
             let flush_start = Instant::now();
 
-            let mut result = Ok(());
-            for entry in std::mem::take(&mut self.batch) {
-                if let Err(e) = self.wal_writer.append(&entry) {
-                    result = Err(e);
-                    break;
-                }
-            }
-            // Any bytes reaching the sink need a later storage sync.
-            self.dirty = true;
-            if result.is_ok() {
-                result = self.wal_writer.flush();
-            }
-            if let Err(e) = result {
+            let mut batch = std::mem::take(&mut self.batch);
+            if let Err(e) = self.append_batch(&batch) {
                 return Err(self.poison(e));
             }
+            batch.clear();
+            self.batch = batch;
 
             let flush_duration = flush_start.elapsed();
             let mut stats = self.stats.lock();
@@ -997,6 +983,25 @@ mod native {
             }
             stats.record_flush_latency(flush_duration);
             Ok(())
+        }
+
+        fn append_batch(&mut self, batch: &[WalEntry]) -> Result<(), StorageError> {
+            if batch.iter().any(|entry| entry.op.write_version() > self.wal_writer.version()) {
+                let target = self.target.as_ref().expect("only file-backed WALs start below v9");
+                let path = target.path.clone();
+                self.wal_writer.flush()?;
+                truncate::append_first_trigger_batch(&path, batch)?;
+                let next_lsn = batch.last().expect("trigger batch is nonempty").lsn + 1;
+                self.reopen(&path, next_lsn, WAL_TRIGGER_VERSION)?;
+                self.pending_dir_sync = false;
+                return Ok(());
+            }
+
+            for entry in batch {
+                self.wal_writer.append(entry)?;
+            }
+            self.dirty = true;
+            self.wal_writer.flush()
         }
 
         /// Durability barrier: write and flush the queued batch, then sync the
@@ -1063,7 +1068,8 @@ mod native {
                     // `path` now names a new inode: stop writing to the old,
                     // unlinked one (#6801). The retained tail was fsynced in
                     // the replacement before the rename.
-                    self.reopen(&path)?;
+                    self.reopen(&path, self.wal_writer.next_lsn(), self.wal_writer.version())
+                        .map_err(|e| self.poison(e))?;
                     Ok(result)
                 }
                 Ok((result, WalReplacement::TruncatedInPlace)) => {
@@ -1086,7 +1092,8 @@ mod native {
                     // The rename happened but its directory fsync failed. The
                     // writer must still follow the new file; the directory
                     // sync is retried by the next barrier.
-                    self.reopen(&path)?;
+                    self.reopen(&path, self.wal_writer.next_lsn(), self.wal_writer.version())
+                        .map_err(|e| self.poison(e))?;
                     self.pending_dir_sync = true;
                     Err(e.error)
                 }
@@ -1094,14 +1101,12 @@ mod native {
             }
         }
 
-        /// Point the writer at the (replaced) WAL pathname, preserving LSN
-        /// state. A failure is terminal.
-        fn reopen(&mut self, path: &Path) -> Result<(), StorageError> {
-            let next_lsn = self.wal_writer.next_lsn();
+        /// Point the writer at the replaced WAL pathname and restore its LSN.
+        fn reopen(&mut self, path: &Path, next_lsn: Lsn, version: u32) -> Result<(), StorageError> {
             let reopened = match &self.target {
                 Some(target) => (target.reopen)(path).map_err(|e| {
                     StorageError::IoError(format!(
-                        "Failed to reopen WAL {} after truncation: {}",
+                        "Failed to reopen WAL {} after replacement: {}",
                         path.display(),
                         e
                     ))
@@ -1110,15 +1115,10 @@ mod native {
                     "WAL reopen requires a file-backed persistence engine".to_string(),
                 )),
             };
-            match reopened.and_then(|w| WalWriter::open(w, next_lsn)) {
-                Ok(writer) => {
-                    self.wal_writer = writer;
-                    // The replacement file was fsynced before it was renamed.
-                    self.dirty = false;
-                    Ok(())
-                }
-                Err(e) => Err(self.poison(e)),
-            }
+            self.wal_writer = WalWriter::open_with_version(reopened?, next_lsn, version)?;
+            // The replacement file was fsynced before it was renamed.
+            self.dirty = false;
+            Ok(())
         }
     }
 
@@ -2437,6 +2437,8 @@ mod live_truncation_tests {
         let result = f.db.truncate_persistence_wal(cut, Some(0)).unwrap().unwrap();
         assert_eq!(result.entries_removed, 2);
         assert_eq!(result.entries_kept, 1);
+        let wal = WalReader::open(BufReader::new(File::open(&f.wal_path).unwrap())).unwrap();
+        assert_eq!(wal.header().version, 8, "ordinary truncation must keep v8 compatibility");
 
         insert(&mut f.db, 3);
         f.db.sync_persistence().unwrap();
@@ -2580,6 +2582,42 @@ mod live_truncation_tests {
         assert!(engine.sync().is_err(), "unusable writer fails barriers");
         assert!(engine.send(insert_op(5)).is_err(), "unusable writer rejects new entries");
         assert!(engine.writer_error().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_trigger_upgrade_preserves_private_wal_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        f.db.sync_persistence().unwrap();
+        std::fs::set_permissions(&f.wal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A stale file from an interrupted rewrite must not dictate the new mode.
+        let stale = f.wal_path.with_extension("wal.tmp");
+        std::fs::write(&stale, []).unwrap();
+        std::fs::set_permissions(stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        f.db.emit_wal_drop_trigger(None, "first_v9_op");
+        f.db.sync_persistence().unwrap();
+        let mode = std::fs::metadata(&f.wal_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(recovered_ids(&f), [1]);
+    }
+
+    #[test]
+    fn test_failed_trigger_upgrade_keeps_v8_wal_intact() {
+        let mut f = fixture(PersistenceConfig::default());
+        insert(&mut f.db, 1);
+        f.db.sync_persistence().unwrap();
+        let before = std::fs::read(&f.wal_path).unwrap();
+        assert_eq!(before[4..8], 8u32.to_le_bytes());
+
+        arm_fail_point(FailPoint::Rename, &f.wal_path);
+        f.db.emit_wal_drop_trigger(None, "first_v9_op");
+        let err = f.db.sync_persistence().unwrap_err();
+        assert!(err.to_string().contains("injected Rename failure"), "{err}");
+        assert_eq!(std::fs::read(&f.wal_path).unwrap(), before);
+        assert_eq!(recovered_ids(&f), [1]);
     }
 
     /// A checkpoint-publication failure must not truncate the WAL.

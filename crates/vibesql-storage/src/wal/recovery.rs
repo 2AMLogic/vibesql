@@ -1113,6 +1113,12 @@ impl RecoveryManager {
                     );
                 }
             },
+            WalOp::PutTrigger { definition_data } => replay_put_trigger(db, &definition_data)?,
+            WalOp::DropTrigger { schema, name } => {
+                if let Err(e) = db.catalog.drop_trigger_in_schema(&name, schema.as_deref()) {
+                    log::warn!("Failed to drop trigger {} during recovery: {}", name, e);
+                }
+            }
             WalOp::TxnBegin { .. } | WalOp::TxnCommit { .. } | WalOp::TxnRollback { .. } => {
                 // These are handled by the transaction tracker
             }
@@ -1133,6 +1139,30 @@ impl RecoveryManager {
         }
         Ok(())
     }
+}
+
+/// Replay a `PutTrigger` (issue #6914): create the trigger, or replace the
+/// same-named one in its schema (which keeps its creation order). An
+/// unreadable definition is a hard error: opening without it would silently
+/// stop enforcing whatever the trigger does.
+fn replay_put_trigger(db: &mut Database, definition_data: &[u8]) -> Result<(), StorageError> {
+    let trigger = crate::persistence::binary::catalog::decode_trigger_image(definition_data)
+        .map_err(|e| {
+            StorageError::IoError(format!("WAL recovery: unreadable trigger definition: {}", e))
+        })?;
+    // Views are not logged yet, so a view created after the checkpoint is gone
+    // here. Its INSTEAD OF trigger goes with it, rather than dangling and
+    // blocking a later CREATE TRIGGER of the same name.
+    if trigger.timing == vibesql_ast::TriggerTiming::InsteadOf
+        && db.catalog.get_view(&trigger.table_name).is_none()
+    {
+        eprintln!(
+            "warning: WAL recovery skipped trigger '{}': its view '{}' was not recovered.",
+            trigger.name, trigger.table_name
+        );
+        return Ok(());
+    }
+    db.put_trigger(trigger)
 }
 
 /// Record the table a replayed row mutation targets (issue #6787).
@@ -4023,7 +4053,7 @@ mod tests {
     }
 
     /// Re-opening a pre-v6 WAL for appending upgrades it in place to the
-    /// current format (issue #6741): otherwise a v6 `CreateIndex` appended
+    /// base write format (issue #6741): otherwise a v6 `CreateIndex` appended
     /// under the old header would be decoded with the v5 layout and silently
     /// lose its index definition. Every previously logged entry survives the
     /// rewrite, and a v6 CreateIndex appended afterwards replays in full.
@@ -4062,7 +4092,7 @@ mod tests {
 
         let file = std::fs::File::open(&wal_path).unwrap();
         let mut reader = WalReader::open(std::io::BufReader::new(file)).unwrap();
-        assert_eq!(reader.header().version, crate::wal::format::WAL_VERSION);
+        assert_eq!(reader.header().version, 8);
         let entries = reader.read_all().unwrap();
         assert_eq!(entries.len(), 7, "all six v5 entries survive the upgrade, plus the new one");
 
