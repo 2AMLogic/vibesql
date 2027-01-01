@@ -22,8 +22,8 @@
 // 3. Atomically replacing the old WAL with the new one
 
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter},
+    fs::{self, File, Metadata},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,7 +31,7 @@ use crate::{
     wal::{
         durable_fs,
         entry::{Lsn, WalEntry},
-        format::{WAL_HEADER_SIZE, WAL_VERSION},
+        format::{WalHeader, BASE_WAL_VERSION, VERSION_OFFSET, WAL_HEADER_SIZE, WAL_VERSION},
         reader::{find_recovery_point, ReadResult, WalReader},
         writer::WalWriter,
     },
@@ -144,19 +144,14 @@ pub(crate) fn truncate_wal_tracked(
     // Calculate the cutoff LSN (keep entries after this)
     let cutoff_lsn = checkpoint_lsn.saturating_sub(safety_buffer);
 
-    // Get original file size
-    let original_size = fs::metadata(wal_path)
-        .map_err(|e| StorageError::IoError(format!("Failed to stat WAL: {}", e)))?
-        .len();
-
-    // Open the WAL for reading
+    // Open the WAL and retain the source metadata for its replacement.
     let file = File::open(wal_path)
         .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
+    let metadata =
+        file.metadata().map_err(|e| StorageError::IoError(format!("Failed to stat WAL: {}", e)))?;
+    let original_size = metadata.len();
     let reader = BufReader::new(file);
     let mut wal_reader = WalReader::open(reader)?;
-
-    // Create temp file for new WAL
-    let temp_path = wal_path.with_extension("wal.tmp");
 
     // Collect entries to keep
     let mut entries_to_keep = Vec::new();
@@ -195,7 +190,10 @@ pub(crate) fn truncate_wal_tracked(
 
     // Everything is covered by the checkpoint: cut the live file back to its
     // header in place (see the function docs for why this is crash-safe).
-    if allow_in_place && entries_to_keep.is_empty() {
+    if allow_in_place
+        && entries_to_keep.is_empty()
+        && wal_reader.header().version == BASE_WAL_VERSION
+    {
         fs::OpenOptions::new()
             .write(true)
             .open(wal_path)
@@ -215,7 +213,7 @@ pub(crate) fn truncate_wal_tracked(
     }
 
     // Write new WAL with remaining entries, then fsync it before publishing.
-    let new_size = write_synced_wal(&temp_path, &entries_to_keep)?;
+    let (temp_path, new_size) = write_synced_wal(wal_path, &metadata, &entries_to_keep)?;
 
     // Atomically (and durably) replace old WAL with new one.
     durable_fs::publish_renamed(&temp_path, wal_path)
@@ -242,14 +240,72 @@ pub(crate) fn truncate_wal_tracked(
     ))
 }
 
-/// Write a fresh current-version WAL containing `entries` to `temp_path`,
-/// flush it, and fsync it. Returns the resulting file size. On failure the
-/// temp file is removed (best effort).
-fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, StorageError> {
+/// Create a private, exclusive sibling for a WAL replacement. If a crash
+/// left a temp file behind (or a symlink occupies the name), choose a fresh
+/// pathname; never open or remove someone else's file.
+fn create_wal_replacement(wal_path: &Path) -> Result<(PathBuf, File), StorageError> {
+    let base = wal_path.with_extension("wal.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    (0u32..)
+        .map(|n| {
+            if n == 0 {
+                base.clone()
+            } else {
+                let mut name = base.as_os_str().to_owned();
+                name.push(format!(".{n}"));
+                PathBuf::from(name)
+            }
+        })
+        .find_map(|path| match options.open(&path) {
+            Ok(file) => Some(Ok((path, file))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(StorageError::IoError(format!(
+                "Failed to create replacement WAL {}: {e}",
+                path.display()
+            )))),
+        })
+        .expect("unbounded name search always yields")
+}
+
+/// Preserve the original WAL's ownership and permissions before publication.
+/// The replacement is private while data is being copied.
+fn preserve_wal_permissions(file: &File, source: &Metadata) -> Result<(), StorageError> {
+    let result = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{fchown, MetadataExt};
+            let replacement = file.metadata()?;
+            if replacement.uid() != source.uid() || replacement.gid() != source.gid() {
+                fchown(file, Some(source.uid()), Some(source.gid()))?;
+            }
+        }
+        file.set_permissions(source.permissions())
+    })();
+    result.map_err(|e| StorageError::IoError(format!("Failed to preserve WAL permissions: {e}")))
+}
+
+/// Write and sync a fresh replacement WAL containing the given entries.
+/// The returned temp file is ready for atomic publication. On failure only
+/// the replacement created by this call is removed.
+fn write_synced_wal(
+    wal_path: &Path,
+    metadata: &Metadata,
+    entries: &[WalEntry],
+) -> Result<(PathBuf, u64), StorageError> {
+    let (temp_path, temp_file) = create_wal_replacement(wal_path)?;
     let result = (|| {
-        let temp_file = File::create(temp_path)
-            .map_err(|e| StorageError::IoError(format!("Failed to create temp WAL: {}", e)))?;
-        let mut wal_writer = WalWriter::create(BufWriter::new(temp_file))?;
+        let version = if entries.iter().any(|entry| entry.op.requires_v9()) {
+            WAL_VERSION
+        } else {
+            BASE_WAL_VERSION
+        };
+        let mut wal_writer = WalWriter::create_with_version(BufWriter::new(temp_file), version)?;
         for entry in entries {
             wal_writer.append(entry)?;
         }
@@ -258,23 +314,62 @@ fn write_synced_wal(temp_path: &Path, entries: &[WalEntry]) -> Result<u64, Stora
             .into_inner()
             .into_inner()
             .map_err(|e| StorageError::IoError(format!("Failed to flush temp WAL: {}", e)))?;
-        durable_fs::sync_temp_file(&file, temp_path)?;
+        preserve_wal_permissions(&file, metadata)?;
+        durable_fs::sync_temp_file(&file, &temp_path)?;
         file.metadata()
             .map(|m| m.len())
             .map_err(|e| StorageError::IoError(format!("Failed to stat temp WAL: {}", e)))
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp_path);
+    match result {
+        Ok(size) => Ok((temp_path, size)),
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(err)
+        }
     }
-    result
 }
 
-/// Rewrite an existing WAL written at an older format version so its header
-/// (and therefore every entry appended after it) uses [`WAL_VERSION`].
+/// Promote the live v8 log before the first batch requiring v9. Only the
+/// version tag changes: stream the existing frames verbatim so memory is
+/// bounded and no acknowledged entry can be discarded as a torn tail.
+pub(super) fn promote_wal_to_v9(path: &Path) -> Result<bool, StorageError> {
+    let io_error =
+        |e: io::Error| StorageError::IoError(format!("Promoting {}: {e}", path.display()));
+    let mut source = File::open(path).map_err(io_error)?;
+    let mut header = [0; WAL_HEADER_SIZE];
+    source.read_exact(&mut header).map_err(io_error)?;
+    match WalHeader::read(&mut &header[..])?.version {
+        WAL_VERSION => return Ok(false),
+        BASE_WAL_VERSION => {}
+        version => {
+            return Err(StorageError::IoError(format!("Expected a v8 WAL, found v{version}")))
+        }
+    }
+    header[VERSION_OFFSET..VERSION_OFFSET + std::mem::size_of::<u32>()]
+        .copy_from_slice(&WAL_VERSION.to_le_bytes());
+    let metadata = source.metadata().map_err(io_error)?;
+    let (temp_path, mut file) = create_wal_replacement(path)?;
+    let result = (|| {
+        file.write_all(&header).map_err(io_error)?;
+        io::copy(&mut source, &mut file).map_err(io_error)?;
+        preserve_wal_permissions(&file, &metadata)?;
+        durable_fs::sync_temp_file(&file, &temp_path)
+    })();
+    drop(file);
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    durable_fs::publish_renamed(&temp_path, path).map_err(|e| e.error)?;
+    Ok(true)
+}
+
+/// Upgrade pre-v8 layouts for append. A v8 file already carries all
+/// required trailers. Schema-dependent or full-text operations promote it to v9.
 ///
 /// Entries are decoded under the file's own (older) header version and
 /// re-serialized in the current layout, so nothing already logged is lost.
-/// This must run before a live engine appends to a pre-existing WAL: the
+/// Pre-v8 WALs require a layout upgrade before appending: the
 /// reader decodes every entry with the file header's version, so a current-
 /// layout entry appended under an old header would be decoded with the old
 /// layout — e.g. a v6 `CreateIndex` would silently lose its index-definition
@@ -293,9 +388,11 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
 
     let file = File::open(wal_path)
         .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
+    let metadata =
+        file.metadata().map_err(|e| StorageError::IoError(format!("Failed to stat WAL: {}", e)))?;
     let mut wal_reader = WalReader::open(BufReader::new(file))?;
     let old_version = wal_reader.header().version;
-    if old_version >= WAL_VERSION {
+    if old_version >= BASE_WAL_VERSION {
         return Ok(false);
     }
 
@@ -315,14 +412,13 @@ pub fn upgrade_wal_to_current_version(wal_path: &Path) -> Result<bool, StorageEr
         }
     }
 
-    let temp_path = wal_path.with_extension("wal.tmp");
-    write_synced_wal(&temp_path, &entries)?;
+    let (temp_path, _) = write_synced_wal(wal_path, &metadata, &entries)?;
     durable_fs::publish_renamed(&temp_path, wal_path).map_err(|e| e.error)?;
 
     log::info!(
         "WAL format upgraded from v{} to v{} ({} entries rewritten)",
         old_version,
-        WAL_VERSION,
+        BASE_WAL_VERSION,
         entries.len()
     );
     Ok(true)
@@ -358,6 +454,8 @@ pub struct WalTailRepair {
     /// Number of bytes removed from the end of the file (0 when the WAL was
     /// already clean).
     pub discarded_bytes: u64,
+    /// A v8 header labels valid frames that require schema-aware replay.
+    pub needs_header_promotion: bool,
     /// Where the discarded bytes were preserved for forensics, if any were
     /// discarded.
     pub forensic_path: Option<PathBuf>,
@@ -411,26 +509,27 @@ pub fn repair_wal_tail(wal_path: &Path) -> Result<WalTailRepair, StorageError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(StorageError::IoError(format!("Failed to stat WAL: {}", e))),
     };
-    let clean = |valid_len, last_lsn| WalTailRepair {
+    let clean = |valid_len, last_lsn, needs_header_promotion| WalTailRepair {
+        needs_header_promotion,
         last_lsn,
         valid_len,
         discarded_bytes: 0,
         forensic_path: None,
     };
     if len == 0 {
-        return Ok(clean(0, None));
+        return Ok(clean(0, None, false));
     }
 
-    let (valid_len, last_lsn) = if len < WAL_HEADER_SIZE as u64 {
-        (0, None)
+    let (valid_len, last_lsn, needs_header_promotion) = if len < WAL_HEADER_SIZE as u64 {
+        (0, None, false)
     } else {
         let file = File::open(wal_path)
             .map_err(|e| StorageError::IoError(format!("Failed to open WAL: {}", e)))?;
         let info = find_recovery_point(BufReader::new(file))?;
-        (info.last_valid_position, info.last_lsn)
+        (info.last_valid_position, info.last_lsn, info.needs_header_promotion)
     };
     if valid_len >= len {
-        return Ok(clean(len, last_lsn));
+        return Ok(clean(len, last_lsn, needs_header_promotion));
     }
 
     let forensic_path = preserve_wal_tail(wal_path, valid_len, last_lsn.unwrap_or(0))?;
@@ -461,6 +560,7 @@ pub fn repair_wal_tail(wal_path: &Path) -> Result<WalTailRepair, StorageError> {
     );
 
     Ok(WalTailRepair {
+        needs_header_promotion,
         last_lsn,
         valid_len,
         discarded_bytes: len - valid_len,
@@ -795,6 +895,57 @@ mod tests {
     // ------------------------------------------------------------------
 
     use crate::wal::durable_fs::{arm_fail_point, FailPoint};
+
+    #[test]
+    fn promotion_preserves_the_acknowledged_prefix_across_failed_publish() {
+        let dir = TempDir::new().unwrap();
+        let path = create_test_wal(dir.path(), 3);
+        let before = fs::read(&path).unwrap();
+        arm_fail_point(FailPoint::Rename, &path);
+        assert!(promote_wal_to_v9(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert!(promote_wal_to_v9(&path).unwrap());
+        let after = fs::read(&path).unwrap();
+        assert_eq!(&after[WAL_HEADER_SIZE..], &before[WAL_HEADER_SIZE..]);
+        let mut reader = WalReader::open(File::open(&path).unwrap()).unwrap();
+        assert_eq!(reader.header().version, 9);
+        assert_eq!(reader.read_all().unwrap().len(), 3);
+        assert!(!promote_wal_to_v9(&path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_replacements_preserve_permissions_and_do_not_follow_existing_temp_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let path = create_test_wal(dir.path(), 3);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = dir.path().join("other");
+        fs::write(&other, b"keep me").unwrap();
+        symlink(&other, path.with_extension("wal.tmp")).unwrap();
+
+        let (temp, file) = create_wal_replacement(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_ne!(temp, path.with_extension("wal.tmp"));
+        drop(file);
+        fs::remove_file(&temp).unwrap();
+
+        assert!(promote_wal_to_v9(&path).unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&other).unwrap(), b"keep me");
+
+        // Compaction keeps an intentionally group-readable mode as well.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        truncate_wal(&path, 1, Some(0)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read(&other).unwrap(), b"keep me");
+        assert!(fs::symlink_metadata(path.with_extension("wal.tmp")).unwrap().is_symlink());
+
+        let entries = WalReader::open(File::open(&path).unwrap()).unwrap().read_all().unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.lsn).collect::<Vec<_>>(), [2, 3]);
+    }
 
     #[test]
     fn test_truncate_temp_sync_failure_leaves_wal_intact() {

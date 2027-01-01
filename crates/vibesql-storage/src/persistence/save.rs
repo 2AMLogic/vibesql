@@ -15,12 +15,21 @@
 // original database file remains intact.
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
 };
 
+use vibesql_parser::{Keyword, Lexer, Token};
+
 use crate::{Database, SpatialIndexMetadata, StorageError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DumpFormat {
+    Current,
+    Rollback,
+}
 
 impl Database {
     /// Save database state as SQL dump (human-readable, portable)
@@ -49,8 +58,24 @@ impl Database {
     /// db.save_sql_dump("database.sql").unwrap();
     /// ```
     pub fn save_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
-        let path_ref = path.as_ref();
+        self.save_dump(path.as_ref(), DumpFormat::Current)
+    }
 
+    /// Export a recovered database for the v21 binary's SQL dump loader.
+    ///
+    /// Recover the checkpoint and WAL with this binary first. Load the dump
+    /// into a fresh database on the previous binary. It cannot create full-text
+    /// indexes, so this export omits their definitions but keeps the indexed
+    /// columns, text values and effective rowids. If all three rowid aliases
+    /// are shadowed and SQL cannot reproduce the rowids, the export fails
+    /// before replacing the destination. DDL containing quoted content that the
+    /// old SQL splitter cannot replay faithfully also fails export. Keep the
+    /// original files for the full-text definitions.
+    pub fn save_rollback_sql_dump<P: AsRef<Path>>(&self, path: P) -> Result<(), StorageError> {
+        self.save_dump(path.as_ref(), DumpFormat::Rollback)
+    }
+
+    fn save_dump(&self, path_ref: &Path, format: DumpFormat) -> Result<(), StorageError> {
         // Create temp file in the same directory to ensure atomic rename works
         // (rename across filesystems would fail)
         let temp_path = {
@@ -65,7 +90,7 @@ impl Database {
         };
 
         // Write to temp file - clean up on error
-        let result = self.write_sql_dump_to_file(&temp_path);
+        let result = self.write_sql_dump_to_file(&temp_path, format);
         if let Err(e) = &result {
             // Clean up temp file on error
             let _ = fs::remove_file(&temp_path);
@@ -83,7 +108,7 @@ impl Database {
     }
 
     /// Internal helper to write the SQL dump to a file
-    fn write_sql_dump_to_file(&self, path: &Path) -> Result<(), StorageError> {
+    fn write_sql_dump_to_file(&self, path: &Path, format: DumpFormat) -> Result<(), StorageError> {
         let file = File::create(path).map_err(|e| {
             StorageError::NotImplemented(format!("Failed to create temp file: {}", e))
         })?;
@@ -111,8 +136,11 @@ impl Database {
                 // Attached schemas are session-scoped (#6310) and never persisted.
                 && !self.catalog.is_attached_schema(schema_name)
             {
-                writeln!(writer, "CREATE SCHEMA {};", schema_name)
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                write_dump_ddl(
+                    &mut writer,
+                    &format!("CREATE SCHEMA {}", quote_identifier(schema_name)),
+                    format,
+                )?;
             }
         }
         writeln!(writer)
@@ -122,8 +150,7 @@ impl Database {
         writeln!(writer, "-- Roles")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         for role_name in &self.catalog.list_roles() {
-            writeln!(writer, "CREATE ROLE {};", role_name)
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, &format!("CREATE ROLE {}", role_name), format)?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -166,43 +193,26 @@ impl Database {
                 // `table.schema.name` retains the verbatim name; `table_name`
                 // (from `schema.list_tables()`) is the case-folded key.
                 let original_name = &table.schema.name;
-                // For default schema, use unqualified name in output for cleaner SQL
-                let output_name = if schema_name == vibesql_catalog::DEFAULT_SCHEMA {
-                    original_name.clone()
-                } else {
-                    format!("{}.{}", schema_name, original_name)
-                };
-                // CREATE TABLE statement
+                // The replay parser flattens qualified names, so an embedded
+                // dot needs an explicit owner even for a table in main.
+                let quoted_output_name =
+                    quote_schema_object(schema_name, original_name, original_name.contains('.'));
                 let schema = &table.schema;
-                let quoted_output_name = quote_identifier(&output_name);
 
-                // Emit the verbatim original CREATE TABLE text when we captured
-                // it (issue #5619), so sqlite_master.sql keeps the user's exact
-                // formatting across a .vbsql save/reload round-trip. The verbatim
-                // text uses the unqualified, originally-spelled table name, so it
-                // is only valid for the default schema; tables in other schemas
-                // fall through to the qualified reconstruction below. The reload
-                // path re-stamps sql_source from this emitted text.
-                if schema_name == vibesql_catalog::DEFAULT_SCHEMA {
-                    if let Some(src) = schema.sql_source.as_deref() {
-                        writeln!(writer, "{};", src.trim_end_matches(';').trim_end()).map_err(
-                            |e| StorageError::NotImplemented(format!("Write error: {}", e)),
-                        )?;
-                        write_table_data(&mut writer, table, schema, &quoted_output_name)?;
-                        writeln!(writer).map_err(|e| {
-                            StorageError::NotImplemented(format!("Write error: {}", e))
-                        })?;
-                        continue;
-                    }
+                // Preserve the captured CREATE TABLE for sqlite_master.sql (#5619).
+                let source = schema
+                    .sql_source
+                    .as_deref()
+                    .filter(|_| schema_name == vibesql_catalog::DEFAULT_SCHEMA)
+                    .and_then(|src| main_dump_ddl(src, Keyword::Table, original_name));
+                if let Some(src) = source {
+                    write_dump_ddl(&mut writer, &src, format)?;
+                } else {
+                    let mut ddl = Vec::new();
+                    write_create_table_ddl(&mut ddl, &quoted_output_name, schema)?;
+                    write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
                 }
-
-                write_create_table_ddl(&mut writer, &quoted_output_name, schema)?;
-
-                // INSERT statements for data (only live/non-deleted rows).
-                // Shared with the verbatim-source path via write_table_data so
-                // both emit identical data (scan_live skips deleted rows and
-                // generated columns are excluded).
-                write_table_data(&mut writer, table, schema, &quoted_output_name)?;
+                write_table_data(&mut writer, table, schema, &quoted_output_name, format)?;
 
                 writeln!(writer)
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -224,21 +234,18 @@ impl Database {
                 continue;
             }
             let owner = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
+            let table_name = metadata.bare_table_name.as_str();
             let catalog_meta = vector.or_else(|| self.index_catalog_entry(metadata));
-            // Emit the verbatim CREATE INDEX text when we captured it (issue
-            // #6734), so sqlite_master.sql keeps the user's exact formatting
-            // across a .vbsql save/reload round-trip — the reload path
-            // re-stamps `sql_source` from this emitted text, mirroring the
-            // CREATE TABLE `sql_source` handling above. The verbatim text names
-            // the table unqualified, so it is only used for main-schema indexes.
-            if owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) {
-                let verbatim = catalog_meta.and_then(|m| m.sql_source.as_deref());
-                if let Some(src) = verbatim {
-                    writeln!(writer, "{};", src.trim_end_matches(';').trim_end())
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
-                    continue;
-                }
+            // Preserve the main-schema index's captured SQL (#6734).
+            let source = catalog_meta
+                .and_then(|m| m.sql_source.as_deref())
+                .filter(|_| owner.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA))
+                .and_then(|src| main_dump_ddl(src, Keyword::Index, table_name));
+            if let Some(src) = source {
+                write_dump_ddl(&mut writer, &src, format)?;
+                continue;
             }
+            let mut ddl = Vec::new();
             // IVFFlat / HNSW indexes share the B-tree index manager but need
             // their `USING ivfflat|hnsw ... WITH (...)` DDL, or the reload
             // recreates them as B-trees (issue #6890).
@@ -246,18 +253,20 @@ impl Database {
                 (vector, metadata.columns.as_slice())
             {
                 write_special_index(
-                    &mut writer,
+                    &mut ddl,
                     &vector.index_type,
+                    owner,
                     &metadata.index_name,
-                    &metadata.table_name,
+                    table_name,
                     column_name,
                 )?;
+                write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
                 continue;
             }
-            write!(writer, "CREATE")
+            write!(ddl, "CREATE")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             if metadata.unique {
-                write!(writer, " UNIQUE")
+                write!(ddl, " UNIQUE")
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
             // Emit the index name with its original case (#5579). The
@@ -274,29 +283,29 @@ impl Database {
             // quoting, a table named `t1'x1` produces an unterminated string
             // literal (`... ON t1'x1 (...`) and the reload aborts.
             write!(
-                writer,
+                ddl,
                 " INDEX {} ON {} (",
-                quote_identifier(&metadata.index_name),
-                quote_identifier(&metadata.table_name)
+                quote_dump_index_name(owner, &metadata.index_name, table_name),
+                quote_identifier(table_name)
             )
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
             for (i, col) in metadata.columns.iter().enumerate() {
                 if i > 0 {
-                    write!(writer, ", ")
+                    write!(ddl, ", ")
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
                 }
                 // Handle both column references and expression indexes
                 use vibesql_ast::IndexColumn;
                 match col {
                     IndexColumn::Column { column_name, .. } => {
-                        write!(writer, "{}", quote_identifier(column_name)).map_err(|e| {
+                        write!(ddl, "{}", quote_identifier(column_name)).map_err(|e| {
                             StorageError::NotImplemented(format!("Write error: {}", e))
                         })?;
                     }
                     IndexColumn::Expression { expr, .. } => {
                         use vibesql_ast::pretty_print::ToSql;
-                        write!(writer, "{}", expr.to_sql()).map_err(|e| {
+                        write!(ddl, "{}", expr.to_sql()).map_err(|e| {
                             StorageError::NotImplemented(format!("Write error: {}", e))
                         })?;
                     }
@@ -306,12 +315,12 @@ impl Database {
                 // valid SQL and would fail to re-lex.
                 use vibesql_ast::OrderDirection;
                 if col.direction() == OrderDirection::Desc {
-                    write!(writer, " DESC")
+                    write!(ddl, " DESC")
                         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
                 }
             }
 
-            write!(writer, ")")
+            write!(ddl, ")")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
             // Emit WHERE clause for partial indexes so they round-trip through
@@ -320,17 +329,25 @@ impl Database {
             // we look it up by owning schema and name.
             if let Some(where_expr) = catalog_meta.and_then(|m| m.where_clause.as_deref()) {
                 use vibesql_ast::pretty_print::ToSql;
-                write!(writer, " WHERE {}", where_expr.to_sql())
+                write!(ddl, " WHERE {}", where_expr.to_sql())
                     .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
             }
 
-            writeln!(writer, ";")
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
         }
         // Spatial indexes live outside the B-tree index manager, so the loop
         // above never saw them and the dump silently dropped them (issue
         // #6890). Session-scoped ones are left out, as above.
-        write_spatial_indexes(&mut writer, self.persistable_spatial_indexes())?;
+        for meta in self.persistable_spatial_indexes() {
+            let mut ddl = Vec::new();
+            write_spatial_index(&mut ddl, meta, &meta.schema)?;
+            write_dump_ddl(&mut writer, std::str::from_utf8(&ddl).unwrap(), format)?;
+        }
+        if format == DumpFormat::Current {
+            for meta in self.persistable_fulltext_indexes() {
+                write_fulltext_index(&mut writer, meta, &meta.schema)?;
+            }
+        }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -365,9 +382,7 @@ impl Database {
                 |s| s.clone(),
             );
             // Strip trailing semicolons before adding one
-            let sql = sql.trim_end_matches(';').trim();
-            writeln!(writer, "{};", sql)
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+            write_dump_ddl(&mut writer, sql.trim(), format)?;
         }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -397,9 +412,7 @@ impl Database {
             }
             match trigger_def.sql_definition.as_ref() {
                 Some(sql) => {
-                    let sql = sql.trim_end_matches(';').trim();
-                    writeln!(writer, "{};", sql)
-                        .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+                    write_dump_ddl(&mut writer, sql.trim(), format)?;
                 }
                 None => {
                     writeln!(
@@ -432,6 +445,47 @@ impl Database {
 
         Ok(())
     }
+}
+
+/// The legacy dump splitter discards line breaks inside literals and treats
+/// backslashes as escapes, unlike the SQL lexer. A row value can be emitted
+/// as a hex BLOB cast to text, but arbitrary DDL has contexts (such as
+/// identifiers and constraints) where such a rewrite is not valid SQL.
+/// Refuse an unsafe rollback dump before it replaces the destination.
+fn write_dump_ddl<W: Write>(
+    writer: &mut W,
+    ddl: &str,
+    format: DumpFormat,
+) -> Result<(), StorageError> {
+    if format == DumpFormat::Rollback {
+        let tokens = Lexer::new(ddl)
+            .tokenize()
+            .map_err(|e| StorageError::Other(format!("Cannot export rollback DDL: {e:?}")))?;
+        for token in tokens {
+            let unsafe_literal = match token {
+                Token::String(value) => {
+                    // The earlier splitter consumes the next character after
+                    // a backslash. An odd run before a doubled or closing
+                    // quote changes where it thinks the literal ends.
+                    value.contains(['\r', '\n'])
+                        || value.split('\'').any(|part| {
+                            let backslashes = part.len() - part.trim_end_matches('\\').len();
+                            backslashes % 2 != 0
+                        })
+                }
+                Token::DelimitedIdentifier(value) => value.contains(['\r', '\n']),
+                _ => false,
+            };
+            if unsafe_literal {
+                return Err(StorageError::Other(
+                    "Cannot export rollback DDL with a line break or backslash in quoted content"
+                        .into(),
+                ));
+            }
+        }
+    }
+    writeln!(writer, "{};", ddl.trim_end().trim_end_matches(';'))
+        .map_err(|e| StorageError::IoError(e.to_string()))
 }
 
 /// Emit a reconstructed `CREATE TABLE <quoted_output_name> (...);` statement
@@ -539,6 +593,11 @@ fn write_create_table_ddl<W: Write>(
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
 
+        if schema.is_autoincrement && schema.rowid_alias_column == Some(i) {
+            write!(writer, " PRIMARY KEY AUTOINCREMENT")
+                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+
         // Handle generated columns (AS expression syntax)
         if let Some(ref generated_expr) = col.generated_expr {
             use vibesql_ast::pretty_print::ToSql;
@@ -565,7 +624,7 @@ fn write_create_table_ddl<W: Write>(
     }
 
     // Add PRIMARY KEY constraint if present
-    if let Some(pk_cols) = &schema.primary_key {
+    if let Some(pk_cols) = schema.primary_key.as_ref().filter(|_| !schema.is_autoincrement) {
         let quoted_pk: Vec<String> = pk_cols.iter().map(|c| quote_identifier(c)).collect();
         write!(writer, ", PRIMARY KEY ({})", quoted_pk.join(", "))
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -815,14 +874,23 @@ impl Database {
                 continue;
             };
 
-            // The output file is standalone (reloaded as an ordinary
-            // database), so table names are always unqualified — the
-            // attachment schema name is not part of the on-disk DDL.
+            // The output file is standalone, so an explicit qualifier uses
+            // main, the owner after reload.
             let original_name = &table_schema.name;
-            let quoted_output_name = quote_identifier(original_name);
+            let quoted_output_name = quote_schema_object(
+                vibesql_catalog::DEFAULT_SCHEMA,
+                original_name,
+                original_name.contains('.'),
+            );
 
             write_create_table_ddl(&mut writer, &quoted_output_name, table_schema)?;
-            write_table_data(&mut writer, table, table_schema, &quoted_output_name)?;
+            write_table_data(
+                &mut writer,
+                table,
+                table_schema,
+                &quoted_output_name,
+                DumpFormat::Current,
+            )?;
             writeln!(writer)
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
@@ -853,14 +921,16 @@ impl Database {
                 continue;
             }
 
+            let table_name = metadata.bare_table_name.as_str();
             if let (Some(vector), [vibesql_ast::IndexColumn::Column { column_name, .. }]) =
                 (vector, metadata.columns.as_slice())
             {
                 write_special_index(
                     &mut writer,
                     &vector.index_type,
+                    vibesql_catalog::DEFAULT_SCHEMA,
                     &metadata.index_name,
-                    &metadata.table_name,
+                    table_name,
                     column_name,
                 )?;
                 continue;
@@ -875,8 +945,12 @@ impl Database {
             write!(
                 writer,
                 " INDEX {} ON {} (",
-                quote_identifier(&metadata.index_name),
-                quote_identifier(&metadata.table_name)
+                quote_dump_index_name(
+                    vibesql_catalog::DEFAULT_SCHEMA,
+                    &metadata.index_name,
+                    table_name,
+                ),
+                quote_identifier(table_name)
             )
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
@@ -918,7 +992,7 @@ impl Database {
             // the wrong WHERE predicate. This also sidesteps the storage
             // `IndexManager`'s schema-prefixed map key (`make_index_key`),
             // which never matches the catalog's bare `index.name`.
-            let qualified_table = format!("{}.{}", schema_name, metadata.table_name);
+            let qualified_table = format!("{schema_name}.{table_name}");
             if let Some(catalog_meta) =
                 self.catalog.get_index(&qualified_table, &metadata.index_name)
             {
@@ -933,13 +1007,19 @@ impl Database {
             writeln!(writer, ";")
                 .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
         }
-        write_spatial_indexes(
-            &mut writer,
-            self.iter_spatial_index_metadata()
-                .filter(|metadata| metadata.schema.eq_ignore_ascii_case(schema_name)),
-        )?;
+        for meta in self
+            .iter_spatial_index_metadata()
+            .filter(|m| m.schema.eq_ignore_ascii_case(schema_name))
+        {
+            write_spatial_index(&mut writer, meta, vibesql_catalog::DEFAULT_SCHEMA)?;
+        }
         writeln!(writer)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+
+        // In an attachment's own file the target schema is main.
+        for meta in self.fulltext_indexes().filter(|m| m.schema.eq_ignore_ascii_case(schema_name)) {
+            write_fulltext_index(&mut writer, meta, vibesql_catalog::DEFAULT_SCHEMA)?;
+        }
 
         // Views owned by this attached schema (#6407). A view created as
         // `CREATE VIEW aux.v1 AS SELECT x FROM aux.t` is homed in the `aux`
@@ -1055,6 +1135,22 @@ impl Database {
     }
 }
 
+fn write_fulltext_index<W: Write>(
+    writer: &mut W,
+    meta: &crate::FulltextIndexMetadata,
+    schema: &str,
+) -> Result<(), StorageError> {
+    let fields: Vec<_> = meta.columns.iter().map(|c| quote_identifier(c)).collect();
+    writeln!(
+        writer,
+        "CREATE FULLTEXT INDEX {} ON {} ({});",
+        quote_identifier(&meta.index_name),
+        quote_schema_object(schema, &meta.table_name, true),
+        fields.join(", ")
+    )
+    .map_err(|e| StorageError::IoError(e.to_string()))
+}
+
 /// Emit `INSERT INTO ...` statements for a table's live (non-deleted) rows.
 ///
 /// Shared by the verbatim and reconstructed CREATE TABLE paths so that a table
@@ -1066,6 +1162,7 @@ fn write_table_data<W: Write>(
     table: &crate::Table,
     schema: &vibesql_catalog::TableSchema,
     quoted_output_name: &str,
+    format: DumpFormat,
 ) -> Result<(), StorageError> {
     if table.row_count() == 0 {
         return Ok(());
@@ -1082,29 +1179,60 @@ fn write_table_data<W: Write>(
         .map(|(i, _)| i)
         .collect();
 
-    // Build column list for INSERT only when generated columns are present.
-    let has_generated_columns = non_generated_indices.len() < schema.columns.len();
-    let column_list: String = if has_generated_columns {
-        let col_names: Vec<&str> =
-            non_generated_indices.iter().map(|&i| schema.columns[i].name.as_str()).collect();
-        format!(" ({})", col_names.join(", "))
+    // INTEGER PRIMARY KEY already stores the rowid in a declared column.
+    let needs_rowid = format == DumpFormat::Rollback
+        && !schema.without_rowid
+        && schema.rowid_alias_column.is_none();
+    let rowid_column = if needs_rowid {
+        ["rowid", "_rowid_", "oid"].into_iter().find(|name| schema.get_column_index(name).is_none())
+    } else {
+        None
+    };
+    let column_list = if rowid_column.is_some()
+        || non_generated_indices.len() < schema.columns.len()
+    {
+        let names: Vec<_> = rowid_column
+            .into_iter()
+            .map(str::to_owned)
+            .chain(non_generated_indices.iter().map(|&i| quote_identifier(&schema.columns[i].name)))
+            .collect();
+        format!(" ({})", names.join(", "))
     } else {
         String::new()
     };
 
-    for (_idx, row) in table.scan_live() {
+    for (ordinal, (position, row)) in table.scan_live().enumerate() {
         write!(writer, "INSERT INTO {}{} VALUES (", quoted_output_name, column_list)
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
-        let mut first = true;
-        for &col_idx in &non_generated_indices {
-            if !first {
-                write!(writer, ", ")
-                    .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        if needs_rowid {
+            let rowid = crate::table::effective_rowid(schema, row, position);
+            if rowid_column.is_some() {
+                write!(writer, "{}", rowid as i64)
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+            } else if rowid != ordinal as u64 + 1 {
+                return Err(StorageError::Other(format!(
+                    "Cannot export rowid {} of {quoted_output_name}: all rowid aliases are shadowed",
+                    rowid as i64
+                )));
             }
-            first = false;
-            write!(writer, "{}", sql_value_to_literal(&row.values[col_idx]))
-                .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
+        }
+        for (n, &col_idx) in non_generated_indices.iter().enumerate() {
+            if n > 0 || rowid_column.is_some() {
+                write!(writer, ", ").map_err(|e| StorageError::IoError(e.to_string()))?;
+            }
+            let value = &row.values[col_idx];
+            let literal = match (format, value) {
+                // The previous loader strips line breaks even inside quoted literals.
+                (
+                    DumpFormat::Rollback,
+                    vibesql_types::SqlValue::Varchar(s) | vibesql_types::SqlValue::Character(s),
+                ) => {
+                    format!("CAST({} AS TEXT)", sql_blob_literal(s.bytes()))
+                }
+                _ => sql_value_to_literal(value),
+            };
+            write!(writer, "{literal}").map_err(|e| StorageError::IoError(e.to_string()))?;
         }
         writeln!(writer, ");")
             .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
@@ -1113,20 +1241,19 @@ fn write_table_data<W: Write>(
     Ok(())
 }
 
-fn write_spatial_indexes<'a, W: Write>(
+fn write_spatial_index<W: Write>(
     writer: &mut W,
-    indexes: impl Iterator<Item = &'a SpatialIndexMetadata>,
+    meta: &SpatialIndexMetadata,
+    schema: &str,
 ) -> Result<(), StorageError> {
-    for meta in indexes {
-        write_special_index(
-            writer,
-            &vibesql_catalog::IndexType::RTree,
-            &meta.index_name,
-            &meta.table_name,
-            &meta.column_name,
-        )?;
-    }
-    Ok(())
+    write_special_index(
+        writer,
+        &vibesql_catalog::IndexType::RTree,
+        schema,
+        &meta.index_name,
+        &meta.table_name,
+        &meta.column_name,
+    )
 }
 
 /// Emit the DDL of a spatial / IVFFlat / HNSW index through the catalog's
@@ -1134,13 +1261,14 @@ fn write_spatial_indexes<'a, W: Write>(
 fn write_special_index<W: Write>(
     writer: &mut W,
     index_type: &vibesql_catalog::IndexType,
+    schema: &str,
     index_name: &str,
     table_name: &str,
     column_name: &str,
 ) -> Result<(), StorageError> {
     let sql = index_type
         .special_create_sql(
-            &quote_identifier(index_name),
+            &quote_dump_index_name(schema, index_name, table_name),
             &quote_identifier(table_name),
             &quote_identifier(column_name),
         )
@@ -1291,6 +1419,52 @@ fn strip_schema_qualifier(sql: &str, schema_name: &str) -> String {
     }
 
     out
+}
+
+/// Add the owner when captured main-schema DDL has a bare, dotted table
+/// name. The executor removes this qualifier again when capturing the SQL.
+fn main_dump_ddl<'a>(source: &'a str, kind: Keyword, table_name: &str) -> Option<Cow<'a, str>> {
+    if !table_name.contains('.') {
+        return Some(Cow::Borrowed(source));
+    }
+    let tokens = Lexer::new(source).tokenize_with_spans().ok()?;
+    let kind_index = tokens.iter().position(
+        |(token, _)| matches!(token, Token::Keyword { keyword, .. } if *keyword == kind),
+    )?;
+    let name = &tokens[kind_index + 1..];
+    let name = if matches!(name.first(), Some((Token::Keyword { keyword: Keyword::If, .. }, _))) {
+        name.get(3..)?
+    } else {
+        name
+    };
+    let [(_, span), suffix @ ..] = name else { return None };
+    if matches!(suffix.first(), Some((Token::Symbol('.'), _)))
+        || matches!(
+            suffix,
+            [(Token::Keyword { keyword: Keyword::On, .. }, _), _, (Token::Symbol('.'), _), ..]
+        )
+    {
+        // The index name or the table reference already carries a qualifier.
+        return Some(Cow::Borrowed(source));
+    }
+    let mut qualified = source.to_owned();
+    qualified.insert_str(span.start, "main.");
+    Some(Cow::Owned(qualified))
+}
+
+fn quote_dump_index_name(schema: &str, index_name: &str, table_name: &str) -> String {
+    // An explicit index owner makes replay treat its ON target as a bare
+    // table name, including any literal dots.
+    quote_schema_object(schema, index_name, table_name.contains('.'))
+}
+
+fn quote_schema_object(schema: &str, name: &str, qualify_main: bool) -> String {
+    let name = quote_identifier(name);
+    if qualify_main || schema != vibesql_catalog::DEFAULT_SCHEMA {
+        format!("{}.{name}", quote_identifier(schema))
+    } else {
+        name
+    }
 }
 
 /// Quote an identifier if it contains special characters or starts with a digit.

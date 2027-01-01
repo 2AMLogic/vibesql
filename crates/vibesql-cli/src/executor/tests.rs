@@ -1877,6 +1877,27 @@ fn test_attached_table_index_not_persisted_to_main_snapshot() {
 // ============================================================================
 
 #[test]
+fn fulltext_attachment_rebinds_the_definition_to_the_new_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("docs.vbsql");
+    let mut ex = SqlExecutor::new(None).unwrap();
+    ex.execute(r#"CREATE TABLE main."aux.docs"(title TEXT)"#).unwrap();
+    ex.execute(&format!("ATTACH '{}' AS aux", file.display())).unwrap();
+    ex.execute(r#"CREATE TABLE aux."aux.docs"(body TEXT UNIQUE)"#).unwrap();
+    ex.execute(r#"INSERT INTO aux."aux.docs" VALUES ('pear')"#).unwrap();
+    ex.db.create_fulltext_index("search", "aux.aux.docs", &["body"]).unwrap();
+    ex.execute("DETACH aux").unwrap();
+    ex.execute(&format!("ATTACH '{}' AS library", file.display())).unwrap();
+    let lookup = ex.db.lookup_fulltext_index("library.search").unwrap();
+    assert_eq!(lookup.metadata().schema, "library");
+    assert_eq!(lookup.metadata().table_name, "aux.docs");
+    assert_eq!(lookup.index().doc_freq("pear"), 1);
+    assert!(ex.db.get_fulltext_index_metadata("main.search").is_none());
+    let error = ex.execute(r#"INSERT INTO library."aux.docs" VALUES ('pear')"#).unwrap_err();
+    assert!(error.to_string().contains("UNIQUE constraint failed"), "{error}");
+}
+
+#[test]
 fn test_attach_save_exit_reattach_round_trip_with_own_file() {
     // Core Phase 2 acceptance scenario: session A attaches a real file,
     // creates and populates a table, and exits cleanly; a fresh session B
@@ -2076,7 +2097,7 @@ fn test_attach_newer_format_version_is_hard_error() {
     // `test_read_header_forward_version_is_typed_error`.
     {
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[5] = bytes[5].wrapping_add(1);
+        bytes[5] = vibesql_storage::persistence::binary::format::VERSION + 1;
         std::fs::write(&path, bytes).unwrap();
     }
 
@@ -4278,8 +4299,9 @@ fn execute_all(ex: &mut SqlExecutor, statements: &[&str]) {
     }
 }
 
-/// The export targets have one index namespace, so same-named indexes of two
-/// persistent schemas need distinct names there, in either creation order.
+/// SQLite export has one index namespace, so same-named indexes of two
+/// persistent schemas need distinct names there, in either creation order. JSON
+/// records the owning schema and keeps each declared name.
 #[test]
 fn test_exports_keep_same_named_indexes_of_persistent_schemas() {
     // Returns an executor holding a `proj` index and a `main` namesake.
@@ -4306,14 +4328,16 @@ fn test_exports_keep_same_named_indexes_of_persistent_schemas() {
     for proj_first in [true, false] {
         let dir = tempfile::tempdir().unwrap();
 
-        // JSON: the file must reload, both entries intact.
+        // JSON: the file must reload, both entries intact in their schemas.
         let json_path = dir.path().join("dump.json");
         setup("t", proj_first).db.save_json(&json_path).unwrap();
         let loaded = vibesql_storage::Database::load_json(&json_path).unwrap();
-        let mut names: Vec<String> =
-            loaded.iter_index_metadata().map(|m| m.index_name.clone()).collect();
+        let mut names: Vec<(String, String)> = loaded
+            .iter_index_metadata()
+            .map(|m| (m.schema.clone(), m.index_name.clone()))
+            .collect();
         names.sort();
-        assert_eq!(names, ["proj.SaMe", "same"]);
+        assert_eq!(names, [("main".into(), "same".into()), ("proj".into(), "SaMe".into())]);
 
         // SQLite: tables share one namespace too, so theirs must differ.
         let sqlite_path = dir.path().join("dump.db");

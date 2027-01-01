@@ -129,7 +129,11 @@ pub const MAGIC: &[u8; 5] = b"VBSQL";
 ///   they were silently dropped on reload. v20 and earlier files remain readable (the read path is
 ///   gated on `version >= 21`; absence keeps the prior behavior). A v21 file opened by a v20 binary
 ///   is rejected cleanly by `read_header` (version > VERSION). Issue #6900.
-pub const VERSION: u8 = 21;
+/// - v22 includes tables from all persistent schemas. Non-main table names in catalog records are
+///   schema-qualified. A final section stores full-text definitions (index, schema, table, field
+///   count and field names). The first lookup builds postings from recovered rows. Writers keep v21
+///   for main-only snapshots whose tables have undotted names and no persistent full-text indexes.
+pub const VERSION: u8 = 22;
 
 /// Type tags for binary serialization
 #[repr(u8)]
@@ -191,6 +195,10 @@ impl TypeTag {
 ///
 /// Total: 16 bytes
 pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
+    write_header_v(writer, VERSION)
+}
+
+pub(super) fn write_header_v<W: Write>(writer: &mut W, version: u8) -> Result<(), StorageError> {
     // Magic number (5 bytes)
     writer
         .write_all(MAGIC)
@@ -198,7 +206,7 @@ pub fn write_header<W: Write>(writer: &mut W) -> Result<(), StorageError> {
 
     // Version (1 byte)
     writer
-        .write_all(&[VERSION])
+        .write_all(&[version])
         .map_err(|e| StorageError::NotImplemented(format!("Write error: {}", e)))?;
 
     // Flags (1 byte) - reserved for future use (compression, encryption, etc.)

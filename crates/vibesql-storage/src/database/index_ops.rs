@@ -417,7 +417,18 @@ impl Database {
     /// List reloaded expression indexes still needing rebuild, as
     /// `(index_name, table_name)` pairs (issue #5784).
     pub fn pending_expression_rebuilds(&self) -> Vec<(String, String)> {
-        self.operations.pending_expression_rebuilds()
+        // Schema-qualify both names: bare ones resolve temp-first, so a rebuild
+        // could read a same-named table (or fill an index) in another schema.
+        self.operations
+            .pending_expression_rebuilds()
+            .into_iter()
+            .map(|meta| {
+                (
+                    format!("{}.{}", meta.schema, meta.index_name),
+                    format!("{}.{}", meta.schema, meta.bare_table_name),
+                )
+            })
+            .collect()
     }
 
     /// Repopulate a reloaded expression index body from executor-computed
@@ -664,7 +675,7 @@ impl Database {
             return Some(predicate);
         }
         self.catalog
-            .get_index(&format!("{}.{}", index.schema, index.table_name), &index.index_name)?
+            .get_index(&format!("{}.{}", index.schema, index.bare_table_name), &index.index_name)?
             .where_clause
             .as_deref()
     }

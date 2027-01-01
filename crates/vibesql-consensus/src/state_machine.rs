@@ -130,9 +130,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use vibesql_ast::Statement;
 use vibesql_storage::{
-    persistence::binary::{
-        read_catalog_v, read_data, read_header, write_catalog, write_data, write_header,
-    },
+    persistence::binary::{read_catalog_v, read_data, read_header},
     Database,
 };
 use vibesql_types::SqlValue;
@@ -964,12 +962,7 @@ impl SnapshotHorizonPin for MvccHorizonPin {
 /// vbsql v7+ carries per-row `xmin`/`xmax`, so MVCC stamps survive the
 /// roundtrip).
 fn serialize_database(db: &Database) -> Result<Vec<u8>> {
-    let codec = |e: vibesql_storage::StorageError| ConsensusError::SnapshotCodec(e.to_string());
-    let mut buf = Vec::new();
-    write_header(&mut buf).map_err(codec)?;
-    write_catalog(&mut buf, db).map_err(codec)?;
-    write_data(&mut buf, db).map_err(codec)?;
-    Ok(buf)
+    db.to_uncompressed_bytes().map_err(|e| ConsensusError::SnapshotCodec(e.to_string()))
 }
 
 /// Decode a snapshot payload back into a database. Fails loudly (and

@@ -95,6 +95,7 @@ impl IndexManager {
             let metadata = IndexMetadata {
                 index_name: index_name.clone(),
                 table_name: table_name.clone(),
+                bare_table_name: table_schema.name.clone(),
                 schema: schema.to_string(),
                 unique,
                 columns,
@@ -129,6 +130,7 @@ impl IndexManager {
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
             table_name: table_name.clone(),
+            bare_table_name: table_schema.name.clone(),
             schema: schema.to_string(),
             unique,
             columns: columns.clone(),
@@ -313,7 +315,7 @@ impl IndexManager {
         index_name: String,
         table_name: String,
         schema: &str,
-        _table_schema: &vibesql_catalog::TableSchema,
+        table_schema: &vibesql_catalog::TableSchema,
         unique: bool,
         columns: Vec<vibesql_ast::IndexColumn>,
         keys: Vec<(Vec<SqlValue>, usize)>,
@@ -336,6 +338,7 @@ impl IndexManager {
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
             table_name: table_name.clone(),
+            bare_table_name: table_schema.name.clone(),
             schema: schema.to_string(),
             unique,
             columns: columns.clone(),
@@ -462,13 +465,13 @@ impl IndexManager {
         metric: vibesql_ast::VectorDistanceMetric,
         vectors: Vec<(usize, Vec<f64>)>,
     ) -> Result<(), StorageError> {
-        let schema = split_schema_qualifier(&table_name)
-            .map_or(DEFAULT_INDEX_SCHEMA, |(schema, _)| schema)
-            .to_string();
+        let (schema, bare) =
+            split_schema_qualifier(&table_name).unwrap_or((DEFAULT_INDEX_SCHEMA, &table_name));
         self.create_ivfflat_index_with_vectors_in_schema(
             index_name,
-            table_name,
-            &schema,
+            &table_name,
+            schema,
+            bare,
             column_name,
             dimensions,
             lists,
@@ -481,8 +484,9 @@ impl IndexManager {
     pub(crate) fn create_ivfflat_index_with_vectors_in_schema(
         &mut self,
         index_name: String,
-        table_name: String,
+        table_name: &str,
         schema: &str,
+        bare_table_name: &str,
         column_name: String,
         dimensions: usize,
         lists: usize,
@@ -510,7 +514,8 @@ impl IndexManager {
         // Store index metadata
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
-            table_name: table_name.clone(),
+            table_name: table_name.to_owned(),
+            bare_table_name: bare_table_name.to_owned(),
             schema: schema.to_string(),
             unique: false, // IVFFlat indexes are never unique
             columns: vec![vibesql_ast::IndexColumn::Column {
@@ -684,13 +689,13 @@ impl IndexManager {
         metric: vibesql_ast::VectorDistanceMetric,
         vectors: Vec<(usize, Vec<f64>)>,
     ) -> Result<(), StorageError> {
-        let schema = split_schema_qualifier(&table_name)
-            .map_or(DEFAULT_INDEX_SCHEMA, |(schema, _)| schema)
-            .to_string();
+        let (schema, bare) =
+            split_schema_qualifier(&table_name).unwrap_or((DEFAULT_INDEX_SCHEMA, &table_name));
         self.create_hnsw_index_with_vectors_in_schema(
             index_name,
-            table_name,
-            &schema,
+            &table_name,
+            schema,
+            bare,
             column_name,
             dimensions,
             m,
@@ -704,8 +709,9 @@ impl IndexManager {
     pub(crate) fn create_hnsw_index_with_vectors_in_schema(
         &mut self,
         index_name: String,
-        table_name: String,
+        table_name: &str,
         schema: &str,
+        bare_table_name: &str,
         column_name: String,
         dimensions: usize,
         m: u32,
@@ -733,7 +739,8 @@ impl IndexManager {
         // Store index metadata
         let metadata = IndexMetadata {
             index_name: index_name.clone(),
-            table_name: table_name.clone(),
+            table_name: table_name.to_owned(),
+            bare_table_name: bare_table_name.to_owned(),
             schema: schema.to_string(),
             unique: false, // HNSW indexes are never unique
             columns: vec![vibesql_ast::IndexColumn::Column {
@@ -966,10 +973,12 @@ impl IndexManager {
         new_table_name: &str,
     ) {
         for (mut meta, data) in indexes {
-            meta.table_name = match split_schema_qualifier(&meta.table_name) {
-                Some((schema, _)) => format!("{schema}.{new_table_name}"),
-                None => new_table_name.to_string(),
-            };
+            if meta.table_name.eq_ignore_ascii_case(&meta.bare_table_name) {
+                meta.table_name = new_table_name.to_owned();
+            } else {
+                meta.table_name = format!("{}.{new_table_name}", meta.schema);
+            }
+            meta.bare_table_name = new_table_name.to_owned();
             let key = make_index_key(&meta.schema, &meta.index_name);
             self.insert_index(key.clone(), meta);
             self.index_data.insert(key, data);

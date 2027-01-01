@@ -95,26 +95,6 @@ impl Database {
             format!("{}.{}", current_schema, identifier.canonical())
         };
 
-        // Check if this is a session-scoped table (in any temp schema, or in
-        // an ATTACHed database schema). Neither is persisted to WAL.
-        let is_temp = identifier.schema_canonical().is_some_and(|s| {
-            vibesql_catalog::Catalog::is_temp_schema(s) || self.catalog.is_attached_schema(s)
-        });
-
-        if !is_temp {
-            // Assign table ID and emit WAL entry for persistence
-            let table_id = self.next_table_id();
-
-            // Serialize schema for WAL (use a simple binary format)
-            let schema_data = serialize_table_schema(&schema);
-
-            self.emit_wal_op(WalOp::CreateTable {
-                table_id,
-                table_name: qualified_name.clone(),
-                schema_data,
-            });
-        }
-
         self.install_new_table(qualified_name, schema);
 
         Ok(())
@@ -141,24 +121,20 @@ impl Database {
         let current_schema = &self.catalog.get_current_schema();
         let qualified_name = format!("{}.{}", current_schema, normalized_table_name);
 
-        // Assign table ID and emit WAL entry for persistence
-        let table_id = self.next_table_id();
-
-        // Serialize schema for WAL (use a simple binary format)
-        let schema_data = serialize_table_schema(&schema);
-
-        self.emit_wal_op(WalOp::CreateTable {
-            table_id,
-            table_name: qualified_name.clone(),
-            schema_data,
-        });
-
         self.install_new_table(qualified_name, schema);
 
         Ok(())
     }
 
     fn install_new_table(&mut self, key: String, schema: TableSchema) {
+        if self.persistence_enabled() && !self.is_temp_table(&key) {
+            let table_id = self.next_table_id();
+            self.emit_wal_op(WalOp::CreateTable {
+                table_id,
+                table_name: key.clone(),
+                schema_data: serialize_table_schema(&schema),
+            });
+        }
         // A catalog-only removal can leave old physical storage behind. A
         // newly created table must never inherit that table's registrations.
         if self.tables.contains_key(&key) {
@@ -537,10 +513,10 @@ impl Database {
 
     fn prepare_table_drop(&mut self, name: &str) {
         // Emit WAL entry for persistence before dropping (skip for temp tables)
-        if !self.is_temp_table(name) {
+        if let Some(table_name) = self.wal_table_name(name) {
             self.emit_wal_op(WalOp::DropTable {
-                table_id: self.table_name_to_id(name),
-                table_name: name.to_string(),
+                table_id: self.table_name_to_id(&table_name),
+                table_name,
             });
         }
 
@@ -579,10 +555,10 @@ impl Database {
             self.operations.insert_row(&self.catalog, &mut self.tables, table_name, row.clone())?;
 
         // Emit WAL entry for persistence (skip for temp tables)
-        if !self.is_temp_table(table_name) {
+        if let Some(wal_name) = self.wal_table_name(table_name) {
             self.emit_wal_op(WalOp::Insert {
-                table_id: self.table_name_to_id(table_name),
-                table_name: table_name.to_string(),
+                table_id: self.table_name_to_id(&wal_name),
+                table_name: wal_name,
                 row_id: row_index as u64,
                 values: row.values.to_vec(),
                 // Effective SQLite rowid as stored (issue #5835): the table
@@ -677,8 +653,8 @@ impl Database {
             rows.clone(),
         )?;
 
-        let table_id = self.table_name_to_id(table_name);
-        let is_temp = self.is_temp_table(table_name);
+        let wal_target =
+            self.wal_table_name(table_name).map(|name| (self.table_name_to_id(&name), name));
 
         // Resolve the single-column PK position once (if any) so each broadcast
         // can stamp the row's PK identity without re-borrowing the table (#5472).
@@ -702,10 +678,10 @@ impl Database {
         // Emit WAL entries and broadcast events
         for (row, &row_index) in rows.into_iter().zip(row_indices.iter()) {
             // Emit WAL entry for persistence (skip for temp tables)
-            if !is_temp {
+            if let Some((id, name)) = &wal_target {
                 self.emit_wal_op(WalOp::Insert {
-                    table_id,
-                    table_name: table_name.to_string(),
+                    table_id: *id,
+                    table_name: name.clone(),
                     row_id: row_index as u64,
                     values: row.values.to_vec(),
                     // Effective SQLite rowid as stored (issue #5835).
@@ -1007,28 +983,25 @@ impl Database {
     where
         F: FnMut(&Row) -> bool,
     {
-        let (row_index, row, resolved_name) = {
-            let table = self
-                .get_table(table_name)
-                .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
+        // Resolve once so index maintenance, WAL and cache use the same physical table.
+        let key = self
+            .resolve_table_key_for_write(table_name)
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
+        let (row_index, row) = {
+            let table = self.get_table(&key).unwrap();
             let Some((row_index, row)) = table.scan_live().find(|(_, row)| predicate(row)) else {
                 return Ok(false);
             };
-            (row_index, row.clone(), table.schema.name.clone())
+            (row_index, row.clone())
         };
 
-        if !self.is_temp_table(&resolved_name) {
-            self.emit_wal_delete(&resolved_name, row_index as u64, row.values.to_vec());
-        }
-        self.batch_update_indexes_for_delete(table_name, &[(row_index, &row)]);
-
-        let table_mut = self.get_table_mut(table_name).unwrap();
+        self.emit_wal_delete(&key, row_index as u64, row.values.to_vec());
+        self.batch_update_indexes_for_delete(&key, &[(row_index, &row)]);
         // Compaction renumbers rows, so position-based indexes must be rebuilt.
-        if table_mut.delete_by_indices(&[row_index]).compacted {
-            self.rebuild_indexes(table_name);
+        if self.get_table_mut(&key).unwrap().delete_by_indices(&[row_index]).compacted {
+            self.rebuild_indexes(&key);
         }
-
-        self.columnar_cache.invalidate(&self.catalog.qualified_table_name(table_name));
+        self.columnar_cache.invalidate(&key);
 
         Ok(true)
     }

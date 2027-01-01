@@ -1862,10 +1862,16 @@ impl SqlExecutor {
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
 
             let src_key = format!("{}.{}", vibesql_catalog::DEFAULT_SCHEMA, table_name);
+            let definitions: Vec<_> =
+                loaded.list_fulltext_indexes_for_table(&src_key).into_iter().cloned().collect();
             if let Some(table) = loaded.tables.remove(&src_key) {
                 self.db.tables.insert(format!("{}.{}", schema_name, table_name), table);
             }
             self.rehome_constraint_indexes(&loaded, schema_name, table_name)?;
+            for mut definition in definitions {
+                definition.schema = schema_name.to_owned();
+                self.db.restore_fulltext_index(definition)?;
+            }
         }
 
         // Indexes: rebuild the physical index body against the now-populated

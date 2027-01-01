@@ -83,6 +83,16 @@ impl Database {
         }
     }
 
+    /// The physical table key replay needs, independent of the session's
+    /// current schema. Session-local tables never reach the main WAL.
+    pub(super) fn wal_table_name(&self, name: &str) -> Option<String> {
+        if !self.persistence_enabled() {
+            return None;
+        }
+        let name = self.resolve_table_key_for_write(name).unwrap_or_else(|| name.to_owned());
+        (!self.is_temp_table(&name)).then_some(name)
+    }
+
     /// Get the next table ID and increment the counter
     pub(super) fn next_table_id(&mut self) -> u32 {
         let id = self.next_table_id;
@@ -184,18 +194,16 @@ impl Database {
     ) {
         // Session-scoped tables (temp schemas, ATTACHed database schemas) are
         // never persisted to WAL (#6310).
-        if !self.persistence_enabled() || self.is_temp_table(table_name) {
-            return;
-        }
+        let Some(table_name) = self.wal_table_name(table_name) else { return };
         // Stable row identity (WAL format v8, #6893): every caller emits the
         // Delete while the row is still stored at `row_id`, so its effective
         // rowid can be read here. Replay locates the row by this rowid rather
         // than by the physical position, which compaction and checkpoints
         // (tombstones are not written) both renumber.
-        let rowid = self.get_table(table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
+        let rowid = self.get_table(&table_name).and_then(|t| t.effective_rowid_at(row_id as usize));
         self.emit_wal_op(WalOp::Delete {
-            table_id: self.table_name_to_id(table_name),
-            table_name: table_name.to_string(),
+            table_id: self.table_name_to_id(&table_name),
+            table_name,
             row_id,
             old_values,
             rowid,
@@ -222,6 +230,35 @@ impl Database {
     /// statement and rolls the in-memory change back (#6912).
     pub fn emit_wal_replace_table(&self, table_name: &str) -> Result<(), StorageError> {
         self.emit_wal_table_image(table_name, true, self.wal_image_size_limit)
+    }
+
+    /// Clear a table and its indexes, logging an empty replacement image first.
+    ///
+    /// The image contains the unchanged schema and index definitions but no
+    /// rows. Validate and enqueue it before changing the live table so an
+    /// image-size, serialization, or WAL enqueue error leaves the rows and
+    /// their indexes intact.
+    pub fn clear_table_rows(&mut self, table_name: &str) -> Result<usize, StorageError> {
+        let key = self
+            .resolve_table_key_for_write(table_name)
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
+        let row_count = self.tables.get(&key).expect("resolved table key").row_count();
+        if row_count > 0 {
+            if let Some(mut op) = self.build_wal_table_image(&key, false)? {
+                let WalOp::ReplaceTable { rows, .. } = &mut op else {
+                    unreachable!("a table image is a ReplaceTable operation");
+                };
+                *rows = Some(Vec::new());
+                wal_op_fits(&op, self.wal_image_size_limit)?;
+                self.persistence_engine.as_ref().expect("logged table image").send(op)?;
+            }
+        }
+        self.get_table_mut(&key).expect("resolved table key").clear();
+        self.rebuild_indexes(&key);
+        if row_count > 0 {
+            self.invalidate_columnar_cache(&key);
+        }
+        Ok(row_count)
     }
 
     /// Lower the size limit on ALTER table images, so tests can reach the
@@ -296,12 +333,8 @@ impl Database {
         table_name: &str,
         with_rows: bool,
     ) -> Result<Option<WalOp>, StorageError> {
-        if !self.persistence_enabled() || self.is_temp_table(table_name) {
-            return Ok(None);
-        }
-        let Some(table) = self.get_table(table_name) else {
-            return Ok(None);
-        };
+        let Some(table_name) = self.wal_table_name(table_name) else { return Ok(None) };
+        let Some(table) = self.get_table(&table_name) else { return Ok(None) };
         let mut schema_data = Vec::new();
         crate::persistence::binary::schema_record::write_table_schema_record(
             &mut schema_data,
@@ -317,31 +350,29 @@ impl Database {
                 .collect()
         });
         Ok(Some(WalOp::ReplaceTable {
-            table_id: self.table_name_to_id(table_name),
-            table_name: table_name.to_string(),
+            table_id: self.table_name_to_id(&table_name),
             schema_data,
-            indexes: self.wal_index_images_for_table(table_name),
+            indexes: self.wal_index_images_for_table(&table_name),
+            table_name,
             rows,
         }))
     }
 
-    /// Every index definition of `table_name` (B-tree, spatial, IVFFlat,
-    /// HNSW) as the live engine holds it after the ALTER.
+    /// Every index definition of `table_name` as the live engine holds it after the ALTER.
     fn wal_index_images_for_table(&self, table_name: &str) -> Vec<crate::wal::WalIndexImage> {
         let mut images = Vec::new();
         for meta in self.persistable_btree_indexes() {
-            if !meta.matches_table(table_name) {
+            let bare_table = meta.bare_table_name.as_str();
+            let qualified = format!("{}.{bare_table}", meta.schema);
+            if !qualified.eq_ignore_ascii_case(table_name) {
                 continue;
             }
             let catalog_meta = self.index_catalog_entry(meta);
-            let bare_table =
-                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
-            let qualified = format!("{}.{}", meta.schema, bare_table);
             images.push(crate::wal::WalIndexImage {
                 index_name: meta.index_name.clone(),
                 is_unique: meta.unique,
                 definition: WalIndexDefinition {
-                    table_name: meta.table_name.clone(),
+                    table_name: bare_table.to_owned(),
                     qualified_table_name: qualified,
                     schema: meta.schema.clone(),
                     columns: meta.columns.clone(),
@@ -360,8 +391,7 @@ impl Database {
         };
         let ast_metric = crate::wal::recovery::ast_metric;
         for meta in self.catalog.get_schema_indexes(&table_schema) {
-            let meta_table =
-                meta.table_name.rsplit_once('.').map_or(meta.table_name.as_str(), |(_, t)| t);
+            let meta_table = meta.table_name.as_str();
             if !meta_table.eq_ignore_ascii_case(bare_table) {
                 continue;
             }
@@ -385,8 +415,8 @@ impl Database {
                 index_name: meta.name.clone(),
                 is_unique: false,
                 definition: WalIndexDefinition {
-                    table_name: meta.table_name.clone(),
-                    qualified_table_name: format!("{}.{}", table_schema, bare_table),
+                    table_name: bare_table.to_owned(),
+                    qualified_table_name: table_name.to_owned(),
                     schema: meta.schema.clone(),
                     columns: vec![vibesql_ast::IndexColumn::new_column(
                         column_name.to_string(),
@@ -396,6 +426,13 @@ impl Database {
                     sql_source: meta.sql_source.clone(),
                     kind,
                 },
+            });
+        }
+        for meta in self.list_fulltext_indexes_for_table(table_name) {
+            images.push(crate::wal::WalIndexImage {
+                index_name: meta.index_name.clone(),
+                is_unique: false,
+                definition: meta.wal_definition(),
             });
         }
         images
@@ -503,8 +540,13 @@ impl Database {
 
     /// Whether `schema` is session-scoped (a temp schema or an ATTACHed
     /// database schema) and therefore never persisted to WAL (#6310).
-    fn is_session_scoped_schema(&self, schema: &str) -> bool {
+    pub(crate) fn is_session_scoped_schema(&self, schema: &str) -> bool {
         vibesql_catalog::Catalog::is_temp_schema(schema) || self.catalog.is_attached_schema(schema)
+    }
+
+    /// Physical tables in persistent schemas, qualified to bypass temp shadowing.
+    pub(crate) fn persistable_table_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.catalog.list_all_tables().into_iter().filter(|name| !self.is_temp_table(name))
     }
 
     /// Whether a table constraint generated this index, so reloading the
@@ -525,7 +567,7 @@ impl Database {
         {
             return false;
         }
-        let bare = index.table_name.rsplit('.').next().unwrap_or(&index.table_name);
+        let bare = index.bare_table_name.as_str();
         let table = self.catalog.get_table(&format!("{}.{}", index.schema, bare));
         table
             .filter(|table| table.without_rowid)
@@ -545,9 +587,9 @@ impl Database {
         schema: &'a str,
         table: &'a str,
     ) -> impl Iterator<Item = (&'a IndexMetadata, Option<&'a vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_catalog_entries().filter(move |(metadata, entry)| {
-            let owner = entry.map_or(&metadata.schema, |entry| &entry.schema);
-            owner.eq_ignore_ascii_case(schema) && same_bare_name(&metadata.table_name, table)
+        self.indexes_with_catalog_entries().filter(move |(metadata, _)| {
+            metadata.schema.eq_ignore_ascii_case(schema)
+                && metadata.bare_table_name.eq_ignore_ascii_case(table)
         })
     }
 
@@ -558,19 +600,21 @@ impl Database {
         let Some(schema) = self.catalog.resolve_table_schema_name(table_name) else {
             return false;
         };
-        let owns = |owner: &str, table: &str| {
-            owner.eq_ignore_ascii_case(&schema) && same_bare_name(table, table_name)
-        };
-        self.indexes_with_vector_metadata().any(|(_, metadata, vector)| {
-            let owner = vector.map_or(&metadata.schema, |entry| &entry.schema);
-            owns(owner, &metadata.table_name)
+        let bare = table_name.split_once('.').map_or(table_name, |(_, table)| table);
+        self.iter_index_metadata().any(|metadata| {
+            metadata.schema.eq_ignore_ascii_case(&schema)
+                && metadata.bare_table_name.eq_ignore_ascii_case(bare)
                 && metadata.columns.iter().any(|part| {
                     part.column_name().is_some_and(|name| name.eq_ignore_ascii_case(column_name))
                 })
-        }) || self.iter_spatial_index_metadata().any(|metadata| {
-            owns(&metadata.schema, &metadata.table_name)
-                && metadata.column_name.eq_ignore_ascii_case(column_name)
-        })
+        }) || {
+            let qualified = self.catalog.qualified_table_name(table_name);
+            self.iter_spatial_index_metadata().any(|metadata| {
+                metadata.schema.eq_ignore_ascii_case(&schema)
+                    && metadata.is_on_table(&qualified)
+                    && metadata.column_name.eq_ignore_ascii_case(column_name)
+            })
+        }
     }
 
     /// The B-tree, IVFFlat and HNSW indexes that belong in a persisted or
@@ -596,10 +640,8 @@ impl Database {
     pub(crate) fn persistable_indexes_with_vector_metadata(
         &self,
     ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_vector_metadata().filter(|(_, metadata, vector)| {
-            let schema = vector.map_or(metadata.schema.as_str(), |entry| entry.schema.as_str());
-            !self.is_session_scoped_schema(schema)
-        })
+        self.indexes_with_vector_metadata()
+            .filter(|(_, metadata, _)| !self.is_session_scoped_schema(&metadata.schema))
     }
 
     /// The persistent user indexes under names that stay distinct in a flat
@@ -643,16 +685,11 @@ impl Database {
         names.into_iter().zip(indexes).collect()
     }
 
-    /// Every index with its catalog definition. A vector body's storage tag is
-    /// always `main`, so its definition (and owning schema) is found by vector
-    /// ownership; a schema-scoped lookup could hit a same-named index of
-    /// another kind first.
+    /// Every physical index with its definition from its own schema and table.
     pub fn indexes_with_catalog_entries(
         &self,
     ) -> impl Iterator<Item = (&IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
-        self.indexes_with_vector_metadata().map(|(_, metadata, vector)| {
-            (metadata, vector.or_else(|| self.index_catalog_entry(metadata)))
-        })
+        self.iter_index_metadata().map(|metadata| (metadata, self.index_catalog_entry(metadata)))
     }
 
     /// The spatial counterpart of [`Self::persistable_indexes`].
@@ -663,8 +700,7 @@ impl Database {
             .filter(|metadata| !self.is_session_scoped_schema(&metadata.schema))
     }
 
-    /// Vector bodies have globally unique storage keys tagged `main`. Their
-    /// owning schema and DDL parameters come from the catalog (#6908).
+    /// Pair vector bodies with the catalog parameters needed to recreate them.
     pub(crate) fn indexes_with_vector_metadata(
         &self,
     ) -> impl Iterator<Item = (&str, &IndexMetadata, Option<&vibesql_catalog::IndexMetadata>)> {
@@ -673,10 +709,8 @@ impl Database {
         self.operations.iter_indexes().map(|(key, metadata, data)| {
             let vector = if matches!(data, Some(IndexData::IVFFlat { .. } | IndexData::Hnsw { .. }))
             {
-                self.catalog.list_all_indexes().into_iter().find(|entry| {
+                self.index_catalog_entry(metadata).filter(|entry| {
                     matches!(entry.index_type, IndexType::IVFFlat { .. } | IndexType::Hnsw { .. })
-                        && entry.name.eq_ignore_ascii_case(&metadata.index_name)
-                        && entry.table_name.eq_ignore_ascii_case(&metadata.table_name)
                 })
             } else {
                 None
@@ -856,10 +890,4 @@ fn checked_wal_entry_len(entry_len: usize, max_entry_size: usize) -> Result<(), 
     crate::wal::writer::checked_entry_len(entry_len, max_entry_size).map(|_| ()).map_err(|e| {
         StorageError::Other(format!("cannot log the change for crash recovery: {}", e))
     })
-}
-
-/// Case-insensitive table-name comparison that ignores schema qualifiers.
-fn same_bare_name(left: &str, right: &str) -> bool {
-    let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
-    bare(left) == bare(right)
 }

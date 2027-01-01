@@ -187,7 +187,7 @@ mod native {
     use super::*;
     use crate::wal::{
         durable_fs::{self, FailPoint},
-        format::WAL_HEADER_SIZE,
+        format::{WAL_HEADER_SIZE, WAL_VERSION},
         truncate::{self, TruncateResult, WalReplacement},
         writer::{WalSink, WalWriter},
     };
@@ -439,14 +439,15 @@ mod native {
             let has_header =
                 fs::metadata(&path).map(|m| m.len() >= WAL_HEADER_SIZE as u64).unwrap_or(false);
 
-            // An existing WAL written by an older binary must be rewritten at
-            // the current format version before we append to it: the reader
-            // decodes every entry with the file header's version, so a
-            // current-layout entry appended under an old header would lose any
-            // version-gated trailer (e.g. a v6 `CreateIndex` definition, issue
-            // #6741). Atomic (temp + rename); a no-op for a current-version WAL.
-            if has_header {
-                crate::wal::truncate::upgrade_wal_to_current_version(&path)?;
+            // Pre-v8 entries lack trailers required for append (#6741).
+            // v8 already has the full layout. Keep it until the first
+            // operation requiring schema-aware or full-text replay.
+            if tail_repair.needs_header_promotion {
+                // Some v8 writers emitted non-main table operations under a v8
+                // header. The tail scan already identified their valid frames.
+                truncate::promote_wal_to_v9(&path)?;
+            } else if has_header {
+                truncate::upgrade_wal_to_current_version(&path)?;
             }
 
             let file = OpenOptions::new()
@@ -486,7 +487,8 @@ mod native {
 
         /// Create a new persistence engine with a custom writer.
         ///
-        /// Writes a fresh WAL header and starts LSN numbering at 1. The sink's
+        /// Writes a fresh v9 header (also safe for append-only sinks) and starts
+        /// LSN numbering at 1. The sink's
         /// [`WalSink`] implementation defines what [`PersistenceEngine::sync`]
         /// guarantees; in-memory sinks report
         /// [`PersistenceEngine::provides_durable_sync`] as `false`. A custom
@@ -517,7 +519,13 @@ mod native {
             // For a brand-new WAL we write a header (`create`); for an existing
             // header-bearing WAL we append without a second header (`open`).
             let wal_writer = if write_header {
-                WalWriter::create(writer)?
+                // Without a path we cannot publish a replacement header. Select
+                // the full format before the first byte reaches that sink.
+                if target.is_none() {
+                    WalWriter::create_with_version(writer, WAL_VERSION)?
+                } else {
+                    WalWriter::create(writer)?
+                }
             } else {
                 WalWriter::open(writer, resume_lsn)?
             };
@@ -965,6 +973,27 @@ mod native {
             }
             if self.batch.is_empty() {
                 return Ok(());
+            }
+
+            // The live file uses O_APPEND, so seeking cannot update its
+            // header. Publish a synced replacement before the first v9
+            // batch, including every earlier (already flushed) batch.
+            if self.wal_writer.version < WAL_VERSION
+                && self.batch.iter().any(|entry| entry.op.requires_v9())
+            {
+                if let Some(target) = &self.target {
+                    let path = target.path.clone();
+                    // A new file may still have its header in BufWriter.
+                    if let Err(e) = self.wal_writer.flush() {
+                        return Err(self.poison(e));
+                    }
+                    match truncate::promote_wal_to_v9(&path) {
+                        Ok(true) => self.reopen(&path)?,
+                        Ok(false) => {}
+                        Err(e) => return Err(self.poison(e)),
+                    }
+                    self.wal_writer.version = WAL_VERSION;
+                }
             }
 
             let entries_count = self.batch.len() as u64;

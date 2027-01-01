@@ -238,6 +238,8 @@ fn v19_bytes(db: &Database) -> Vec<u8> {
     header[5] = 19;
     let mut catalog = Vec::new();
     write_catalog(&mut catalog, db).unwrap();
+    // This fixture has no full-text definitions (v22).
+    assert_eq!(catalog.split_off(catalog.len() - 4), [0; 4]);
     // Drop the trailing v21 complete-schema section first.
     let mut v21_section = Vec::new();
     crate::persistence::binary::catalog::write_full_schema_section(&mut v21_section, db).unwrap();
@@ -301,7 +303,7 @@ fn test_v19_file_still_loads_with_prior_index_behavior() {
 fn test_newer_format_version_is_hard_error() {
     let db = docs_db_with_spatial_and_vector_indexes();
     let mut bytes = db.to_uncompressed_bytes().unwrap();
-    assert_eq!(bytes[5], VERSION);
+    assert_eq!(bytes[5], 21, "spatial and vector indexes fit the v21 layout");
     bytes[5] = VERSION + 1;
     let temp_dir = TempDir::new().unwrap();
     let path = temp_dir.path().join("future.vbsql");

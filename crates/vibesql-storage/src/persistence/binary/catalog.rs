@@ -10,6 +10,14 @@ use super::io::*;
 use crate::{persistence::save, Database, StorageError};
 
 pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), StorageError> {
+    write_catalog_v(writer, db, super::format::VERSION)
+}
+
+pub(super) fn write_catalog_v<W: Write>(
+    writer: &mut W,
+    db: &Database,
+    version: u8,
+) -> Result<(), StorageError> {
     // Write schemas
     // Skip built-in schemas (main and all temp schemas) - they are recreated on load
     let schemas: Vec<String> = db
@@ -62,20 +70,11 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     }
 
     // Write table schemas
-    let table_names = db.catalog.list_tables();
+    let table_names: Vec<_> = db.persistable_table_names().collect();
     write_u32(writer, table_names.len() as u32)?;
-
-    // `list_tables()` returns only the current (main) schema's tables, but the
-    // bare-name `db.get_table` applies SQLite temp-shadowing — a same-named TEMP
-    // table wins. Persisting through the bare lookup therefore serialized an
-    // ephemeral TEMP table's schema under the main table's name, clobbering the
-    // real main-schema table in the checkpoint (pragma-6.6.4; a TEMP table must
-    // never be persisted). Qualify the lookup with the current schema so the
-    // main-schema table is always the one written.
-    let current_schema = db.catalog.get_current_schema().to_string();
-    for table_name in &table_names {
-        let qualified_name = format!("{}.{}", current_schema, table_name);
-        if let Some(table) = db.get_table(&qualified_name) {
+    for qualified_name in &table_names {
+        let (owner, table_name) = qualified_name.split_once('.').expect("qualified table");
+        if let Some(table) = db.get_table(qualified_name) {
             // Persist the table's exact-case display name (`table.schema.name`),
             // NOT `table_name` — the latter is `Catalog::list_tables()`'s
             // *canonical* lookup key, which is lowercased for an unquoted
@@ -87,7 +86,14 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
             // session (`sqlite_master` reads `table.name`, not the catalog
             // key — see `sqlite_schema.rs`), but was lost the moment the
             // catalog got serialized to a snapshot/checkpoint.
-            write_string(writer, &table.schema.name)?;
+            // v22 qualifies non-main tables (and dotted main names) on disk.
+            let display = &table.schema.name;
+            if version >= 22 && (owner != vibesql_catalog::DEFAULT_SCHEMA || display.contains('.'))
+            {
+                write_string(writer, &format!("{owner}.{display}"))?;
+            } else {
+                write_string(writer, display)?;
+            }
 
             // Write column count
             write_u32(writer, table.schema.columns.len() as u32)?;
@@ -131,7 +137,8 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
             // This enables SQL:1999 case-sensitivity to be preserved across save/load
             let quoted = db
                 .catalog
-                .get_table_identifier(table_name)
+                .get_schema(owner)
+                .and_then(|schema| schema.get_table_identifier(table_name))
                 .map(|id| id.is_quoted())
                 .unwrap_or(false);
             write_bool(writer, quoted)?;
@@ -181,7 +188,15 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     for metadata in indexes {
         // Keep the spelling from CREATE INDEX across checkpoint and reload (#5579).
         write_string(writer, &metadata.index_name)?;
-        write_string(writer, &metadata.table_name)?;
+        // v22+: encoded like the table records above.
+        let table = metadata.bare_table_name.as_str();
+        if version >= 22
+            && (metadata.schema != vibesql_catalog::DEFAULT_SCHEMA || table.contains('.'))
+        {
+            write_string(writer, &format!("{}.{table}", metadata.schema))?;
+        } else {
+            write_string(writer, table)?;
+        }
         write_bool(writer, metadata.unique)?;
 
         // Write indexed columns
@@ -533,6 +548,21 @@ pub fn write_catalog<W: Write>(writer: &mut W, db: &Database) -> Result<(), Stor
     // v20-and-earlier readers are unaffected; the read path gates on
     // `version >= 21`.
     write_full_schema_section(writer, db)?;
+    if version < 22 {
+        return Ok(());
+    }
+
+    let indexes: Vec<_> = db.persistable_fulltext_indexes().collect();
+    write_u32(writer, indexes.len() as u32)?;
+    for meta in indexes {
+        write_string(writer, &meta.index_name)?;
+        write_string(writer, &meta.schema)?;
+        write_string(writer, &meta.table_name)?;
+        write_u32(writer, meta.columns.len() as u32)?;
+        for field in &meta.columns {
+            write_string(writer, field)?;
+        }
+    }
 
     Ok(())
 }
@@ -542,18 +572,16 @@ pub(crate) fn write_full_schema_section<W: Write>(
     writer: &mut W,
     db: &Database,
 ) -> Result<(), StorageError> {
-    let current_schema = db.catalog.get_current_schema().to_string();
-    let table_names = db.catalog.list_tables();
-    let full_schemas: Vec<(&String, &vibesql_catalog::TableSchema)> = table_names
-        .iter()
+    let full_schemas: Vec<_> = db
+        .persistable_table_names()
         .filter_map(|name| {
-            let table = db.get_table(&format!("{}.{}", current_schema, name))?;
+            let table = db.get_table(&name)?;
             table.schema.sql_source.is_none().then_some((name, &table.schema))
         })
         .collect();
     write_u32(writer, full_schemas.len() as u32)?;
     for (name, schema) in full_schemas {
-        write_string(writer, name)?;
+        write_string(writer, &name)?;
         super::schema_record::write_table_schema_record(writer, schema)?;
     }
     Ok(())
@@ -734,21 +762,38 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // files do not include it; default to false (prior behavior).
         let without_rowid = if version >= 12 { read_bool(reader)? } else { false };
 
-        table_schemas.push((table_name, columns, primary_key, quoted, sql_source, without_rowid));
+        let (owner, name) = if version >= 22 {
+            table_name.split_once('.').unwrap_or((vibesql_catalog::DEFAULT_SCHEMA, &table_name))
+        } else {
+            (vibesql_catalog::DEFAULT_SCHEMA, table_name.as_str())
+        };
+        table_schemas.push((
+            owner.to_owned(),
+            name.to_owned(),
+            columns,
+            primary_key,
+            quoted,
+            sql_source,
+            without_rowid,
+        ));
     }
 
     // Build a column-name lookup covering EVERY table in the file, so FK
     // parent column indices can be resolved during rehydration regardless of
     // the order tables appear in (a child may be stored before its parent).
-    let parent_lookup: super::constraints::ParentColumnLookup = table_schemas
-        .iter()
-        .map(|(name, columns, ..)| {
-            (name.to_lowercase(), columns.iter().map(|c| c.name.clone()).collect())
-        })
-        .collect();
+    let mut parent_lookups =
+        std::collections::HashMap::<String, super::constraints::ParentColumnLookup>::new();
+    for (owner, name, columns, ..) in &table_schemas {
+        parent_lookups
+            .entry(owner.clone())
+            .or_default()
+            .insert(name.to_lowercase(), columns.iter().map(|c| c.name.clone()).collect());
+    }
 
     // Create tables
-    for (table_name, columns, primary_key, quoted, sql_source, without_rowid) in table_schemas {
+    for (owner, table_name, columns, primary_key, quoted, sql_source, without_rowid) in
+        table_schemas
+    {
         let mut schema = if let Some(pk_cols) = primary_key {
             vibesql_catalog::TableSchema::with_primary_key(table_name.clone(), columns, pk_cols)
         } else {
@@ -771,10 +816,14 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // schema silently stopped enforcing them. Must run BEFORE
         // create_table_with_identifier so both schema copies (catalog +
         // storage Table) carry the constraints, matching CREATE TABLE.
-        super::constraints::rehydrate_constraints_from_sql_source(&mut schema, &parent_lookup)?;
+        super::constraints::rehydrate_constraints_from_sql_source(
+            &mut schema,
+            &parent_lookups[&owner],
+        )?;
 
         // Use TableIdentifier to preserve case-sensitivity semantics
-        let identifier = vibesql_catalog::TableIdentifier::from_canonical(table_name, quoted);
+        let identifier =
+            vibesql_catalog::TableIdentifier::qualified(&owner, false, &table_name, quoted);
         db.create_table_with_identifier(schema, identifier)
             .map_err(|e| StorageError::NotImplemented(format!("Failed to create table: {}", e)))?;
     }
@@ -928,18 +977,34 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         // loaded. Creating it as a full index and attaching the predicate
         // afterwards left the body empty, because the post-load storage rebuild
         // skips partial indexes (issue #6915).
+        // v21 writers stored the creator's spelling. Follow the old reader's
+        // qualified lookup when it resolves; accept a literal dotted name in
+        // main as a fallback for files the old reader could not open.
+        let main = vibesql_catalog::DEFAULT_SCHEMA;
+        let whole_name_in_main = version < 22
+            && db.catalog.get_table(&table_name).is_none()
+            && db.get_table(&format!("{main}.{table_name}")).is_some();
+        let (owner, bare) = match table_name.split_once('.') {
+            Some((owner, bare)) if !whole_name_in_main => (owner.to_string(), bare.to_string()),
+            _ => (main.to_string(), table_name),
+        };
+        let lookup_name = format!("{owner}.{bare}");
         match &where_clause {
             Some(predicate) => db.create_index_partial_deferred_for_table(
                 index_name.clone(),
-                table_name.clone(),
-                &table_name,
+                bare.clone(),
+                &lookup_name,
                 unique,
                 columns.clone(),
                 Box::new(predicate.clone()),
             ),
-            None => {
-                db.create_index(index_name.clone(), table_name.clone(), unique, columns.clone())
-            }
+            None => db.create_index_for_table(
+                index_name.clone(),
+                bare.clone(),
+                &lookup_name,
+                unique,
+                columns.clone(),
+            ),
         }
         .map_err(|e| StorageError::NotImplemented(format!("Failed to create index: {}", e)))?;
 
@@ -953,11 +1018,12 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         let catalog_columns = convert_ast_columns_to_catalog(&columns);
         let catalog_meta = vibesql_catalog::IndexMetadata::new(
             index_name.clone(),
-            table_name.clone(),
+            bare,
             vibesql_catalog::IndexType::BTree,
             catalog_columns,
             unique,
         )
+        .with_schema(owner)
         .with_where_clause(where_clause)
         .with_sql_source(sql_source);
         db.catalog.add_index(catalog_meta).map_err(|e| {
@@ -1223,6 +1289,22 @@ pub fn read_catalog_v<R: Read>(reader: &mut R, version: u8) -> Result<Database, 
         }
     }
 
+    if version >= 22 {
+        for _ in 0..read_u32(reader)? {
+            let index_name = read_string(reader)?;
+            let schema = read_string(reader)?;
+            let table_name = read_string(reader)?;
+            let columns =
+                (0..read_u32(reader)?).map(|_| read_string(reader)).collect::<Result<_, _>>()?;
+            db.restore_fulltext_index(crate::FulltextIndexMetadata {
+                index_name,
+                schema,
+                table_name,
+                columns,
+            })?;
+        }
+    }
+
     for (key, seq) in creation_seq_entries {
         db.catalog.restore_creation_seq(key, seq);
     }
@@ -1283,16 +1365,13 @@ fn read_metric<R: Read>(
 ///
 /// where params are `metric_u8, lists_u32` for IVFFlat and `metric_u8, m_u32,
 /// ef_construction_u32` for HNSW (none for spatial). Session-scoped indexes
-/// (temp and ATTACHed schemas) are skipped, as are indexes whose table is not
-/// in the persisted (current) schema — the table section only writes that
-/// schema's tables, so such an index could never reload.
+/// (temp and ATTACHed schemas) are skipped.
 fn write_spatial_and_vector_indexes<W: Write>(
     writer: &mut W,
     db: &Database,
 ) -> Result<(), StorageError> {
     use vibesql_catalog::IndexType;
 
-    let current_schema = db.catalog.get_current_schema();
     let indexes: Vec<(&vibesql_catalog::IndexMetadata, &str)> = db
         .catalog
         .list_all_indexes()
@@ -1301,8 +1380,7 @@ fn write_spatial_and_vector_indexes<W: Write>(
             matches!(
                 m.index_type,
                 IndexType::RTree | IndexType::IVFFlat { .. } | IndexType::Hnsw { .. }
-            ) && m.schema.eq_ignore_ascii_case(current_schema)
-                && !vibesql_catalog::Catalog::is_temp_schema(&m.schema)
+            ) && !vibesql_catalog::Catalog::is_temp_schema(&m.schema)
                 && !db.catalog.is_attached_schema(&m.schema)
         })
         .filter_map(|m| match m.columns.as_slice() {
@@ -1538,6 +1616,32 @@ pub(super) fn parse_data_type(type_str: &str) -> Result<vibesql_types::DataType,
 mod tests {
     use super::{super::format::VERSION, read_catalog_v, write_catalog};
     use crate::Database;
+
+    #[test]
+    fn fulltext_section_requires_an_existing_owner() {
+        use crate::{
+            persistence::binary::io::{write_string, write_u32},
+            StorageError,
+        };
+        let mut catalog = Vec::new();
+        write_catalog(&mut catalog, &Database::new()).unwrap();
+        // The empty v22 full-text section follows the entire v21 catalog.
+        assert_eq!(catalog.split_off(catalog.len() - 4), [0; 4]);
+        let mut legacy = catalog.as_slice();
+        read_catalog_v(&mut legacy, 21).unwrap();
+        assert!(legacy.is_empty());
+
+        write_u32(&mut catalog, 1).unwrap();
+        for part in ["search", "main", "missing_table"] {
+            write_string(&mut catalog, part).unwrap();
+        }
+        write_u32(&mut catalog, 1).unwrap();
+        write_string(&mut catalog, "body").unwrap();
+        assert!(matches!(
+            read_catalog_v(&mut &catalog[..], 22),
+            Err(StorageError::TableNotFound(name)) if name == "main.missing_table"
+        ));
+    }
 
     /// Issue #5619: the verbatim original `CREATE TABLE` source text
     /// (`TableSchema::sql_source`) must survive a binary catalog round-trip.

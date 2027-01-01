@@ -149,6 +149,34 @@ fn execute_statement_for_load(
                 Some(original_sql),
             )?;
         }
+        vibesql_ast::Statement::CreateIndex(stmt)
+            if stmt.index_type == vibesql_ast::IndexType::Fulltext =>
+        {
+            if stmt.where_clause.is_some() {
+                return Err(ExecutorError::UnsupportedFeature(
+                    "Partial full-text index in SQL dump".into(),
+                ));
+            }
+            let (table_schema, table_name) = stmt
+                .table_name
+                .split_once('.')
+                .map_or((None, stmt.table_name.as_str()), |(s, t)| (Some(s), t));
+            if let (Some(index_owner), Some(table_owner)) = (&stmt.schema, table_schema) {
+                if !index_owner.eq_ignore_ascii_case(table_owner) {
+                    return Err(ExecutorError::StorageError(
+                        "Mismatched full-text index and table schemas".into(),
+                    ));
+                }
+            }
+            let owner =
+                stmt.schema.as_deref().or(table_schema).unwrap_or(db.catalog.get_current_schema());
+            db.restore_fulltext_index(vibesql_storage::FulltextIndexMetadata::from_index_columns(
+                stmt.index_name,
+                owner.to_owned(),
+                table_name.to_owned(),
+                stmt.columns,
+            )?)?;
+        }
         vibesql_ast::Statement::CreateIndex(index_stmt) => {
             // Re-stamp the verbatim CREATE INDEX text for sqlite_master.sql
             // (issue #6734); the dump writer emits the captured source as-is.

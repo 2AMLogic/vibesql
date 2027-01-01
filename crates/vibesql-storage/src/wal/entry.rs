@@ -281,6 +281,8 @@ pub struct WalIndexDefinition {
 pub enum WalIndexKind {
     /// Ordinary B-tree index (also every definition from a v6 log).
     BTree,
+    /// Full-text postings over an ordered list of text columns (v9+).
+    Fulltext,
     /// Spatial (R-tree) index over one geometry column.
     Spatial,
     /// IVFFlat vector index.
@@ -383,6 +385,33 @@ impl WalEntry {
 }
 
 impl WalOp {
+    /// The v8 reader replays schema-qualified CREATEs into main. A retained
+    /// tail also needs the newer reader when it references another schema.
+    pub(crate) fn requires_v9(&self) -> bool {
+        let needs_owner = |schema: &str, table: &str| {
+            !schema.eq_ignore_ascii_case(vibesql_catalog::DEFAULT_SCHEMA) || table.contains('.')
+        };
+        let qualified = |name: &str| name.split_once('.').is_some_and(|(s, t)| needs_owner(s, t));
+        let index = |def: &WalIndexDefinition| {
+            def.kind == WalIndexKind::Fulltext || needs_owner(&def.schema, &def.table_name)
+        };
+        match self {
+            Self::CreateTable { table_name, .. }
+            | Self::DropTable { table_name, .. }
+            | Self::Insert { table_name, .. }
+            | Self::Update { table_name, .. }
+            | Self::Delete { table_name, .. } => qualified(table_name),
+            Self::ReplaceTable { table_name, indexes, .. } => {
+                qualified(table_name) || indexes.iter().any(|image| index(&image.definition))
+            }
+            Self::CreateIndex { definition: Some(def), .. } => index(def),
+            Self::DropIndex { owner: Some(owner), .. } => {
+                needs_owner(&owner.schema, &owner.table_name)
+            }
+            _ => false,
+        }
+    }
+
     /// Serialize the operation to bytes
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), StorageError> {
         match self {
@@ -930,6 +959,7 @@ fn write_index_definition<W: Write>(
     match def.kind {
         WalIndexKind::BTree => write_u8(writer, 0)?,
         WalIndexKind::Spatial => write_u8(writer, 1)?,
+        WalIndexKind::Fulltext => write_u8(writer, 4)?,
         WalIndexKind::IVFFlat { metric, lists } => {
             write_u8(writer, 2)?;
             write_metric(writer, metric)?;
@@ -1022,6 +1052,7 @@ fn read_index_definition<R: Read>(
         match read_u8(reader)? {
             0 => WalIndexKind::BTree,
             1 => WalIndexKind::Spatial,
+            4 if version >= 9 => WalIndexKind::Fulltext,
             2 => {
                 let metric = read_metric(reader)?;
                 WalIndexKind::IVFFlat { metric, lists: read_u32(reader)? }
@@ -1456,6 +1487,43 @@ mod tests {
             let decoded = WalEntry::deserialize(&mut &buf[..]).unwrap();
             assert_eq!(entry, decoded);
         }
+    }
+
+    #[test]
+    fn standalone_writer_rejects_an_incompatible_entry_before_touching_the_sink() {
+        use crate::wal::{WalReader, WalWriter};
+        let mut writer = WalWriter::create(std::io::Cursor::new(Vec::new())).unwrap();
+        let ordinary = kind_entry(WalIndexKind::Spatial);
+        writer.append(&ordinary).unwrap();
+
+        let mut writer = WalWriter::open(writer.into_inner(), 8).unwrap();
+        let mut fulltext = kind_entry(WalIndexKind::Fulltext);
+        fulltext.lsn = 8;
+        let before = writer.get_ref().get_ref().clone();
+        assert!(writer.append(&fulltext).is_err());
+        assert_eq!(writer.get_ref().get_ref(), &before);
+        assert_eq!(writer.next_lsn(), 8);
+        let mut reader = WalReader::open(writer.into_inner()).unwrap();
+        assert_eq!(reader.header().version, 8);
+        assert_eq!(reader.read_all().unwrap(), [ordinary]);
+
+        let writer = WalWriter::create_with_version(std::io::Cursor::new(Vec::new()), 9).unwrap();
+        let mut writer = WalWriter::open_readable(writer.into_inner(), 8).unwrap();
+        writer.append(&fulltext).unwrap();
+        let mut reader = WalReader::open(writer.into_inner()).unwrap();
+        assert_eq!(reader.header().version, 9);
+        assert_eq!(reader.read_all().unwrap(), [fulltext]);
+    }
+
+    #[test]
+    fn fulltext_kind_requires_v9_and_unknown_kinds_fail() {
+        let entry = kind_entry(WalIndexKind::Fulltext);
+        let mut bytes = Vec::new();
+        entry.serialize(&mut bytes).unwrap();
+        assert_eq!(WalEntry::deserialize(&mut &bytes[..]).unwrap(), entry);
+        assert!(WalEntry::deserialize_versioned(&mut &bytes[..], 8).is_err());
+        *bytes.last_mut().unwrap() = 255;
+        assert!(WalEntry::deserialize(&mut &bytes[..]).is_err());
     }
 
     /// A v6 log's definition has no kind trailer: it must still decode, as a

@@ -5,6 +5,9 @@
 //! every statement the maintained body must equal a fresh corpus over the live
 //! rows.
 
+#[path = "fulltext/persistence.rs"]
+mod persistence;
+
 use vibesql_ast::Statement;
 use vibesql_executor::{
     AlterTableExecutor, BeginTransactionExecutor, CommitExecutor, CreateIndexExecutor,

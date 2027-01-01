@@ -1,9 +1,8 @@
 //! Full-text index registration and maintenance (#6797, epic #6775).
 //!
 //! Binds the standalone [`FulltextIndex`] postings primitive to a table: a
-//! definition is `(schema, index name) → (table, ordered text columns)`, held
-//! in memory only. SQL `CREATE FULLTEXT INDEX` is still unsupported,
-//! persistence is #6798, scoring #6799 and planner access #6800.
+//! definition is `(schema, index name) → (table, ordered text columns)`.
+//! Persistence restores definitions and builds postings lazily.
 //!
 //! Definitions live beside, never inside, the ordered-key `IndexManager`, so
 //! a full-text index can't be probed as, or rebuilt into, a B-tree. They are
@@ -60,6 +59,54 @@ pub struct FulltextIndexMetadata {
     pub table_name: String,
     /// Indexed text columns, in definition order.
     pub columns: Vec<String>,
+}
+
+impl FulltextIndexMetadata {
+    /// Decode the plain, ordered list of fields used by SQL dumps and WAL images.
+    pub fn from_index_columns(
+        index_name: String,
+        schema: String,
+        table_name: String,
+        columns: Vec<vibesql_ast::IndexColumn>,
+    ) -> Result<Self, StorageError> {
+        let columns = columns
+            .into_iter()
+            .map(|part| match part {
+                vibesql_ast::IndexColumn::Column {
+                    column_name,
+                    direction: vibesql_ast::OrderDirection::Asc,
+                    prefix_length: None,
+                    collation: None,
+                    ..
+                } => Ok(column_name),
+                _ => Err(StorageError::InvalidIndexColumn(format!(
+                    "full-text index '{index_name}' requires plain columns"
+                ))),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { index_name, schema, table_name, columns })
+    }
+
+    pub(super) fn wal_definition(&self) -> crate::wal::WalIndexDefinition {
+        crate::wal::WalIndexDefinition {
+            table_name: self.table_name.clone(),
+            qualified_table_name: format!("{}.{}", self.schema, self.table_name),
+            schema: self.schema.clone(),
+            columns: self
+                .columns
+                .iter()
+                .map(|c| {
+                    vibesql_ast::IndexColumn::new_column(
+                        c.clone(),
+                        vibesql_ast::OrderDirection::Asc,
+                    )
+                })
+                .collect(),
+            where_clause: None,
+            sql_source: None,
+            kind: crate::wal::WalIndexKind::Fulltext,
+        }
+    }
 }
 
 /// Definitions detached during a table rename. Only the storage registry
@@ -300,6 +347,15 @@ impl Database {
             positions,
         };
         let entry_key = key(schema, index_name);
+        if self.persistence_enabled() {
+            self.emit_wal_create_index_with_definition(
+                self.table_name_to_id(index_name),
+                index_name,
+                Vec::new(),
+                false,
+                metadata.wal_definition(),
+            );
+        }
         let entry = Entry { metadata, table_key, body: Mutex::new(Some(body)) };
 
         self.snapshot_operations_for_mutation();
@@ -337,7 +393,15 @@ impl Database {
             .resolve(&self.catalog, index_name)
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
         self.snapshot_operations_for_mutation();
-        self.operations.fulltext.entries.remove(&key);
+        if let Some(entry) = self.operations.fulltext.entries.remove(&key) {
+            let meta = entry.metadata;
+            self.emit_wal_drop_index_in_schema(
+                self.table_name_to_id(&meta.index_name),
+                &meta.index_name,
+                &meta.schema,
+                &meta.table_name,
+            );
+        }
         Ok(())
     }
 
@@ -391,6 +455,53 @@ impl Database {
             .filter(|entry| entry.table_key == table_key)
             .map(|entry| &entry.metadata)
             .collect()
+    }
+
+    pub(crate) fn fulltext_indexes(&self) -> impl Iterator<Item = &FulltextIndexMetadata> {
+        self.operations.fulltext.entries.values().map(|entry| &entry.metadata)
+    }
+
+    pub(crate) fn persistable_fulltext_indexes(
+        &self,
+    ) -> impl Iterator<Item = &FulltextIndexMetadata> {
+        self.fulltext_indexes().filter(|m| !self.is_session_scoped_schema(&m.schema))
+    }
+
+    /// Load a persisted definition. ALTER may have removed or changed a field.
+    /// Keep the definition in that case: lookup reports the column error.
+    pub fn restore_fulltext_index(
+        &mut self,
+        mut metadata: FulltextIndexMetadata,
+    ) -> Result<(), StorageError> {
+        let owner = format!("{}.{}", metadata.schema, metadata.table_name);
+        let (table_key, table) = self.fulltext_table(&owner)?;
+        let (schema, name) = table_key.split_once('.').unwrap_or((DEFAULT_SCHEMA, &table_key));
+        if !schema.eq_ignore_ascii_case(&self.catalog.canonical_schema_name(&metadata.schema)) {
+            return Err(StorageError::Other(format!("Invalid full-text index owner '{owner}'")));
+        }
+        metadata.schema = schema.to_owned();
+        metadata.table_name = name.to_owned();
+        self.validate_fulltext_index_name(schema, &metadata.index_name)?;
+        if metadata.columns.is_empty() {
+            return Err(StorageError::InvalidIndexColumn(format!(
+                "full-text index '{}' has no fields",
+                metadata.index_name
+            )));
+        }
+        if let Err(error) = resolve_columns(&table.schema, &metadata.columns) {
+            // DROP/RENAME COLUMN can invalidate an existing definition. Retain it
+            // across reopen, report it, and let lookup return the precise error.
+            eprintln!(
+                "warning: restored unreadable full-text index '{}.{}': {error}",
+                schema, metadata.index_name
+            );
+        }
+        self.snapshot_operations_for_mutation();
+        self.operations.fulltext.entries.insert(
+            key(&metadata.schema, &metadata.index_name),
+            Entry { metadata, table_key, body: Mutex::new(None) },
+        );
+        Ok(())
     }
 
     /// Detach the table's registrations for the drop/create steps of RENAME.

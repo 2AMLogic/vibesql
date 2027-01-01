@@ -1243,29 +1243,7 @@ impl DeleteExecutor {
 /// # Safety
 /// Only call this after `can_use_truncate` returns true.
 fn execute_truncate(database: &mut Database, table_name: &str) -> Result<usize, ExecutorError> {
-    let table = database
-        .get_table_mut(table_name)
-        .ok_or_else(|| ExecutorError::TableNotFound(table_name.to_string()))?;
-
-    let row_count = table.row_count();
-
-    // Clear all data at once (O(1) operation)
-    // Note: table.clear() invalidates the table-level columnar cache internally
-    table.clear();
-
-    // Rebuild user-defined indexes (clears them, since the table is now empty).
-    // Without this, database-level index data retains the deleted rows' keys
-    // and subsequent INSERTs fail with spurious UNIQUE constraint errors
-    // (upsert1-710/740/770). The TRUNCATE TABLE executor does the same
-    // (see truncate/core.rs::execute_truncate).
-    database.rebuild_indexes(table_name);
-
-    // Invalidate the database-level columnar cache since table data changed.
-    // Both the table-level (via clear()) and database-level invalidations are
-    // necessary because they manage separate caches at different levels.
-    if row_count > 0 {
-        database.invalidate_columnar_cache(table_name);
-    }
+    let row_count = database.clear_table_rows(table_name)?;
 
     // Check all assertions after DELETE completes (SQL:1999 Feature F671/F672)
     // This ensures database-wide integrity constraints are maintained

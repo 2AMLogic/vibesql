@@ -29,9 +29,8 @@ pub struct SpatialIndexMetadata {
 }
 
 impl SpatialIndexMetadata {
-    /// Whether this index is defined on `table_name`, by the same rule as
-    /// B-tree indexes ([`super::indexes::table_identity_matches`]).
-    fn is_on_table(&self, table_name: &str) -> bool {
+    /// Whether this spatial index is defined on the given table reference.
+    pub(super) fn is_on_table(&self, table_name: &str) -> bool {
         super::indexes::table_identity_matches(&self.table_name, &self.schema, table_name)
     }
 }
@@ -773,8 +772,8 @@ impl Operations {
         self.index_manager.is_index_pending_rebuild(index_name)
     }
 
-    /// List reloaded expression indexes needing rebuild as `(index, table)`.
-    pub fn pending_expression_rebuilds(&self) -> Vec<(String, String)> {
+    /// List reloaded expression indexes needing rebuild.
+    pub fn pending_expression_rebuilds(&self) -> Vec<&super::indexes::IndexMetadata> {
         self.index_manager.pending_expression_rebuilds()
     }
 
@@ -1348,8 +1347,9 @@ impl Operations {
         // Create the IVFFlat index with the extracted vectors
         self.index_manager.create_ivfflat_index_with_vectors_in_schema(
             index_name,
-            table_name,
+            &table_name,
             &index_schema,
+            &table.schema.name,
             column_name,
             dimensions,
             lists,
@@ -1456,8 +1456,9 @@ impl Operations {
         // Create the HNSW index with the extracted vectors
         self.index_manager.create_hnsw_index_with_vectors_in_schema(
             index_name,
-            table_name,
+            &table_name,
             &index_schema,
+            &table.schema.name,
             column_name,
             dimensions,
             m,
